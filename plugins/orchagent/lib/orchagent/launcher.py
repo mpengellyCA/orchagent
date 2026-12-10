@@ -1,0 +1,232 @@
+"""Launch and steer managed background sessions (`claude --bg`), with Remote Control."""
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+from . import mailbox, sessions, store
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+RC_URL = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9_-]+")
+PERMS = ("auto", "acceptEdits", "plan", "default", "manual", "dontAsk")
+NOT_TRUSTED = ("Folder not trusted yet: open it once in Claude Code (or the desktop app) and accept the trust "
+               "prompt, then retry.")
+_agents_cache = {"t": 0, "v": []}
+
+PREAMBLE = """[orchAgent] {user} launched this session from orchAgent Mission Control. You are a MANAGED session.
+- Report as you work with `orch` (it is on your PATH):
+  - `orch status "<now>"` at each major step; `orch waiting "<what>"` when something is pending
+  - `orch ask "<question>"` for decisions (it returns at once; keep working meanwhile)
+  - `orch blocked "<need>"` only when fully stopped; `orch done "<outcome>"` when the task is finished
+- Later messages that start with "[orchAgent]" come from {user} or the master. "PAUSE & REPORT" means stop safely, report, and wait.
+- Don't push, deploy, or delete unmerged work without {user}'s OK; the gate routes those requests. Commit to a feature branch, not main, unless told otherwise.
+- Load the orchagent:managed-session skill for the full protocol.
+
+Task from {user}:
+"""
+
+
+class NotTrusted(Exception):
+    pass
+
+
+def preamble(cfg):
+    return PREAMBLE.format(user=cfg.user_name)
+
+
+def _claude(cfg):
+    return os.environ.get("ORCH_CLAUDE") or cfg.claude_bin
+
+
+def env():
+    return {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"))}
+
+
+def run(cfg, args, cwd=None, timeout=60):
+    r = subprocess.run([_claude(cfg), *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env(),
+                       stdin=subprocess.DEVNULL)
+    return r.returncode, ANSI.sub("", (r.stdout or "") + (r.stderr or ""))
+
+
+def project_dir(cfg, project) -> Path:
+    """The project's directory: the first workspace root that holds it."""
+    if not project or project.startswith(("/", ".")) or ".." in Path(project).parts:
+        raise ValueError(f"no such project: {project}")
+    for root in cfg.workspace_roots:
+        root = Path(root).resolve()
+        d = (root / project).resolve()
+        if root in d.parents and d.is_dir():
+            return d
+    raise ValueError(f"no such project: {project}")
+
+
+def is_trusted(directory) -> bool:
+    try:
+        data = json.loads((Path.home() / ".claude.json").read_text())
+    except Exception:
+        return False
+    projects = data.get("projects") or {}
+    d = Path(directory)
+    for p in (d, *d.parents):
+        if (projects.get(str(p)) or {}).get("hasTrustDialogAccepted"):
+            return True
+    return False
+
+
+def agents(cfg, max_age=4):
+    if time.time() - _agents_cache["t"] > max_age:
+        try:
+            _, out = run(cfg, ["agents", "--json", "--all"], timeout=20)
+            _agents_cache["v"] = json.loads(out[out.index("["):]) if "[" in out else []
+        except Exception:
+            pass
+        _agents_cache["t"] = time.time()
+    return _agents_cache["v"]
+
+
+def _capture_rc_url(cfg, bg_id, entry_key):
+    """Remote Control's link shows up in the session's output shortly after it starts."""
+    for _ in range(30):
+        time.sleep(3)
+        try:
+            _, out = run(cfg, ["logs", bg_id], timeout=20)
+        except Exception:
+            continue
+        m = RC_URL.findall(out)
+        if m:
+            with sessions.registry(cfg) as reg:
+                for e in reg:
+                    if e.get("key") == entry_key:
+                        e["rcUrl"] = m[-1]
+            return
+
+
+def _start_bg(cfg, cwd, name, prompt, permission, model, rc, resume=None):
+    args = ["--bg", "-n", name, "--permission-mode", permission]
+    if rc:
+        args += ["--remote-control", name]
+    if model:
+        args += ["--model", model]
+    if resume:
+        args += ["--resume", resume]
+    args.append(prompt)
+    code, out = run(cfg, args, cwd=cwd, timeout=90)
+    m = re.search(r"backgrounded\s*·\s*([0-9a-f]{6,})", out)
+    if not m:
+        raise RuntimeError(out.strip()[-600:] or f"claude exited {code}")
+    bg = m.group(1)
+    sid = None
+    for _ in range(20):
+        a = next((x for x in agents(cfg, max_age=0) if x.get("id") == bg), None)
+        if a and a.get("sessionId"):
+            sid = a["sessionId"]
+            break
+        time.sleep(1)
+    return bg, sid
+
+
+def launch_bg(cfg, project, prompt, name=None, permission="auto", model=None, rc=True):
+    cwd = project_dir(cfg, project)
+    if not is_trusted(cwd):
+        raise NotTrusted(NOT_TRUSTED)
+    permission = permission if permission in PERMS else "auto"
+    name = re.sub(r"[^\w .:-]", "", (name or f"{Path(project).name} task"))[:60] or "orchAgent task"
+    key = os.urandom(5).hex()
+    bg, sid = _start_bg(cfg, cwd, name, preamble(cfg) + prompt.strip(), permission, model, rc)
+    entry = {"key": key, "id": bg, "sessionId": sid, "name": name, "project": project, "cwd": str(cwd),
+             "kind": "background", "permission": permission, "model": model, "rc": rc, "prompt": prompt[:4000],
+             "createdAt": store.now(), "status": "active", "rcUrl": None,
+             "history": [{"ts": store.now(), "event": "launched", "bg": bg}]}
+    with sessions.registry(cfg) as reg:
+        reg.append(entry)
+    if rc:
+        threading.Thread(target=_capture_rc_url, args=(cfg, bg, key), daemon=True).start()
+    return entry
+
+
+def find(cfg, key):
+    with sessions.registry(cfg, write=False) as reg:
+        return next((e for e in reg if e.get("key") == key), None)
+
+
+def agent_state(cfg, entry):
+    return next((x for x in agents(cfg) if x.get("sessionId") and x.get("sessionId") == entry.get("sessionId")), None) \
+        or next((x for x in agents(cfg) if entry.get("id") and x.get("id") == entry.get("id")), None)
+
+
+def message(cfg, key, text, kind="message", sender="user"):
+    """Mailbox delivery. A busy session gets it at the end of its turn. An idle background session is resumed
+    with the message, so it starts on it right away."""
+    e = find(cfg, key)
+    if not e or not e.get("sessionId"):
+        raise ValueError("unknown or not-yet-started session")
+    if kind == "notice":
+        sender = "master"
+    mailbox.post(cfg, e["sessionId"], text, sender=sender, kind=kind)
+    if e.get("kind") != "background":
+        return {"delivery": "mailbox (next turn boundary)"}
+    a = agent_state(cfg, e)
+    state = sessions.live_get(cfg, e["sessionId"]).get("state") or (a or {}).get("status")
+    if state == "busy":
+        return {"delivery": "queued; delivered when its current turn ends"}
+    if a and a.get("pid"):
+        run(cfg, ["stop", a["id"]], timeout=30)
+        time.sleep(1.5)
+    mail = mailbox.take(cfg, e["sessionId"])
+    bg, sid = _start_bg(cfg, e["cwd"], e["name"], mailbox.format(cfg, mail), e.get("permission") or "auto",
+                        e.get("model"), e.get("rc", True), resume=e["sessionId"])
+    with sessions.registry(cfg) as reg:
+        for x in reg:
+            if x.get("key") == key:
+                x["id"] = bg
+                if sid and sid != x.get("sessionId"):
+                    x.setdefault("previousIds", []).append(x.get("sessionId"))
+                    x["sessionId"] = sid
+                x["rcUrl"] = None
+                x["status"] = "active"
+                x.setdefault("history", []).append({"ts": store.now(), "event": "woken with message", "bg": bg})
+    if e.get("rc", True):
+        threading.Thread(target=_capture_rc_url, args=(cfg, bg, key), daemon=True).start()
+    return {"delivery": "session resumed with your message"}
+
+
+def stop(cfg, key):
+    e = find(cfg, key)
+    if not e:
+        raise ValueError("unknown session")
+    a = agent_state(cfg, e)
+    if e.get("kind") == "background" and a:
+        run(cfg, ["stop", a["id"]], timeout=30)
+    with sessions.registry(cfg) as reg:
+        for x in reg:
+            if x.get("key") == key:
+                x["status"] = "stopped"
+                x.setdefault("history", []).append({"ts": store.now(), "event": "stopped"})
+    return {"ok": True}
+
+
+def forget(cfg, key):
+    with sessions.registry(cfg) as reg:
+        for x in reg:
+            if x.get("key") == key:
+                x["status"] = "removed"
+    return {"ok": True}
+
+
+def overview(cfg):
+    """Registry entries enriched with live hook data and `claude agents` state (for the dashboard)."""
+    with sessions.registry(cfg, write=False) as reg:
+        entries = [dict(e) for e in reg if e.get("status") != "removed"]
+    missing = {e["desktopId"]: e for e in entries if e.get("desktopId") and not e.get("sessionId")}
+    if missing:
+        for cli_id, desk in sessions.desktop_cli_ids(set(missing)).items():
+            missing[desk]["sessionId"] = cli_id
+    for e in entries:
+        a = agent_state(cfg, e) if (e.get("sessionId") or e.get("id")) and e.get("kind") == "background" else None
+        e["agent"] = {k: a.get(k) for k in ("id", "status", "state", "pid")} if a else None
+        e["live"] = sessions.live_get(cfg, e.get("sessionId")) or None
+        e["pendingMail"] = len(mailbox.pending(cfg, e["sessionId"])) if e.get("sessionId") else 0
+    return entries

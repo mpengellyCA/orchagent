@@ -252,6 +252,34 @@ def cmd_watch(cfg, a):
     return events.watch(cfg)
 
 
+def cmd_relay(cfg, a):
+    from . import relay
+    if a.action == "show":
+        print(relay.show_json(cfg, a.id))
+    elif a.action == "inbox":
+        print(json.dumps(relay.inbox_thread(cfg, a.id), ensure_ascii=False, indent=1))
+    elif a.action == "mark":
+        if not a.rest or a.rest[0] not in ("delivered", "failed", "launched"):
+            raise ValueError("usage: orch relay mark <id> delivered|failed|launched <detail>")
+        print(relay.mark(cfg, a.id, a.rest[0], " ".join(a.rest[1:])))
+    else:
+        status = a.rest[0] if a.rest else "answered"
+        text = " ".join(a.rest[1:]).strip()
+        if not text or text == "-":
+            text = sys.stdin.read()
+        print(relay.reply(cfg, a.id, status, text))
+
+
+def cmd_launch(cfg, a):
+    from . import launcher
+    try:
+        e = launcher.launch_bg(cfg, a.project, " ".join(a.task), name=a.name, permission=a.permission, model=a.model)
+    except launcher.NotTrusted as ex:
+        print(str(ex), file=sys.stderr)
+        return 3
+    print(json.dumps({k: e.get(k) for k in ("key", "id", "sessionId", "name", "project", "cwd")}, indent=1))
+
+
 # ---------------------------------------------------------------- setup
 
 def cmd_setup(a):
@@ -329,6 +357,16 @@ def parser():
     s.add_argument("--revoke", metavar="ID")
     sub.add_parser("pending", help="master: open queue items")
     sub.add_parser("watch", help="master: the persistent event stream (runs as a plugin monitor)")
+    s = sub.add_parser("relay", help="master: desktop-relay requests and dashboard inbox threads")
+    s.add_argument("action", choices=("show", "mark", "inbox", "reply"))
+    s.add_argument("id")
+    s.add_argument("rest", nargs="*", help="mark: delivered|failed|launched <detail>; reply: <status> -")
+    s = sub.add_parser("launch", help="master: launch a managed background session")
+    s.add_argument("project")
+    s.add_argument("task", nargs="+")
+    s.add_argument("--name")
+    s.add_argument("--permission", default="auto")
+    s.add_argument("--model")
     sub.add_parser("snapshot", help="master: compact JSON state of every managed session")
     s = sub.add_parser("setup", help="write the config for this machine")
     s.add_argument("--user-name")
@@ -342,6 +380,7 @@ def parser():
 COMMANDS = {"status": cmd_report, "waiting": cmd_report, "blocked": cmd_report, "done": cmd_report,
             "report": cmd_report, "ask": cmd_ask, "join": cmd_join, "leave": cmd_leave, "whoami": cmd_whoami,
             "decide": cmd_decide, "answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending, "watch": cmd_watch,
+            "relay": cmd_relay, "launch": cmd_launch,
             "snapshot": cmd_snapshot}
 
 
@@ -360,8 +399,7 @@ def main(argv=None):
         except config.NotConfigured:
             print(NOT_SET_UP, file=sys.stderr)
             return 2
-        COMMANDS[a.cmd](cfg, a)
-        return 0
+        return COMMANDS[a.cmd](cfg, a) or 0
     except CliError as e:
         print(str(e), file=sys.stderr)
         return 2
