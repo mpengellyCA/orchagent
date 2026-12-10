@@ -1,0 +1,207 @@
+"""Permission gate for managed sessions (approach C: short hold, then queue).
+
+permission_request() handles the PermissionRequest hook; pre_tool_use() enforces the hard floor in every
+permission mode. Both return the full hook output object, or None for "print nothing" (the normal flow).
+"""
+import os
+import subprocess
+import time
+
+from . import judge as judge_mod
+from . import mailbox, policy, queue, sessions, store
+
+POLL = 0.5
+QUEUED = ("orchAgent is reviewing this as request {id} ({rule}). Don't wait. Carry on with other work or try "
+          "an alternative approach. You'll get an `[orchAgent]` message when it's decided; then retry the same call.")
+
+
+def queued_message(item):
+    return QUEUED.format(id=item["id"], rule=item.get("rule") or item.get("category"))
+
+
+def _branch(cwd):
+    try:
+        r = subprocess.run(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True,
+                           text=True, timeout=2)
+        return r.stdout.strip() or None if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def _exact_rule(tool, tool_input):
+    if tool == "Bash":
+        return tool_input.get("command", "")
+    for k in policy.FILE_KEYS:
+        if tool_input.get(k):
+            return tool_input[k]
+    return None
+
+
+def _pr_out(behavior, message=None, updated=None):
+    d = {"behavior": behavior}
+    if behavior == "deny":
+        d["message"] = message or "denied by orchAgent"
+        d["interrupt"] = False
+    if updated:
+        d["updatedPermissions"] = updated
+    return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": d}}
+
+
+def _ptu_out(decision, reason):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
+                                   "permissionDecisionReason": reason}}
+
+
+def _decision_out(cfg, item):
+    """Hook output for a decided item; consumes a `once` decision."""
+    d = item["decision"]
+    if d.get("scope") == "once":
+        queue.consume(cfg, item["id"])
+    if d["behavior"] == "allow":
+        updated = None
+        if d.get("scope") == "session":
+            rc = _exact_rule(item.get("tool", ""), item.get("input") or {})
+            if rc:
+                updated = [{"type": "addRules", "rules": [{"toolName": item["tool"], "ruleContent": rc}],
+                            "behavior": "allow", "destination": "session"}]
+        return _pr_out("allow", updated=updated)
+    return _pr_out("deny", f"orchAgent: request {item['id']} was denied: {d.get('reason') or 'no reason given'}. "
+                           "Try an alternative approach.")
+
+
+def is_interactive(entry):
+    if (entry or {}).get("kind") == "background":
+        return False
+    return not os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk")
+
+
+def _context(cfg, event):
+    sid = event.get("session_id")
+    entry = sessions.managed_entry(cfg, sid)
+    if not entry:
+        return None
+    cwd = event.get("cwd") or entry.get("cwd") or os.getcwd()
+    tool = event.get("tool_name") or ""
+    inp = event.get("tool_input") or {}
+    project = entry.get("project") or cfg.project_of(cwd)
+    return sid, entry, cwd, tool, inp, project
+
+
+def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, judge=judge_mod.run,
+                       interactive=None):
+    ctx = _context(cfg, event)
+    if not ctx:
+        return None
+    sid, entry, cwd, tool, inp, project = ctx
+    fp = queue.fingerprint(tool, inp)
+
+    # 1. retry fast path
+    hit = queue.find_decision(cfg, sid, fp)
+    if hit:
+        return _decision_out(cfg, hit)
+
+    # 2. policy fast path
+    branch = _branch(cwd)
+    v = policy.evaluate(cfg, project, tool, inp, cwd, branch)
+    if v.category == "deny":
+        return _pr_out("deny", f"orchAgent policy never allows this ({v.rule}). Find another way.")
+    if v.category == "allow":
+        queue._log(cfg, "policy_allow", sessionId=sid, project=project, tool=tool, rule=v.rule, by="policy")
+        return _pr_out("allow")
+
+    # 3. presence: the user is at this session, so judge items get the normal prompt
+    if v.category == "judge":
+        last = store.parse_ts(sessions.live_get(cfg, sid).get("lastPromptAt"))
+        if last and time.time() - last < cfg.presence_seconds:
+            sessions.live_update(cfg, sid, needs=f"permission prompt shown to the user: {tool}",
+                                 needsAt=store.now())
+            return None
+
+    # 4. queue it (one open item per fingerprint)
+    item = queue.find_open(cfg, sid, fp) or queue.create(
+        cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch, fingerprint=fp,
+        category=v.category, rule=v.rule)
+
+    if v.category == "floor":  # needs the user: never held
+        if item.get("status") != "escalated":
+            item = queue.escalate(cfg, item["id"], f"floor: {v.rule}")
+        if sessions.master_alive(cfg):
+            return _pr_out("deny", queued_message(item))
+        queue.note(cfg, item["id"], "fell through to prompt")
+        return None
+
+    # 5. hold
+    if interactive is None:
+        interactive = is_interactive(entry)
+    hold = cfg.interactive_hold_seconds if interactive else cfg.hold_seconds
+    deadline = clock() + hold
+    alive = sessions.master_alive(cfg)
+    while alive and clock() < deadline:
+        sleep(POLL)
+        cur = queue.get(cfg, item["id"]) or item
+        if cur.get("status") == "decided":
+            return _decision_out(cfg, cur)
+        alive = sessions.master_alive(cfg)
+
+    cur = queue.get(cfg, item["id"]) or item
+    if cur.get("status") == "decided":
+        return _decision_out(cfg, cur)
+
+    # 6. master offline: the judge, then the human prompt
+    if not alive:
+        if judge(cfg, cur) == "allow":
+            decided = queue.decide(cfg, cur["id"], "allow", "once", "judge", "offline judge: routine")
+            return _decision_out(cfg, decided)
+        queue.note(cfg, cur["id"], "fell through to prompt")
+        return None
+
+    # 7. master live but undecided: queue and carry on
+    return _pr_out("deny", queued_message(cur))
+
+
+def pre_tool_use(cfg, event):
+    """Hard floor in every permission mode: floor calls without a decision are queued and denied."""
+    ctx = _context(cfg, event)
+    if not ctx:
+        return None
+    sid, entry, cwd, tool, inp, project = ctx
+    v = policy.evaluate(cfg, project, tool, inp, cwd, _branch(cwd) if tool == "Bash" else None)
+    if v.category != "floor":
+        return None
+    fp = queue.fingerprint(tool, inp)
+    hit = queue.find_decision(cfg, sid, fp)
+    if hit:
+        d = hit["decision"]
+        if d.get("scope") == "once":
+            queue.consume(cfg, hit["id"])
+        if d["behavior"] == "allow":
+            return _ptu_out("allow", f"orchAgent: request {hit['id']} approved by {d.get('by')}")
+        return _ptu_out("deny", f"orchAgent: request {hit['id']} was denied: {d.get('reason') or ''}")
+    item = queue.find_open(cfg, sid, fp)
+    if not item:
+        item = queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, fingerprint=fp,
+                            category="floor", rule=v.rule)
+    if item.get("status") != "escalated":
+        item = queue.escalate(cfg, item["id"], f"floor: {v.rule}")
+    return _ptu_out("deny", queued_message(item))
+
+
+def _safe(fn, cfg, event, **kw):
+    try:
+        return fn(cfg, event, **kw)
+    except Exception as e:
+        try:
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            with open(cfg.state_dir / "hook-errors.log", "a") as fh:
+                fh.write(f"{store.now()} gate.{fn.__name__} {e!r}\n")
+        except Exception:
+            pass
+        return None
+
+
+def safe_permission_request(cfg, event, **kw):
+    return _safe(permission_request, cfg, event, **kw)
+
+
+def safe_pre_tool_use(cfg, event):
+    return _safe(pre_tool_use, cfg, event)
