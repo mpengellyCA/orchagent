@@ -276,3 +276,16 @@ The internal module boundaries, the polling details, the dashboard styling, the 
 - If the user has typed into a managed session in the last 5 minutes, the gate steps aside for `judge` items: the user gets the normal prompt in that session, and the master is told the outcome through live state.
 - Floor items still go through the queue, so the decision is visible to the master.
 - Routing resumes after 5 minutes without input. The window is the config key `gate.presence_seconds = 300`.
+
+## 11. Spike results (2026-12-10, Claude Code 2.1.341, interactive TUI in tmux)
+
+1. **The dialog shows while the gate holds.** In `default` mode the permission dialog appeared at once while the `PermissionRequest` hook slept for 20 s. When the hook returned `allow`, the dialog closed and the command ran, marked "Allowed by PermissionRequest hook".
+2. **A human answer wins and kills the hook.** Clicking "No" during the hold interrupted the call. The hook process was terminated: it never logged its ALLOW, and the file wasn't created. The late hook output is discarded.
+3. **Auto mode skips PermissionRequest.** In `auto` mode, `git push --force origin main` was allowed by the classifier and the PermissionRequest hook never fired. That confirms §5.4: floor enforcement must live in `PreToolUse`.
+
+**Decisions taken from this:**
+- Keep the hold for interactive sessions too: `interactive_hold_seconds` defaults to `hold_seconds`. The race is harmless. A human who is present can click, which ends the gate. Otherwise the master's decision closes the dialog.
+- The gate must handle being killed mid-hold:
+  - It records its pid in the queue item.
+  - On SIGTERM it marks the item `answered_locally`.
+  - As a backstop, the watcher and the PostToolUse/Stop hooks sweep pending items whose gate pid is no longer alive and mark them `answered_locally`, so the master never decides an item that is already resolved.

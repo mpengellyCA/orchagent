@@ -231,6 +231,71 @@ class GateTest(unittest.TestCase):
             queue.create = orig
 
 
+class GateKilledTest(unittest.TestCase):
+    """Spike result: a human answering the dialog kills the PermissionRequest hook mid-hold."""
+
+    def setUp(self):
+        self.t = TempConfig(hold_seconds=45).__enter__()
+        self.cfg = self.t.cfg
+        self.repo = self.t.root / "Projects" / "demo-app"
+        self.repo.mkdir()
+        sessions.register(self.cfg, "s1", "task", str(self.repo), "joined")
+        sessions.master_heartbeat(self.cfg)
+
+    def tearDown(self):
+        self.t.__exit__()
+
+    def test_sigterm_marks_answered_locally(self):
+        import json as _json
+        import os as _os
+        import signal
+        import sys as _sys
+        hook = Path(__file__).resolve().parent.parent / "plugins" / "orchagent" / "scripts" / "hook.py"
+        ev = {"session_id": "s1", "cwd": str(self.repo), "tool_name": "Bash", "tool_input": {"command": "touch x"}}
+        proc = subprocess.Popen([_sys.executable, str(hook), "PermissionRequest"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True, env=dict(_os.environ, ORCH_CONFIG=str(self.t.path)))
+        proc.stdin.write(_json.dumps(ev))
+        proc.stdin.close()
+        deadline = time.time() + 10
+        while time.time() < deadline and not queue.list(self.cfg):
+            time.sleep(0.05)
+        items = queue.list(self.cfg)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["gatePid"], proc.pid)
+        time.sleep(0.3)
+        proc.send_signal(signal.SIGTERM)
+        out = proc.stdout.read()
+        self.assertEqual(proc.wait(timeout=10), 0)
+        self.assertEqual(out, "")
+        self.assertEqual(queue.get(self.cfg, items[0]["id"])["status"], "answered_locally")
+
+    def test_normal_exit_clears_gate_pid(self):
+        ft = FakeTime(lambda n: sessions.master_heartbeat(self.cfg))
+        gate.permission_request(self.cfg, {"session_id": "s1", "cwd": str(self.repo), "tool_name": "Bash",
+                                           "tool_input": {"command": "touch x"}},
+                                clock=ft.clock, sleep=ft.sleep, judge=no_judge, interactive=False)
+        item = queue.list(self.cfg)[0]
+        self.assertIsNone(item.get("gatePid"))
+        self.assertEqual(queue.sweep_dead_gates(self.cfg), [])
+        self.assertEqual(queue.get(self.cfg, item["id"])["status"], "pending")
+
+    def test_sweep_dead_gate(self):
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        a = queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "a"},
+                         category="judge", rule="judge", gatePid=dead.pid)
+        b = queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "b"},
+                         category="judge", rule="judge", gatePid=__import__("os").getpid())
+        c = queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "c"},
+                         category="judge", rule="judge")
+        self.assertEqual(queue.sweep_dead_gates(self.cfg), [a["id"]])
+        self.assertEqual(queue.get(self.cfg, a["id"])["status"], "answered_locally")
+        self.assertEqual(queue.get(self.cfg, b["id"])["status"], "pending")
+        self.assertEqual(queue.get(self.cfg, c["id"])["status"], "pending")
+        with self.assertRaises(ValueError):
+            queue.decide(self.cfg, a["id"], "allow", "once", "master", "late")
+
+
 class JudgeTest(unittest.TestCase):
     def setUp(self):
         self.t = TempConfig().__enter__()

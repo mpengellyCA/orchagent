@@ -114,6 +114,8 @@ def main():
                 out(res)
 
     elif event == "PostToolUse":
+        if managed:
+            queue.sweep_dead_gates(cfg, sid)
         if managed and data.get("tool_name") == "AskUserQuestion":
             qs = (data.get("tool_input") or {}).get("questions") or []
             q = qs[0] if qs else {}
@@ -141,6 +143,7 @@ def main():
 
     elif event == "Stop":
         if managed:
+            queue.sweep_dead_gates(cfg, sid)
             mail = mailbox.take(cfg, sid)
             if mail:
                 sessions.live_update(cfg, sid, **base, state="busy", tool="reading orchAgent message")

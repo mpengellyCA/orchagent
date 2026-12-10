@@ -109,6 +109,8 @@ def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
         raise ValueError("only the user can grant session scope; the master and the judge grant once")
 
     def apply(item):
+        if item.get("status") in ("answered_locally", "answered_in_session"):
+            raise ValueError(f"{item_id} was already answered in the session ({item['status']}); nothing to decide")
         if scope == "session" and item.get("category") == "floor":
             raise ValueError(f"{item_id} is a floor item ({item.get('rule')}); session scope never covers the floor")
         if scope == "session" and item.get("type") != "permission":
@@ -184,6 +186,45 @@ def find_open(cfg, session_id, fp):
                 and it.get("type") == "permission" and it.get("fingerprint") == fp):
             return it
     return None
+
+
+def pid_alive(pid) -> bool:
+    try:
+        with open(f"/proc/{int(pid)}/stat") as fh:
+            return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def mark_answered_locally(cfg, item_id, why="the user answered the permission dialog in the session"):
+    """The human answered the dialog while the gate held it (Claude Code killed the gate)."""
+    changed = []
+
+    def apply(item):
+        if item.get("status") in OPEN:
+            item["status"] = "answered_locally"
+            item["note"] = why
+            item["answeredAt"] = store.now()
+            item.pop("gatePid", None)
+            changed.append(True)
+
+    _update(cfg, item_id, apply)
+    if changed:
+        _log(cfg, "answered_locally", id=item_id)
+    return bool(changed)
+
+
+def sweep_dead_gates(cfg, session_id=None) -> list:
+    """Open permission items whose holding gate process died (killed by a local answer) → answered_locally."""
+    out = []
+    for it in list_items(cfg, "open"):
+        if it.get("type") != "permission" or not it.get("gatePid"):
+            continue
+        if session_id and it.get("sessionId") != session_id:
+            continue
+        if not pid_alive(it["gatePid"]) and mark_answered_locally(cfg, it["id"]):
+            out.append(it["id"])
+    return out
 
 
 def consume(cfg, item_id):

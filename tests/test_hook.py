@@ -124,6 +124,19 @@ class HookTest(unittest.TestCase):
         self.assertEqual(items[0]["options"], ["sqlite", "postgres"])
         self.assertIn("sqlite", items[0]["answer"])
 
+    def test_post_tool_use_and_stop_sweep_dead_gates(self):
+        self.manage()
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        a = queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "a"},
+                         category="judge", rule="judge", gatePid=dead.pid)
+        self.hook("PostToolUse", {"tool_name": "Bash", "tool_input": {"command": "a"}, "tool_response": {}})
+        self.assertEqual(queue.get(self.cfg, a["id"])["status"], "answered_locally")
+        b = queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "b"},
+                         category="judge", rule="judge", gatePid=dead.pid)
+        self.hook("Stop", {})
+        self.assertEqual(queue.get(self.cfg, b["id"])["status"], "answered_locally")
+
     def test_session_end(self):
         self.hook("SessionEnd", {"reason": "exit"})
         self.assertEqual(sessions.live_get(self.cfg, "s1")["state"], "ended")

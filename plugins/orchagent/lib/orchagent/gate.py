@@ -4,6 +4,7 @@ permission_request() handles the PermissionRequest hook; pre_tool_use() enforces
 permission mode. Both return the full hook output object, or None for "print nothing" (the normal flow).
 """
 import os
+import signal
 import subprocess
 import time
 
@@ -20,12 +21,15 @@ def queued_message(item):
 
 
 def _branch(cwd):
-    try:
-        r = subprocess.run(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True,
-                           text=True, timeout=2)
-        return r.stdout.strip() or None if r.returncode == 0 else None
-    except Exception:
-        return None
+    """The current branch (also on a repo with no commits yet), else None."""
+    for args in (["symbolic-ref", "--short", "-q", "HEAD"], ["rev-parse", "--abbrev-ref", "HEAD"]):
+        try:
+            r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=2)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except Exception:
+            return None
+    return None
 
 
 def _exact_rule(tool, tool_input):
@@ -130,7 +134,40 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
         queue.note(cfg, item["id"], "fell through to prompt")
         return None
 
-    # 5. hold
+    # 5. hold. If the human answers the dialog meanwhile, Claude Code kills this process (spike, spec §11):
+    # the SIGTERM handler marks the item answered_locally; a SIGKILL is caught later by sweep_dead_gates.
+    return _hold(cfg, item, entry, clock, sleep, judge, interactive)
+
+
+def _on_term(cfg, item_id):
+    def handler(signum, frame):
+        try:
+            queue.mark_answered_locally(cfg, item_id)
+        finally:
+            raise SystemExit(0)
+    return handler
+
+
+def _hold(cfg, item, entry, clock, sleep, judge, interactive):
+    queue._update(cfg, item["id"], lambda it: it.__setitem__("gatePid", os.getpid()))
+    old = {}
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            old[sig] = signal.signal(sig, _on_term(cfg, item["id"]))
+        except (ValueError, OSError):  # not the main thread
+            pass
+    try:
+        return _hold_loop(cfg, item, entry, clock, sleep, judge, interactive)
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
+        try:
+            queue._update(cfg, item["id"], lambda it: it.pop("gatePid", None))
+        except KeyError:
+            pass
+
+
+def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive):
     if interactive is None:
         interactive = is_interactive(entry)
     hold = cfg.interactive_hold_seconds if interactive else cfg.hold_seconds
