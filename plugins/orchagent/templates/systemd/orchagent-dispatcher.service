@@ -1,0 +1,16 @@
+[Unit]
+Description=orchAgent inbox dispatcher (fallback inbox agent)
+After=orchagent.service
+
+[Service]
+Type=simple
+Environment=ORCH_CONFIG={config}
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH={path}
+ExecStart={python} {current}/server/dispatcher.py
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

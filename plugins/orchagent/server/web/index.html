@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>orchAgent · Mission Control</title>
+<link rel="stylesheet" href="/web/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">◆</span> orchAgent <span class="muted">Mission Control</span></div>
+  <nav class="tabs" id="tabs">
+    <button data-tab="overview" class="on">Overview</button>
+    <button data-tab="pending">Pending <span id="pendingBadge" class="badge" hidden></span></button>
+    <button data-tab="projects">Projects</button>
+    <button data-tab="sessions">Sessions</button>
+    <button data-tab="plans">Plans</button>
+    <button data-tab="inbox">Inbox <span id="inboxBadge" class="badge" hidden></span></button>
+  </nav>
+  <div class="topright">
+    <span id="scanInfo" class="muted small"></span>
+    <button id="launchBtn" class="primary" style="padding:5px 12px" title="Start a new managed Claude Code session in a project">＋ Launch session</button>
+    <button id="refreshBtn" class="ghost" title="Rescan now">↻ Rescan</button>
+    <button id="themeBtn" class="ghost" title="Toggle theme">◐</button>
+  </div>
+</header>
+
+<main>
+  <!-- OVERVIEW -->
+  <section id="tab-overview" class="tab on">
+    <div class="master card" id="masterCard"></div>
+    <div class="grid2">
+      <div class="card">
+        <div class="cardhead"><h2>orchAgent's team</h2><span class="muted small">sessions orchAgent directs · state · last word each way</span></div>
+        <div id="teamGrid" class="team"></div>
+      </div>
+      <div class="card">
+        <div class="cardhead"><h2>Comms</h2>
+          <div class="seg" id="commsFilter"><button data-c="team" class="on">orchAgent ↔ team</button><button data-c="all">All cross-session</button></div></div>
+        <div id="commsFeed" class="comms"></div>
+      </div>
+    </div>
+    <div class="kpis" id="kpis"></div>
+    <div class="grid2">
+      <div class="card">
+        <div class="cardhead"><h2>Briefing</h2><span class="muted small" id="briefTs"></span></div>
+        <div id="briefing" class="briefing"></div>
+      </div>
+      <div class="card">
+        <div class="cardhead"><h2>Needs attention</h2><span class="muted small" id="attnCount"></span></div>
+        <ul id="attention" class="attn"></ul>
+      </div>
+    </div>
+    <div class="card" id="managedCard">
+      <div class="cardhead"><h2>Managed sessions</h2><span class="muted small">launched or joined via orchAgent · message, pause, stop, Remote Control</span></div>
+      <div id="managedGrid" class="livegrid"></div>
+    </div>
+    <div class="card">
+      <div class="cardhead"><h2>Running now</h2><span class="muted small">live Claude Code processes · refreshes every 20s</span></div>
+      <div id="liveGrid" class="livegrid"></div>
+    </div>
+    <div class="card">
+      <div class="cardhead">
+        <h2>Activity · last 30 days</h2>
+        <div class="seg" id="heatMetric">
+          <button data-m="both" class="on">Combined</button><button data-m="turns">Claude turns</button><button data-m="commits">Commits</button>
+        </div>
+      </div>
+      <div id="heatmap" class="heatwrap"></div>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <div class="cardhead"><h2>Claude spend by project</h2><span class="muted small">all-time, from session cost records</span></div>
+        <div id="spendChart"></div>
+      </div>
+      <div class="card">
+        <div class="cardhead"><h2>Portfolio by family</h2><span class="muted small">active = touched in last 14 days</span></div>
+        <div id="familyChart"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- PENDING -->
+  <section id="tab-pending" class="tab">
+    <div class="card">
+      <div class="cardhead"><h2>Pending approvals and questions</h2><span class="muted small" id="pendingInfo">from managed sessions · the master decides most; escalated items wait for you</span></div>
+      <div id="pendingList" class="pendlist"></div>
+    </div>
+    <div class="card">
+      <div class="cardhead"><h2>Delegations</h2><span class="muted small">standing decisions you gave the master, per project</span></div>
+      <div id="delegList"></div>
+    </div>
+  </section>
+
+  <!-- PROJECTS -->
+  <section id="tab-projects" class="tab">
+    <div class="filters">
+      <input id="projSearch" placeholder="Search projects…" type="search">
+      <select id="projFamily"><option value="">All families</option></select>
+      <select id="projActivity">
+        <option value="">Any activity</option><option value="7">Active ≤ 7d</option><option value="30">Active ≤ 30d</option>
+        <option value="90">Active ≤ 90d</option><option value="stale">Dormant &gt; 90d</option>
+      </select>
+      <label class="chk"><input type="checkbox" id="projClaude"> With Claude sessions</label>
+      <label class="chk"><input type="checkbox" id="projDirty"> Uncommitted work</label>
+      <span class="muted small" id="projCount"></span>
+    </div>
+    <div class="card flush">
+      <table class="tbl" id="projTable">
+        <thead><tr>
+          <th data-sort="name">Project</th><th data-sort="family">Family</th><th>Stack</th><th data-sort="branch">Branch</th>
+          <th data-sort="dirty" class="num">Uncommitted</th><th data-sort="sessions" class="num">Sessions</th>
+          <th data-sort="cost" class="num">Spend</th><th>90-day commits</th><th data-sort="lastActivity">Last activity</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SESSIONS -->
+  <section id="tab-sessions" class="tab">
+    <div class="filters">
+      <input id="sessSearch" placeholder="Search sessions, prompts…" type="search">
+      <select id="sessProject"><option value="">All projects</option></select>
+      <select id="sessState"><option value="">Any state</option><option value="working">Working</option><option value="open">Open (live, idle)</option><option value="needs_input">Needs input</option><option value="idle">Idle</option><option value="archived">Archived</option></select>
+      <label class="chk"><input type="checkbox" id="sessOther"> Include sessions outside the workspaces</label>
+      <span class="muted small" id="sessCount"></span>
+    </div>
+    <div class="card">
+      <div class="cardhead"><h2>Session timeline</h2><span class="muted small">bar = first → last activity · width of dot = turns</span></div>
+      <div id="timeline"></div>
+    </div>
+    <div id="sessList" class="sesslist"></div>
+  </section>
+
+  <!-- PLANS -->
+  <section id="tab-plans" class="tab">
+    <div class="filters">
+      <input id="planSearch" placeholder="Search plans…" type="search">
+      <select id="planProject"><option value="">All projects</option></select>
+      <label class="chk"><input type="checkbox" id="planChecklist"> Only checklists</label>
+      <span class="muted small" id="planCount"></span>
+    </div>
+    <div class="planlayout">
+      <div id="planList" class="planlist"></div>
+      <article id="planView" class="card planview"><p class="muted">Select a plan to read it here.</p></article>
+    </div>
+  </section>
+
+  <!-- INBOX -->
+  <section id="tab-inbox" class="tab">
+    <div class="card">
+      <div class="cardhead"><h2>Message the orchestrator</h2><span id="dispatcherInfo" class="small"></span></div>
+      <p class="muted small" style="margin:-4px 0 10px">Messages go to your <b>orchAgent</b> session, which answers here and directs its team. If orchAgent is offline, a read-only fallback agent answers instead, and anything that needs changes waits for your <b>Approve plan</b>. Ctrl+Enter sends.</p>
+      <div class="composer">
+        <div class="picker" id="picker">
+          <div class="pickbox" id="pickBox"><span id="pickChips"></span><input id="pickInput" autocomplete="off" placeholder="Which project? Type to search, or leave empty for general" aria-label="Projects for this message" role="combobox" aria-expanded="false" aria-controls="pickMenu"></div>
+          <div class="quick" id="quickPicks"></div>
+        </div>
+        <textarea id="msgText" rows="3" placeholder="Ask or assign something… Type @ to tag a project inline. Ctrl+Enter sends."></textarea>
+        <button id="msgSend" class="primary">Send</button>
+      </div>
+    </div>
+    <div class="threadfilter" id="threadFilter"></div>
+    <div id="inboxList" class="inbox"></div>
+  </section>
+</main>
+
+<aside id="drawer" class="drawer" hidden>
+  <button class="ghost close" id="drawerClose">✕</button>
+  <div id="drawerBody"></div>
+</aside>
+<div id="tip" class="tip" hidden></div>
+<div id="pickMenu" class="pickmenu" role="listbox" hidden></div>
+<div id="launchModal" class="modal" hidden>
+  <div class="modalbox card">
+    <div class="cardhead"><h2>Launch a managed session</h2><button class="ghost" id="launchClose">✕</button></div>
+    <div class="form">
+      <label>Project</label><select id="lProject"></select>
+      <label>Name</label><input id="lName" placeholder="Short name shown in Remote Control and the dashboard, e.g. “Fix lead import”">
+      <label>Task</label><textarea id="lPrompt" rows="6" placeholder="What should this session do? Be specific about scope, what done looks like, and what it must not touch."></textarea>
+      <label>Runs as</label>
+      <div class="radios">
+        <label><input type="radio" name="lType" value="background" checked> Background session with <b>Remote Control</b> <span class="tert">(starts now; control it from your phone or claude.ai)</span></label>
+        <label><input type="radio" name="lType" value="desktop"> Desktop-app session <span class="tert">(shows in your sidebar; launched by the orchAgent master session)</span></label>
+      </div>
+      <label>Permissions</label><select id="lPerm"><option value="auto" selected>auto (classifier-gated, recommended)</option><option value="acceptEdits">acceptEdits</option><option value="plan">plan</option><option value="manual">manual</option></select>
+      <label>Model</label><select id="lModel"><option value="">Default</option><option value="opus">Opus</option><option value="sonnet">Sonnet</option><option value="haiku">Haiku</option></select>
+      <span></span><div><button class="primary" id="lGo">Launch</button> <span id="lMsg" class="small muted"></span></div>
+    </div>
+  </div>
+</div>
+
+<script src="/web/app.js"></script>
+</body>
+</html>

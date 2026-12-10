@@ -1,0 +1,14 @@
+[Unit]
+Description=orchAgent Mission Control dashboard
+After=network.target
+
+[Service]
+Type=simple
+Environment=ORCH_CONFIG={config}
+Environment=PYTHONUNBUFFERED=1
+ExecStart={python} {current}/server/server.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

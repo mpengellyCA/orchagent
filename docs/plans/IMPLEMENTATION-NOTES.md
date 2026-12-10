@@ -60,3 +60,27 @@ ambiguous or wrong. Each entry: what was decided, and why.
 - `orch watch` also writes `state_dir/relay.json` (the old dashboard's "relay live" heartbeat).
 - `claude plugin validate` warns that claude.ai refuses plugins with a `bin/` folder; Claude Code loads
   it, and the spec relies on `bin/orch` being on PATH, so it stays.
+
+## Task 10-12
+
+- Relay requests of kind `notice` (decision and answer notices for desktop children) are delivered
+  verbatim. `orch relay show` resolves `launch_desktop` cwd through the workspace roots.
+- `launch` trust check accepts a trusted parent directory too. `ORCH_CLAUDE` still overrides `claude_bin`.
+- A decision/answer for a background child whose live state is idle, ended or unknown resumes it
+  through `launcher.message`; a busy one gets the mailbox (delivered at its turn end).
+- Skills: a small `status` skill is kept (the existing install has `/orchagent:status`). There is no
+  `LAUNCH` event line: desktop launch requests arrive as `DELIVER` (as before).
+- Dashboard: `server/store.py` is the old inbox/request store on top of the configured state dir;
+  `server.py`, `scanner.py`, `dispatcher.py` take the config through `init(cfg)`. The scanner indexes
+  every workspace root (a project name found under an earlier root shadows later ones). Project
+  families are no longer hard-coded: `<state_dir>/families.json` holds `[[regex, family], …]`, and the
+  web UI orders families by that file. The dispatcher runs its agents in the state directory (so a
+  `CLAUDE.md` in a parent folder still applies) with `--add-dir` for each root. Inbox entries from the
+  dashboard use the sender `user`; any sender that isn't `agent`/`master`/`orchAgent` is read as the user.
+- New endpoints also include `GET /api/config` (user name, port, floor categories).
+- `orch service install` writes `orchagent.service` and `orchagent-dispatcher.service` to
+  `~/.config/systemd/user` (`$ORCH_SYSTEMD_DIR` and `$ORCH_SYSTEMCTL` override for tests), pointing
+  at `<state_dir>/current`. The dispatcher unit sets `PATH` so `claude` resolves.
+- Browser check (Task 12 step 4) used Playwright's headless Chromium in a scratch dir: the Pending tab
+  rendered three fake items (no "Approve for session" on the floor item), the delegation list showed,
+  and "Approve once" decided the item by `user`, posted the mail notice and updated the badge.

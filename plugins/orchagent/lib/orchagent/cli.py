@@ -280,6 +280,28 @@ def cmd_launch(cfg, a):
     print(json.dumps({k: e.get(k) for k in ("key", "id", "sessionId", "name", "project", "cwd")}, indent=1))
 
 
+def cmd_service(cfg, a):
+    from . import service
+    if a.action == "install":
+        units, results = service.install(cfg)
+        for u in units:
+            print(f"wrote {u}")
+        bad = [o for code, o in results if code != 0]
+        for o in bad:
+            print(o, file=sys.stderr)
+        print(f"dashboard: http://127.0.0.1:{cfg.port}" if not bad else "systemctl reported errors (above)")
+        return 1 if bad else 0
+    if a.action == "uninstall":
+        for code, o in service.uninstall(cfg):
+            if o:
+                print(o)
+        print("orchAgent units removed")
+        return 0
+    code, o = service.status(cfg)
+    print(o or ("active" if code == 0 else "inactive"))
+    return 0
+
+
 # ---------------------------------------------------------------- setup
 
 def cmd_setup(a):
@@ -368,6 +390,8 @@ def parser():
     s.add_argument("--permission", default="auto")
     s.add_argument("--model")
     sub.add_parser("snapshot", help="master: compact JSON state of every managed session")
+    s = sub.add_parser("service", help="install, remove or check the dashboard's systemd user units")
+    s.add_argument("action", choices=("install", "uninstall", "status"))
     s = sub.add_parser("setup", help="write the config for this machine")
     s.add_argument("--user-name")
     s.add_argument("--workspace", action="append", help="a workspace root (repeatable)")
@@ -380,7 +404,7 @@ def parser():
 COMMANDS = {"status": cmd_report, "waiting": cmd_report, "blocked": cmd_report, "done": cmd_report,
             "report": cmd_report, "ask": cmd_ask, "join": cmd_join, "leave": cmd_leave, "whoami": cmd_whoami,
             "decide": cmd_decide, "answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending, "watch": cmd_watch,
-            "relay": cmd_relay, "launch": cmd_launch,
+            "relay": cmd_relay, "launch": cmd_launch, "service": cmd_service,
             "snapshot": cmd_snapshot}
 
 

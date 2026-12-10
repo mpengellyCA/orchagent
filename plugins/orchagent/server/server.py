@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""orchAgent Mission Control dashboard: http://127.0.0.1:<port> (localhost only).
+
+Reads the orchAgent config (ORCH_CONFIG or ~/.config/orchagent/config.toml). Writes only inside the state
+directory. Rescans every 45 s in the background.
+"""
+import json, threading, time, uuid, datetime as dt, sys, os
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "lib"))
+import scanner  # noqa: E402
+import store  # noqa: E402
+from orchagent import config, launcher, policy, queue  # noqa: E402
+from orchagent import relay as orch_relay  # noqa: E402
+
+WEB = HERE / "web"
+CFG = DATA = INBOX = INSIGHTS = OVERRIDES = None
+PORT = 7420
+lock = threading.Lock()
+state = {"inv": None, "scanning": False}
+
+
+def init(cfg, port=None):
+    global CFG, DATA, INBOX, INSIGHTS, OVERRIDES, PORT
+    CFG = cfg
+    store.init(cfg)
+    scanner.init(cfg)
+    DATA = Path(cfg.state_dir)
+    INBOX = DATA / "inbox.json"
+    INSIGHTS = DATA / "insights.json"
+    OVERRIDES = DATA / "projects.overrides.json"
+    PORT = int(port if port is not None else os.environ.get("ORCH_PORT") or cfg.port)
+    state["inv"] = None
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def read_json(p, default):
+    try:
+        return json.loads(p.read_text())
+    except Exception:
+        return default
+
+
+def write_json(p, obj):
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=1))
+    tmp.replace(p)
+
+
+def rescan():
+    if state["scanning"]:
+        return
+    state["scanning"] = True
+    try:
+        inv = scanner.main()
+        with lock:
+            state["inv"] = inv
+    except Exception as e:
+        print("scan failed:", e, file=sys.stderr)
+    finally:
+        state["scanning"] = False
+
+
+def loop():
+    while True:
+        rescan()
+        time.sleep(45)
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype="application/json"):
+        b = body if isinstance(body, bytes) else (json.dumps(body) if ctype == "application/json" else body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}")
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        if u.path in ("/", "/index.html"):
+            return self.send(200, (WEB / "index.html").read_bytes(), "text/html")
+        if u.path.startswith("/web/"):
+            f = (WEB / u.path[5:]).resolve()
+            if WEB in f.parents and f.is_file():
+                ct = {".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml"}.get(f.suffix, "text/plain")
+                return self.send(200, f.read_bytes(), ct)
+            return self.send(404, {"error": "not found"})
+        if u.path == "/api/inventory":
+            if q.get("refresh") or state["inv"] is None:
+                rescan()
+            with lock:
+                inv = state["inv"] or read_json(DATA / "inventory.json", {})
+            return self.send(200, inv)
+        if u.path == "/api/insights":
+            return self.send(200, read_json(INSIGHTS, {}))
+        if u.path == "/api/inbox":
+            return self.send(200, store.read())
+        if u.path == "/api/managed":
+            return self.send(200, launcher.overview(CFG))
+        if u.path == "/api/queue":
+            return self.send(200, queue.list(CFG, (q.get("status") or [None])[0] or None))
+        if u.path == "/api/delegations":
+            return self.send(200, policy.list_delegations(CFG))
+        if u.path == "/api/config":
+            return self.send(200, {"userName": CFG.user_name, "port": PORT,
+                                   "floor": policy.floor_names(CFG)})
+        if u.path == "/api/relay":
+            return self.send(200, read_json(DATA / "relay.json", {}))
+        if u.path == "/api/session-requests":
+            with store.requests(write=False) as r:
+                return self.send(200, r)
+        if u.path == "/api/dispatcher":
+            return self.send(200, read_json(DATA / "dispatcher.json", {}))
+        if u.path == "/api/doc":
+            proj, rel = q.get("project", [""])[0], q.get("path", [""])[0]
+            try:
+                base = launcher.project_dir(CFG, proj)
+            except ValueError:
+                return self.send(404, {"error": "not found"})
+            f = (base / rel).resolve()
+            if base in f.parents and f.suffix.lower() == ".md" and f.is_file():
+                return self.send(200, f.read_text(errors="ignore")[:400_000], "text/plain")
+            return self.send(404, {"error": "not found"})
+        return self.send(404, {"error": "not found"})
+
+    def same_origin(self):
+        """Block cross-site and DNS-rebinding requests: POSTs here can start agents."""
+        host = self.headers.get("Host", "")
+        if host not in (f"127.0.0.1:{PORT}", f"localhost:{PORT}"):
+            return False
+        origin = self.headers.get("Origin")
+        if origin and origin not in (f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"):
+            return False
+        return (self.headers.get("Content-Type") or "").startswith("application/json")
+
+    def queue_action(self, item_id, action, b):
+        """Dashboard buttons: the user decides or answers a queued item (by is always "user")."""
+        from orchagent import cli
+        if not queue.get(CFG, item_id):
+            return self.send(404, {"error": f"no queue item {item_id}"})
+        try:
+            if action == "decide":
+                behavior = b.get("behavior")
+                if behavior == "escalate":
+                    return self.send(400, {"error": "the dashboard decides; escalation is the master's"})
+                item = cli.apply_decision(CFG, item_id, behavior, b.get("scope") or "once", "user",
+                                          (b.get("reason") or "").strip() or ("approved on the dashboard"
+                                                                              if behavior == "allow" else "denied on the dashboard"))
+            elif action == "answer":
+                text = (b.get("text") or "").strip()
+                if not text:
+                    return self.send(400, {"error": "empty answer"})
+                item = cli.apply_answer(CFG, item_id, text, "user")
+            else:
+                return self.send(400, {"error": "bad action"})
+        except (ValueError, KeyError) as ex:
+            return self.send(400, {"error": str(ex.args[0] if ex.args else ex)})
+        return self.send(200, item)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        if not self.same_origin():
+            return self.send(403, {"error": "forbidden"})
+        if u.path == "/api/inbox":
+            b = self.body()
+            text = (b.get("text") or "").strip()
+            if not text:
+                return self.send(400, {"error": "empty"})
+            known = {p["name"] for p in (state["inv"] or {}).get("projects", [])}
+            projs = b.get("projects") or ([b["project"]] if b.get("project") else [])
+            projs = [p for p in dict.fromkeys(str(x) for x in projs) if not known or p in known][:8]
+            m = {"id": uuid.uuid4().hex[:10], "ts": now(), "from": "user", "text": text[:8000],
+                 "projects": projs, "project": projs[0] if projs else None, "status": "new", "replies": []}
+            with store.inbox() as msgs:
+                msgs.append(m)
+            return self.send(200, m)
+        if u.path == "/api/launch":
+            b = self.body()
+            project, prompt = (b.get("project") or "").strip(), (b.get("prompt") or "").strip()
+            if not project or not prompt:
+                return self.send(400, {"error": "project and prompt are required"})
+            if b.get("type") == "desktop":
+                with store.requests() as reqs:
+                    r = {"id": uuid.uuid4().hex[:10], "ts": now(), "kind": "launch_desktop", "sessionId": None,
+                         "title": (b.get("name") or project)[:60], "project": project, "text": prompt[:8000],
+                         "name": (b.get("name") or "")[:60], "permission": b.get("permission") or "auto",
+                         "model": b.get("model") or None, "status": "queued"}
+                    reqs.append(r)
+                return self.send(200, {"queued": r})
+            try:
+                e = launcher.launch_bg(CFG, project, prompt, b.get("name"), b.get("permission") or "auto",
+                                       b.get("model") or None, b.get("rc", True) is not False)
+            except Exception as ex:
+                return self.send(400, {"error": str(ex)})
+            return self.send(200, e)
+        mparts = u.path.strip("/").split("/")  # api/managed/<key>/<action>
+        if len(mparts) == 4 and mparts[:2] == ["api", "managed"]:
+            key, action = mparts[2], mparts[3]
+            b = self.body()
+            try:
+                if action == "message":
+                    text = (b.get("text") or "").strip()
+                    kind = "pause_report" if b.get("kind") == "pause_report" else "message"
+                    if kind == "pause_report":
+                        text = orch_relay.PAUSE_TEXT.format(user=CFG.user_name)
+                    if not text:
+                        return self.send(400, {"error": "empty"})
+                    return self.send(200, launcher.message(CFG, key, text, kind))
+                if action == "stop":
+                    return self.send(200, launcher.stop(CFG, key))
+                if action == "forget":
+                    return self.send(200, launcher.forget(CFG, key))
+            except Exception as ex:
+                return self.send(400, {"error": str(ex)})
+            return self.send(400, {"error": "bad action"})
+        if u.path == "/api/session-requests":
+            b = self.body()
+            sid, kind = b.get("sessionId") or "", b.get("kind")
+            text = (b.get("text") or "").strip()
+            if not sid.startswith("local_") or kind not in ("pause_report", "message") or (kind == "message" and not text):
+                return self.send(400, {"error": "need a desktop sessionId, kind pause_report|message, and text for messages"})
+            sess = next((s for s in (state["inv"] or {}).get("sessions", []) + (state["inv"] or {}).get("otherSessions", []) if s["id"] == sid), None)
+            if not sess:
+                return self.send(404, {"error": "unknown session"})
+            with store.requests() as reqs:
+                if any(r["sessionId"] == sid and r["status"] == "queued" and r["kind"] == kind for r in reqs):
+                    return self.send(409, {"error": "already queued for that session"})
+                r = {"id": uuid.uuid4().hex[:10], "ts": now(), "sessionId": sid, "title": sess["title"], "project": sess.get("project"),
+                     "kind": kind, "text": text[:4000], "status": "queued"}
+                reqs.append(r)
+                del reqs[:-200]
+            return self.send(200, r)
+        if u.path.startswith("/api/session-requests/") and u.path.endswith("/cancel"):
+            rid = u.path.split("/")[3]
+            with store.requests() as reqs:
+                r = next((x for x in reqs if x["id"] == rid and x["status"] == "queued"), None)
+                if not r:
+                    return self.send(409, {"error": "not queued"})
+                r["status"] = "cancelled"
+            return self.send(200, r)
+        qparts = u.path.strip("/").split("/")  # api/queue/<id>/decide|answer, api/delegations/<id>/revoke
+        if len(qparts) == 4 and qparts[:2] == ["api", "queue"]:
+            return self.queue_action(qparts[2], qparts[3], self.body())
+        if len(qparts) == 4 and qparts[:2] == ["api", "delegations"] and qparts[3] == "revoke":
+            try:
+                return self.send(200, policy.revoke_delegation(CFG, qparts[2]))
+            except KeyError as ex:
+                return self.send(404, {"error": str(ex.args[0])})
+        parts = u.path.strip("/").split("/")  # api/inbox/<id>/<action>
+        if len(parts) == 4 and parts[:2] == ["api", "inbox"]:
+            mid, action = parts[2], parts[3]
+            b = self.body()
+            with store.inbox() as msgs:
+                m = store.find(msgs, mid)
+                if not m:
+                    return self.send(404, {"error": "no such message"})
+                if action == "stop":
+                    if m.get("status") == "new":
+                        m["status"] = "stopped"
+                        m.setdefault("replies", []).append({"ts": now(), "from": "agent", "text": "Cancelled before an agent started.", "mode": "stopped"})
+                    elif m.get("status") == "working":
+                        m["stopRequested"] = True  # dispatcher kills the agent's process group
+                    else:
+                        return self.send(409, {"error": "nothing running"})
+                    return self.send(200, dict(m))
+                if m.get("status") == "working" and action != "status":
+                    return self.send(409, {"error": "agent is still working on this"})
+                if action == "reply":
+                    text = (b.get("text") or "").strip()
+                    if not text:
+                        return self.send(400, {"error": "empty"})
+                    m.setdefault("replies", []).append({"ts": now(), "from": "user", "text": text[:8000]})
+                    m["status"] = "new"
+                elif action == "approve":
+                    m.setdefault("replies", []).append({"ts": now(), "from": "user", "text": (b.get("text") or "Approved. Go ahead.")[:8000], "approval": True})
+                    m["approved"] = True
+                    m["status"] = "new"
+                elif action == "status" and b.get("status") in ("done", "new"):
+                    m["status"] = b["status"]
+                else:
+                    return self.send(400, {"error": "bad action"})
+                out = dict(m)
+            return self.send(200, out)
+        if u.path == "/api/overrides":
+            b = self.body()
+            name = b.get("project")
+            if not name:
+                return self.send(400, {"error": "project required"})
+            ov = read_json(OVERRIDES, {})
+            cur = ov.get(name, {})
+            for k in ("priority", "status", "notes", "family", "summary"):
+                if k in b:
+                    if b[k] in (None, ""):
+                        cur.pop(k, None)
+                    else:
+                        cur[k] = b[k]
+            ov[name] = cur
+            write_json(OVERRIDES, ov)
+            threading.Thread(target=rescan, daemon=True).start()
+            return self.send(200, cur)
+        return self.send(404, {"error": "not found"})
+
+
+def make_server(cfg, port=None, scan=True):
+    init(cfg, port)
+    DATA.mkdir(parents=True, exist_ok=True)
+    httpd = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+    init_port = httpd.server_address[1]
+    globals()["PORT"] = init_port
+    if scan:
+        threading.Thread(target=loop, daemon=True).start()
+    return httpd
+
+
+if __name__ == "__main__":
+    try:
+        cfg = config.load()
+    except config.NotConfigured as e:
+        sys.exit(f"orchAgent isn't set up on this machine: run `orch setup` ({e})")
+    httpd = make_server(cfg)
+    print(f"orchAgent Mission Control on http://127.0.0.1:{PORT}", flush=True)
+    httpd.serve_forever()
