@@ -1,0 +1,116 @@
+# orchAgent policy. `orch setup` copies this to <policy_dir>/policy.toml; edit that copy, not this file.
+#
+# Every rule has a name ("<category>:<what>"), a category, a tool regex and a pattern regex.
+#   category  deny   never allowed
+#             floor  always goes to the user (unless a delegation lifts it for one project)
+#             allow  routine: approved at once
+#   anything that matches no rule is "judge": the master decides it.
+# For Bash, `pattern` is matched against each segment of the command: it is split on && || ; | and
+# newlines, and `bash -c "…"`, `sudo`, `env X=…` and `time` wrappers are looked through.
+# For file tools it is matched against the file path. The most severe result wins:
+# deny > floor > judge > allow.
+# Placeholders: {home} = your home directory, {git} = "git" plus any global options (-C dir, -c k=v, --x).
+# when_branch_default = true   only when the session's branch is main/master
+# when_branch_default = false  only when it is not
+# check = "delete_outside"     built-in check: rm with a target outside the session's repo
+
+# ---- deny ----
+[[rule]]
+name = "deny:rm-root"
+category = "deny"
+tool = "Bash"
+pattern = '''^rm\s+(-[\w-]+\s+)*(/|~|\$HOME|{home})/?\*?\s*$'''
+
+# ---- floor: always the user's call ----
+[[rule]]
+name = "floor:push"
+category = "floor"
+tool = "Bash"
+pattern = '''{git}push\b'''
+
+[[rule]]
+name = "floor:deploy"
+category = "floor"
+tool = "Bash"
+pattern = '''^(kubectl|helm)\b|\bterraform\s+apply\b|\bfly\s+deploy\b|\bwrangler\s+(deploy|publish)\b|^rsync\b.*\s\S+:\S*|^scp\b.*\s\S+:\S*|^ssh\s|\b(npm|cargo|twine|gem)\s+publish\b|^docker\s+push\b'''
+
+[[rule]]
+name = "floor:sudo"
+category = "floor"
+tool = "Bash"
+pattern = '''(^|\s)(sudo|doas|pkexec|run0)\b|^su\s'''
+
+[[rule]]
+name = "floor:secrets"
+category = "floor"
+tool = "Bash"
+pattern = '''(~|\$HOME|{home})/\.ssh/|\.pem\b|(^|[\s/'"=])\.env(\.[\w.-]+)?\b|\bsecret-tool\b|^pass\s|\bgpg\s+(-d|--decrypt)\b'''
+
+[[rule]]
+name = "floor:secrets"
+category = "floor"
+tool = "Read|Edit|Write|MultiEdit|NotebookEdit"
+pattern = '''/\.ssh/|\.pem$|/\.env(\.[\w.-]+)?$|/\.gnupg/'''
+
+[[rule]]
+name = "floor:delete-outside"
+category = "floor"
+tool = "Bash"
+check = "delete_outside"
+
+[[rule]]
+name = "floor:default-branch"
+category = "floor"
+tool = "Bash"
+pattern = '''{git}(commit|merge|rebase|reset|cherry-pick|revert)\b'''
+when_branch_default = true
+
+[[rule]]
+name = "floor:global-config"
+category = "floor"
+tool = "Edit|Write|MultiEdit|NotebookEdit"
+pattern = '''^{home}/(\.claude(/|\.json$)|\.config/claude/)'''
+
+[[rule]]
+name = "floor:global-config"
+category = "floor"
+tool = "Bash"
+pattern = '''(>|\btee\b|\bsed\s+-i|^cp\b|^mv\b|^rm\b|^ln\b).*(~|\$HOME|{home})/(\.claude\b|\.config/claude/)'''
+
+# ---- allow: routine work ----
+[[rule]]
+name = "allow:tests"
+category = "allow"
+tool = "Bash"
+pattern = '''^(python3?\s+-m\s+)?(pytest|unittest)\b|^(npm|pnpm|yarn|bun)\s+(run\s+)?test\b|^(cargo|go)\s+test\b|^ctest\b|^make\s+(test|check)\b'''
+
+[[rule]]
+name = "allow:build"
+category = "allow"
+tool = "Bash"
+pattern = '''^make\b(?!.*\b(install|deploy|publish|release)\b)|^cmake\s+--build\b|^cargo\s+build\b|^(npm|pnpm|yarn|bun)\s+run\s+build\b|^ninja\b(?!.*\binstall\b)'''
+
+[[rule]]
+name = "allow:git-read"
+category = "allow"
+tool = "Bash"
+pattern = '''{git}(status|diff|log|show)\b'''
+
+[[rule]]
+name = "allow:git-local"
+category = "allow"
+tool = "Bash"
+pattern = '''{git}(add|commit|switch|checkout\s+-b|worktree\s+add|stash|branch(?!.*\s-[dD]\b))\b'''
+when_branch_default = false
+
+[[rule]]
+name = "allow:dev-deps"
+category = "allow"
+tool = "Bash"
+pattern = '''^npm\s+(i|install)\s+(-D|--save-dev)\b|^(pnpm|yarn|bun)\s+add\s+(-D|--dev)\b|^pip3?\s+install\s+-e\b|^uv\s+add\s+--dev\b'''
+
+[[rule]]
+name = "allow:read"
+category = "allow"
+tool = "Read|Grep|Glob|LS"
+pattern = ''
