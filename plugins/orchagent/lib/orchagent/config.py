@@ -1,0 +1,143 @@
+"""Configuration: one TOML file read by every component (hooks, CLI, monitor, dashboard).
+
+Location: $ORCH_CONFIG, else ~/.config/orchagent/config.toml. Nothing personal lives in the plugin.
+"""
+import json
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+class NotConfigured(Exception):
+    """The config file is missing or unreadable: run `orch setup`."""
+
+
+def default_path() -> Path:
+    env = os.environ.get("ORCH_CONFIG")
+    return Path(env).expanduser() if env else Path.home() / ".config" / "orchagent" / "config.toml"
+
+
+def _p(v) -> Path:
+    return Path(os.path.expanduser(str(v)))
+
+
+@dataclass(frozen=True)
+class Config:
+    user_name: str = "the user"
+    workspace_roots: list = field(default_factory=list)
+    state_dir: Path = Path.home() / ".local" / "share" / "orchagent"
+    policy_dir: Path = Path.home() / ".local" / "share" / "orchagent"
+    port: int = 7420
+    claude_bin: str = "claude"
+    hold_seconds: int = 45
+    interactive_hold_seconds: int = 45
+    presence_seconds: int = 300
+    master_stale_seconds: int = 120
+    judge_model: str = "haiku"
+    push: bool = True
+    path: Path | None = None
+
+    def in_workspace(self, cwd: str) -> bool:
+        if not cwd:
+            return False
+        c = os.path.realpath(os.path.expanduser(str(cwd)))
+        for root in self.workspace_roots:
+            r = os.path.realpath(str(root))
+            if c == r or c.startswith(r.rstrip("/") + "/"):
+                return True
+        return False
+
+    def project_of(self, cwd: str) -> str | None:
+        """The project a directory belongs to: its path relative to the workspace root that holds it."""
+        if not cwd:
+            return None
+        c = os.path.realpath(os.path.expanduser(str(cwd)))
+        for root in self.workspace_roots:
+            r = os.path.realpath(str(root)).rstrip("/")
+            if c.startswith(r + "/"):
+                return c[len(r) + 1:].split("/")[0]
+        return None
+
+
+def _int(v, name):
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise NotConfigured(f"config: {name} must be an integer")
+    return v
+
+
+def load(path: Path | None = None) -> Config:
+    path = Path(path) if path else default_path()
+    try:
+        raw = tomllib.loads(path.read_text())
+    except FileNotFoundError:
+        raise NotConfigured(f"no config at {path}")
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        raise NotConfigured(f"config at {path} is unreadable: {e}")
+    try:
+        gate = raw.get("gate") or {}
+        notify = raw.get("notify") or {}
+        state = _p(raw.get("state_dir") or "~/.local/share/orchagent")
+        hold = _int(gate.get("hold_seconds", 45), "gate.hold_seconds")
+        roots = raw.get("workspace_roots", [])
+        if not isinstance(roots, list):
+            raise NotConfigured("config: workspace_roots must be a list")
+        return Config(
+            user_name=str(raw.get("user_name") or "the user"),
+            workspace_roots=[_p(r) for r in roots],
+            state_dir=state,
+            policy_dir=_p(raw["policy_dir"]) if raw.get("policy_dir") else state,
+            port=_int(raw.get("port", 7420), "port"),
+            claude_bin=str(raw.get("claude_bin") or "claude"),
+            hold_seconds=hold,
+            interactive_hold_seconds=_int(gate.get("interactive_hold_seconds", hold), "gate.interactive_hold_seconds"),
+            presence_seconds=_int(gate.get("presence_seconds", 300), "gate.presence_seconds"),
+            master_stale_seconds=_int(gate.get("master_stale_seconds", 120), "gate.master_stale_seconds"),
+            judge_model=str(gate.get("judge_model") or "haiku"),
+            push=bool(notify.get("push", True)),
+            path=path,
+        )
+    except NotConfigured:
+        raise
+    except Exception as e:  # wrong types anywhere
+        raise NotConfigured(f"config at {path} is invalid: {e}")
+
+
+def _toml_value(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, (list, tuple)):
+        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    return json.dumps(str(v))  # a JSON string is a valid TOML basic string
+
+
+TOP = ("user_name", "workspace_roots", "state_dir", "policy_dir", "port", "claude_bin")
+GATE = ("hold_seconds", "interactive_hold_seconds", "presence_seconds", "master_stale_seconds", "judge_model")
+NOTIFY = ("push",)
+
+
+def write_default(path, **overrides) -> Path:
+    """Write a config file from the defaults plus overrides (top-level or gate/notify keys)."""
+    path = Path(path).expanduser()
+    vals = {"user_name": "the user", "workspace_roots": [], "state_dir": "~/.local/share/orchagent",
+            "policy_dir": "", "port": 7420, "claude_bin": "claude",
+            "hold_seconds": 45, "presence_seconds": 300, "master_stale_seconds": 120,
+            "judge_model": "haiku", "push": True}
+    unknown = set(overrides) - set(TOP + GATE + NOTIFY)
+    if unknown:
+        raise ValueError(f"unknown config keys: {sorted(unknown)}")
+    vals.update({k: (str(v) if isinstance(v, Path) else v) for k, v in overrides.items()})
+    if isinstance(vals["workspace_roots"], (str, Path)):
+        vals["workspace_roots"] = [vals["workspace_roots"]]
+    vals["workspace_roots"] = [str(r) for r in vals["workspace_roots"]]
+    lines = ["# orchAgent configuration (written by `orch setup`)."]
+    lines += [f"{k} = {_toml_value(vals[k])}" for k in TOP]
+    lines.append("\n[gate]")
+    lines += [f"{k} = {_toml_value(vals[k])}" for k in GATE if k in vals]
+    lines.append("\n[notify]")
+    lines += [f"{k} = {_toml_value(vals[k])}" for k in NOTIFY]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n")
+    return path

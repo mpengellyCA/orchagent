@@ -1,0 +1,17 @@
+# orchAgent configuration. `orch setup` writes ~/.config/orchagent/config.toml from this.
+user_name       = "alice"                    # how sessions refer to you
+workspace_roots = ["~/Projects"]             # sessions under these report live state
+state_dir       = "~/.local/share/orchagent"
+policy_dir      = ""                         # default: state_dir; point at a private synced folder to share policy
+port            = 7420
+claude_bin      = "claude"
+
+[gate]
+hold_seconds         = 45                    # how long a permission request waits for the master
+# interactive_hold_seconds = 45              # defaults to hold_seconds
+presence_seconds     = 300                   # you typed in the session recently: you get the normal prompt
+master_stale_seconds = 120                   # master heartbeat older than this counts as offline
+judge_model          = "haiku"               # offline fallback judge
+
+[notify]
+push = true                                  # the master sends push notifications through the Claude app
