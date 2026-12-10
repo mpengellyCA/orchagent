@@ -1,0 +1,3 @@
+#!/bin/sh
+# Refuse to push if a private term is in any tracked file.
+exec python3 "$(git rev-parse --show-toplevel)/scripts/privacy_check.py"

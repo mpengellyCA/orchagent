@@ -1,0 +1,16 @@
+{
+  "name": "orchagent",
+  "owner": {
+    "name": "mpengellyCA"
+  },
+  "metadata": {
+    "description": "orchAgent: Mission Control for Claude Code sessions."
+  },
+  "plugins": [
+    {
+      "name": "orchagent",
+      "source": "./plugins/orchagent",
+      "description": "Mission Control for Claude Code: a master session that supervises project sessions, gates their permissions and answers their questions."
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "files": [
+    {"path": "plugins/orchagent/.claude-plugin/plugin.json", "field": "version"}
+  ]
+}
