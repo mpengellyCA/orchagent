@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""orchAgent hook router: `hook.py <Event>` with the hook's JSON on stdin.
+
+Never breaks a session: any error is logged to state_dir/hook-errors.log and the hook exits 0 silently.
+Sessions under a workspace root report live state; managed sessions also get the protocol, their mailbox
+at turn boundaries, and the permission gate.
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PLUGIN / "lib"))
+
+_cfg = None
+
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj))
+
+
+def protocol(cfg):
+    text = (PLUGIN / "skills" / "managed-session" / "protocol.md").read_text()
+    return text.replace("{user_name}", cfg.user_name)
+
+
+def is_orch_prompt(prompt):
+    p = (prompt or "").lstrip()
+    return p.startswith("[orchAgent]") or p.startswith("orchAgent mailbox")
+
+
+def _answers_text(resp):
+    if isinstance(resp, dict):
+        ans = resp.get("answers")
+        if isinstance(ans, dict):
+            return "; ".join(f"{k} → {v}" for k, v in ans.items())
+        if ans:
+            return str(ans)
+    return str(resp)[:2000] if resp else ""
+
+
+def main():
+    global _cfg
+    event = sys.argv[1] if len(sys.argv) > 1 else ""
+    if os.environ.get("ORCH_JUDGE"):
+        return
+    from orchagent import config
+    try:
+        cfg = _cfg = config.load()
+    except config.NotConfigured:
+        return
+    from orchagent import mailbox, queue, sessions, store
+
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        return
+    sid = data.get("session_id")
+    if not sid:
+        return
+    cwd = data.get("cwd") or os.getcwd()
+    managed = sessions.managed_entry(cfg, sid)
+    if not managed and not cfg.in_workspace(cwd):
+        return
+    base = {"cwd": cwd, "transcript": data.get("transcript_path"), "managed": bool(managed),
+            "managedName": (managed or {}).get("name"), "pid": os.getppid()}
+
+    if event == "SessionStart":
+        sessions.live_update(cfg, sid, **base, state="idle", startedAt=store.now(), source=data.get("source"),
+                             endedAt="")
+        if managed:
+            ctx = protocol(cfg)
+            mail = mailbox.take(cfg, sid)
+            if mail:
+                ctx += "\n\nPending messages:\n\n" + mailbox.format(cfg, mail)
+            out({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}})
+        try:
+            from orchagent import service
+            service.point_current(cfg, PLUGIN)
+        except Exception:
+            pass
+
+    elif event == "UserPromptSubmit":
+        prompt = data.get("prompt") or ""
+        human = not is_orch_prompt(prompt)
+        sessions.live_update(cfg, sid, **base, state="busy", turnStartedAt=store.now(), lastPrompt=prompt[:300],
+                             tool="", needs="", lastPromptAt=store.now() if human else None)
+        if managed:
+            if human:
+                queue.mark_answered_in_session(cfg, sid, prompt)
+            mail = mailbox.take(cfg, sid)
+            if mail:
+                out({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                            "additionalContext": "Messages from orchAgent arrived:\n\n"
+                                                                 + mailbox.format(cfg, mail)}})
+
+    elif event == "PreToolUse":
+        inp = data.get("tool_input") or {}
+        hint = inp.get("description") or inp.get("command") or inp.get("file_path") or inp.get("pattern") or ""
+        sessions.live_update(cfg, sid, **base, state="busy", tool=f"{data.get('tool_name')}: {str(hint)[:120]}",
+                             toolAt=store.now(), needs="")
+        if managed:
+            from orchagent import gate
+            res = gate.pre_tool_use(cfg, data)
+            if res:
+                out(res)
+
+    elif event == "PermissionRequest":
+        if managed:
+            from orchagent import gate
+            res = gate.permission_request(cfg, data)
+            if res:
+                out(res)
+
+    elif event == "PostToolUse":
+        if managed and data.get("tool_name") == "AskUserQuestion":
+            qs = (data.get("tool_input") or {}).get("questions") or []
+            q = qs[0] if qs else {}
+            item = queue.create(cfg, "question", sid, managed.get("project") or cfg.project_of(cwd),
+                                question=" / ".join(x.get("question", "") for x in qs)[:2000],
+                                options=[o.get("label", str(o)) if isinstance(o, dict) else str(o)
+                                         for o in (q.get("options") or [])],
+                                via="AskUserQuestion")
+            def apply(it):
+                it.update({"status": "answered_in_session", "answer": _answers_text(data.get("tool_response")),
+                           "answeredBy": "user", "answeredAt": store.now()})
+            queue._update(cfg, item["id"], apply)
+            queue._log(cfg, "answered_in_session", id=item["id"], sessionId=sid)
+
+    elif event == "Notification":
+        msg = data.get("message") or ""
+        ntype = data.get("notification_type") or ""
+        if ntype:
+            state = {"permission_prompt": "needs_input", "idle_prompt": "idle"}.get(ntype)
+        else:
+            state = "needs_input" if "permission" in msg.lower() else None
+        sessions.live_update(cfg, sid, **base, state=state,
+                             needs=msg[:200] if state == "needs_input" else "",
+                             needsAt=store.now() if state == "needs_input" else None)
+
+    elif event == "Stop":
+        if managed:
+            mail = mailbox.take(cfg, sid)
+            if mail:
+                sessions.live_update(cfg, sid, **base, state="busy", tool="reading orchAgent message")
+                out({"decision": "block", "reason": mailbox.format(cfg, mail, for_stop=True)})
+                return
+        sessions.live_update(cfg, sid, **base, state="idle", turnEndedAt=store.now(), tool="")
+
+    elif event == "SessionEnd":
+        sessions.live_update(cfg, sid, **base, state="ended", endedAt=store.now(), reason=data.get("reason"))
+
+
+def _log_error(e):
+    try:
+        if _cfg is not None:
+            _cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            with open(_cfg.state_dir / "hook-errors.log", "a") as fh:
+                fh.write(f"{sys.argv[1:]} {e!r}\n")
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException as e:  # never break a session
+        if not isinstance(e, SystemExit):
+            _log_error(e)
+    sys.exit(0)

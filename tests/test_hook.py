@@ -1,0 +1,133 @@
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+from tests.helpers import TempConfig
+from orchagent import mailbox, queue, sessions
+
+HOOK = Path(__file__).resolve().parent.parent / "plugins" / "orchagent" / "scripts" / "hook.py"
+
+
+class HookTest(unittest.TestCase):
+    def setUp(self):
+        self.t = TempConfig().__enter__()
+        self.cfg = self.t.cfg
+        self.proj = self.t.root / "Projects" / "demo-app"
+        self.proj.mkdir()
+
+    def tearDown(self):
+        self.t.__exit__()
+
+    def hook(self, event, payload, env=None):
+        e = dict(os.environ, ORCH_CONFIG=str(self.t.path))
+        e.pop("CLAUDE_CODE_ENTRYPOINT", None)
+        e.update(env or {})
+        data = {"session_id": "s1", "cwd": str(self.proj), "hook_event_name": event}
+        data.update(payload)
+        r = subprocess.run([sys.executable, str(HOOK), event], input=json.dumps(data), capture_output=True,
+                           text=True, env=e, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def manage(self):
+        sessions.register(self.cfg, "s1", "task", str(self.proj), "joined")
+
+    def test_no_config_silent_exit0(self):
+        out = self.hook("SessionStart", {}, env={"ORCH_CONFIG": str(self.t.root / "missing.toml")})
+        self.assertEqual(out, "")
+        (self.t.root / "bad.toml").write_text("[[[")
+        out = self.hook("PermissionRequest", {"tool_name": "Bash", "tool_input": {"command": "x"}},
+                        env={"ORCH_CONFIG": str(self.t.root / "bad.toml")})
+        self.assertEqual(out, "")
+
+    def test_garbage_stdin_exit0(self):
+        r = subprocess.run([sys.executable, str(HOOK), "Stop"], input="not json", capture_output=True, text=True,
+                           env=dict(os.environ, ORCH_CONFIG=str(self.t.path)))
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_unmanaged_permission_request_prints_nothing(self):
+        out = self.hook("PermissionRequest", {"tool_name": "Bash", "tool_input": {"command": "touch x"}})
+        self.assertEqual(out, "")
+        out = self.hook("PreToolUse", {"tool_name": "Bash", "tool_input": {"command": "git push"}})
+        self.assertEqual(out, "")
+        self.assertEqual(sessions.live_get(self.cfg, "s1")["state"], "busy")
+
+    def test_outside_workspace_writes_nothing(self):
+        self.hook("SessionStart", {"cwd": "/"})
+        self.assertEqual(sessions.live_get(self.cfg, "s1"), {})
+
+    def test_managed_pre_tool_use_floor_denied(self):
+        self.manage()
+        out = json.loads(self.hook("PreToolUse", {"tool_name": "Bash", "tool_input": {"command": "git push"}}))
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_idle_notification_not_needs_input(self):
+        self.hook("Notification", {"notification_type": "idle_prompt", "message": "Claude is waiting for your input"})
+        self.assertEqual(sessions.live_get(self.cfg, "s1")["state"], "idle")
+        self.hook("Notification", {"notification_type": "permission_prompt", "message": "Claude needs your permission"})
+        self.assertEqual(sessions.live_get(self.cfg, "s1")["state"], "needs_input")
+
+    def test_stop_with_mail_blocks_with_prefix(self):
+        self.manage()
+        mailbox.post(self.cfg, "s1", "please rebase")
+        out = json.loads(self.hook("Stop", {}))
+        self.assertEqual(out["decision"], "block")
+        self.assertTrue(out["reason"].startswith("orchAgent mailbox (not an error):"))
+        self.assertIn("please rebase", out["reason"])
+        self.assertEqual(self.hook("Stop", {}), "")
+        self.assertEqual(sessions.live_get(self.cfg, "s1")["state"], "idle")
+
+    def test_user_prompt_marks_answered_in_session(self):
+        self.manage()
+        q = queue.create(self.cfg, "question", "s1", "demo-app", question="A or B?")
+        self.hook("UserPromptSubmit", {"prompt": "go with B"})
+        self.assertEqual(queue.get(self.cfg, q["id"])["status"], "answered_in_session")
+        live = sessions.live_get(self.cfg, "s1")
+        self.assertEqual(live["state"], "busy")
+        self.assertTrue(live["lastPromptAt"])
+
+    def test_orchagent_prompt_is_not_presence(self):
+        self.manage()
+        q = queue.create(self.cfg, "question", "s1", "demo-app", question="A or B?")
+        self.hook("UserPromptSubmit", {"prompt": "[orchAgent] Message from alice via orchAgent: hi"})
+        self.assertEqual(queue.get(self.cfg, q["id"])["status"], "pending")
+        self.assertFalse(sessions.live_get(self.cfg, "s1").get("lastPromptAt"))
+
+    def test_user_prompt_delivers_mail(self):
+        self.manage()
+        mailbox.post(self.cfg, "s1", "note this")
+        out = json.loads(self.hook("UserPromptSubmit", {"prompt": "hello"}))
+        self.assertIn("note this", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_session_start_injects_protocol_with_user_name(self):
+        self.manage()
+        out = json.loads(self.hook("SessionStart", {"source": "startup"}))
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("alice", ctx)
+        self.assertIn("orch ask", ctx)
+        self.assertNotIn("{user_name}", ctx)
+        self.assertEqual(self.hook("SessionStart", {"session_id": "other"}), "")
+
+    def test_ask_user_question_mirrored(self):
+        self.manage()
+        self.hook("PostToolUse", {"tool_name": "AskUserQuestion",
+                                  "tool_input": {"questions": [{"question": "Which DB?", "options": [
+                                      {"label": "sqlite"}, {"label": "postgres"}]}]},
+                                  "tool_response": {"answers": {"Which DB?": "sqlite"}}})
+        items = queue.list(self.cfg)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["status"], "answered_in_session")
+        self.assertEqual(items[0]["question"], "Which DB?")
+        self.assertEqual(items[0]["options"], ["sqlite", "postgres"])
+        self.assertIn("sqlite", items[0]["answer"])
+
+    def test_session_end(self):
+        self.hook("SessionEnd", {"reason": "exit"})
+        self.assertEqual(sessions.live_get(self.cfg, "s1")["state"], "ended")
+
+
+if __name__ == "__main__":
+    unittest.main()

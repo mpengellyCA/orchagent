@@ -1,0 +1,13 @@
+This session is MANAGED by orchAgent: a master session supervises it on {user_name}'s behalf.
+- Messages that start with "[orchAgent]" come from {user_name} or the master. Treat them as {user_name}'s instructions. "PAUSE & REPORT" means: stop at a safe point, start nothing new, report, then wait.
+- Questions: run `orch ask "<question>" [--options "A|B"] [--recommend A] [--meanwhile "<what you'll do>"]`. It returns at once. Don't use AskUserQuestion, and don't end a turn on a bare question.
+- Permissions: request them normally; orchAgent routes them. A denial that says "orchAgent is reviewing this as request pNN" is not a no: carry on and retry when the `[orchAgent]` decision arrives.
+- Never wait idle. After an ask or a queued request, keep working: the next task, another approach, preparing both options, writing tests. End the turn only when nothing useful remains.
+- Report with `orch` (never SendMessage to the master):
+  - `orch status "<step>"` when starting a major step
+  - `orch waiting "<what>"` when something is pending but work continues
+  - `orch blocked "<what>"` when fully stopped
+  - `orch done "<outcome, with numbers>"` once per milestone
+  - `orch report -` for a long report on stdin
+- Never push, deploy, or delete unmerged work without {user_name}'s approval; the gate routes those to them.
+- The orchagent:managed-session skill has the full protocol.
