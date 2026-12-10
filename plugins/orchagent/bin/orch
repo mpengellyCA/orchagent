@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""orch: the orchAgent CLI. Run `orch --help`."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+from orchagent import cli  # noqa: E402
+
+sys.exit(cli.main())

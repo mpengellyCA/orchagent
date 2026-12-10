@@ -1,0 +1,364 @@
+"""`orch`: the command line for managed sessions (child commands) and the master (master commands)."""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from . import config, mailbox, policy, queue, sessions, store
+
+NOT_SET_UP = "orchAgent isn't set up on this machine: run `orch setup`"
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent.parent
+REPORT_STATE = {"status": "working", "waiting": "waiting", "blocked": "blocked", "done": "done"}
+
+
+class CliError(Exception):
+    pass
+
+
+def _sid():
+    sid, _ = sessions.session_id_from_process()
+    if not sid:
+        raise CliError("orch: couldn't find the Claude Code session that owns this shell.")
+    return sid
+
+
+def _text(args_text, what):
+    text = " ".join(args_text or []).strip()
+    if text == "-":
+        text = sys.stdin.read().strip()
+    if not text:
+        raise CliError(f'orch {what}: give a message, e.g. orch {what} "running the test suite"')
+    return text
+
+
+# ---------------------------------------------------------------- shared actions (also used by the server)
+
+def _requests_path(cfg):
+    return cfg.state_dir / "session-requests.json"
+
+
+def queue_relay(cfg, entry, text, kind="notice", title=None):
+    """Queue a desktop-relay request: the master delivers it with send_message."""
+    with store.locked(_requests_path(cfg), []) as reqs:
+        r = {"id": "r" + os.urandom(4).hex(), "kind": kind, "sessionId": entry.get("desktopId") or entry.get("sessionId"),
+             "project": entry.get("project"), "title": title or text[:60], "text": text, "status": "queued",
+             "createdAt": store.now()}
+        reqs.append(r)
+        return r
+
+
+def notify_child(cfg, session_id, text):
+    """Deliver an orchAgent notice to a child: mailbox always; desktop children also get a relay request;
+    an idle background child is woken with it."""
+    entry = sessions.managed_entry(cfg, session_id) or {}
+    if entry.get("kind") == "background" and sessions.live_get(cfg, session_id).get("state") in ("idle", "ended", None):
+        try:
+            from . import launcher
+            return launcher.message(cfg, entry["key"], text, kind="notice")
+        except Exception as e:  # fall back to the mailbox
+            mailbox.post(cfg, session_id, text, sender="master", kind="notice")
+            return {"delivery": f"mailbox (wake failed: {e})"}
+    mailbox.post(cfg, session_id, text, sender="master", kind="notice")
+    if entry.get("kind") == "desktop" or entry.get("desktopId"):
+        queue_relay(cfg, entry, text)
+        return {"delivery": "mailbox + desktop relay"}
+    return {"delivery": "mailbox"}
+
+
+def apply_decision(cfg, item_id, behavior, scope, by, reason):
+    item = queue.decide(cfg, item_id, behavior, scope, by, reason)
+    if behavior == "allow":
+        text = f"[orchAgent] {item_id} approved ({scope}): retry it"
+    else:
+        text = f"[orchAgent] {item_id} denied: {reason}"
+    if item.get("sessionId"):
+        notify_child(cfg, item["sessionId"], text)
+    return item
+
+
+def apply_answer(cfg, item_id, text, by):
+    item = queue.answer(cfg, item_id, text, by)
+    if item.get("sessionId"):
+        notify_child(cfg, item["sessionId"], f"[orchAgent] Answer to {item_id}: {text}")
+    return item
+
+
+# ---------------------------------------------------------------- child commands
+
+def cmd_report(cfg, a):
+    sid = _sid()
+    verb = a.cmd
+    text = _text(a.text, verb) if verb != "report" else _text(["-"] if not a.text else a.text, verb)
+    cwd = os.getcwd()
+    with store.locked(cfg.state_dir / "live" / f"{sid}.json", {}) as d:
+        d.setdefault("reports", []).append({"ts": store.now(), "kind": verb, "text": text[:4000 if verb == "report" else 500]})
+        d["reports"] = d["reports"][-30:]
+        if verb in REPORT_STATE:
+            d["orchState"] = REPORT_STATE[verb]
+            d["orchStatus"] = text[:500]
+        d.update({"sessionId": sid, "orchStatusAt": store.now(), "updatedAt": store.now(),
+                  "cwd": d.get("cwd") or cwd})
+    print(f"orchAgent: {verb} recorded for session {sid[:8]}")
+
+
+def cmd_ask(cfg, a):
+    sid = _sid()
+    entry = sessions.managed_entry(cfg, sid) or {}
+    opts = [o.strip() for o in (a.options or "").split("|") if o.strip()]
+    item = queue.create(cfg, "question", sid, entry.get("project") or cfg.project_of(os.getcwd()),
+                        question=" ".join(a.question), options=opts, recommend=a.recommend,
+                        meanwhile=a.meanwhile, urgent=bool(a.urgent), cwd=os.getcwd())
+    sessions.live_update(cfg, sid, orchState="waiting", orchStatus=f"asked {item['id']}", orchStatusAt=store.now())
+    print(f"orchAgent: question {item['id']} queued. Keep working; the answer arrives as an [orchAgent] message.")
+
+
+def cmd_join(cfg, a):
+    sid = _sid()
+    cwd = os.getcwd()
+    name = " ".join(a.name).strip() or Path(cwd).name
+    e = sessions.register(cfg, sid, name, cwd, "joined")
+    title = f"{e.get('project') or Path(cwd).name}: {name}"
+    print(f"orchAgent: session {sid[:8]} is now managed as '{name}'. Messages from {cfg.user_name} and the "
+          f"master arrive at turn boundaries.\nTitle hint: rename this session to \"{title}\"")
+
+
+def cmd_leave(cfg, a):
+    sid = _sid()
+    sessions.unregister(cfg, sid)
+    print(f"orchAgent: session {sid[:8]} is no longer managed.")
+
+
+def cmd_whoami(cfg, a):
+    sid, pid = sessions.session_id_from_process()
+    e = sessions.managed_entry(cfg, sid)
+    print(json.dumps({"sessionId": sid, "pid": pid, "managed": bool(e), "entry": e}, indent=1))
+
+
+# ---------------------------------------------------------------- master commands
+
+def cmd_decide(cfg, a):
+    reason = " ".join(a.reason).strip()
+    if a.action == "escalate":
+        item = queue.escalate(cfg, a.id, reason or "needs the user")
+        print(f"{a.id}: escalated. Push one notification to {cfg.user_name} with the id, project and question.")
+        return
+    item = apply_decision(cfg, a.id, a.action, a.scope, a.by, reason)
+    print(f"{a.id}: {a.action} ({a.scope}, by {a.by}); {item.get('project') or ''} child notified")
+
+
+def cmd_answer(cfg, a):
+    apply_answer(cfg, a.id, " ".join(a.text).strip(), a.by)
+    print(f"{a.id}: answered")
+
+
+def cmd_delegate(cfg, a):
+    if a.revoke:
+        d = policy.revoke_delegation(cfg, a.revoke)
+        print(f"revoked {d['id']} ({d['project']}): {d['rule']}")
+        return
+    if a.list or not a.project:
+        ds = policy.list_delegations(cfg, a.project if a.list else None)
+        if not ds:
+            print("no delegations")
+        for d in ds:
+            fl = f" [floor: {', '.join(d['allow_floor'])}]" if d.get("allow_floor") else ""
+            print(f"{d['id']}  {d['project']}: {d['rule']}{fl}")
+        return
+    rule = " ".join(a.rule).strip()
+    if not rule:
+        raise CliError("orch delegate: give the rule, e.g. orch delegate demo-app \"merge wip branches yourself\"")
+    floors = [f.strip().removeprefix("floor:") for f in (a.allow_floor or "").split(",") if f.strip()]
+    known = policy.floor_names(cfg)
+    bad = [f for f in floors if f not in known]
+    if bad:
+        raise ValueError(f"unknown floor categories: {', '.join(bad)} (known: {', '.join(known)})")
+    d = policy.add_delegation(cfg, a.project, rule, allow_floor=floors)
+    fl = f" It lifts the floor for: {', '.join(floors)}." if floors else ""
+    print(f"Stored {d['id']} for {d['project']}: \"{d['rule']}\".{fl} Revoke with: orch delegate --revoke {d['id']}")
+
+
+def _age(ts):
+    t = store.parse_ts(ts)
+    if not t:
+        return "?"
+    s = int(time.time() - t)
+    return f"{s}s" if s < 120 else f"{s // 60}m" if s < 7200 else f"{s // 3600}h"
+
+
+def _what(it):
+    if it.get("type") == "question":
+        return it.get("question", "")
+    inp = it.get("input") or {}
+    return f"{it.get('tool')}: {inp.get('command') or inp.get('file_path') or json.dumps(inp)[:100]}"
+
+
+def cmd_pending(cfg, a):
+    items = queue.list(cfg, "open")
+    if not items:
+        print("nothing pending")
+        return
+    for it in items:
+        what = " ".join(_what(it).split())[:100]
+        print(f"{it['id']:<6} {it['status']:<9} {_age(it.get('createdAt')):>4}  {it.get('project') or '-'}  "
+              f"[{it.get('rule') or it.get('type')}]  {what}")
+
+
+def _git(cwd, *args):
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=2)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def current_branch(cwd):
+    return _git(cwd, "symbolic-ref", "--short", "-q", "HEAD") or _git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
+
+
+def snapshot(cfg):
+    open_items = queue.list(cfg, "open")
+    out = []
+    for e in sessions.active_entries(cfg):
+        sid = e.get("sessionId")
+        live = sessions.live_get(cfg, sid) if sid else {}
+        cwd = e.get("cwd") or live.get("cwd")
+        reports = live.get("reports") or []
+        ahead = _git(cwd, "rev-list", "--count", "@{u}..HEAD") if cwd else None
+        status = _git(cwd, "status", "--porcelain") if cwd else None
+        last = store.parse_ts(live.get("updatedAt"))
+        out.append({
+            "name": e.get("name"), "project": e.get("project"), "key": e.get("key"), "kind": e.get("kind"),
+            "sessionId": sid, "state": live.get("state"), "orchState": live.get("orchState"),
+            "lastReport": reports[-1] if reports else None,
+            "pending": [i["id"] for i in open_items if i.get("sessionId") == sid],
+            "branch": current_branch(cwd) if cwd else None,
+            "ahead": int(ahead) if ahead and ahead.isdigit() else None,
+            "dirty": None if status is None else bool(status),
+            "idleFor": int(time.time() - last) if last else None,
+        })
+    return out
+
+
+def cmd_snapshot(cfg, a):
+    print(json.dumps(snapshot(cfg), ensure_ascii=False, separators=(",", ":")))
+
+
+# ---------------------------------------------------------------- setup
+
+def cmd_setup(a):
+    path = config.default_path()
+    vals = {}
+    if path.exists():
+        try:
+            import tomllib
+            raw = tomllib.loads(path.read_text())
+            vals.update({k: raw[k] for k in config.TOP if k in raw})
+            vals.update({k: v for k, v in (raw.get("gate") or {}).items() if k in config.GATE})
+            vals.update({k: v for k, v in (raw.get("notify") or {}).items() if k in config.NOTIFY})
+        except Exception:
+            pass
+    if a.user_name:
+        vals["user_name"] = a.user_name
+    if a.workspace:
+        vals["workspace_roots"] = a.workspace
+    if a.state_dir:
+        vals["state_dir"] = a.state_dir
+    if a.policy_dir is not None:
+        vals["policy_dir"] = a.policy_dir
+    if a.port:
+        vals["port"] = a.port
+    vals.setdefault("user_name", os.environ.get("USER") or "the user")
+    vals.setdefault("workspace_roots", ["~/Projects"])
+    config.write_default(path, **vals)
+    cfg = config.load(path)
+    for d in ("live", "mailbox", "queue"):
+        (cfg.state_dir / d).mkdir(parents=True, exist_ok=True)
+    cfg.policy_dir.mkdir(parents=True, exist_ok=True)
+    pol = cfg.policy_dir / "policy.toml"
+    if not pol.exists():
+        shutil.copyfile(PLUGIN_ROOT / "templates" / "policy.default.toml", pol)
+    print(f"orchAgent config written to {path}\n  user: {cfg.user_name}\n  workspaces: "
+          f"{', '.join(map(str, cfg.workspace_roots))}\n  state: {cfg.state_dir}\n  policy: {pol}")
+
+
+# ---------------------------------------------------------------- parser
+
+def parser():
+    p = argparse.ArgumentParser(prog="orch", description="orchAgent: Mission Control for Claude Code sessions.")
+    sub = p.add_subparsers(dest="cmd")
+    for verb, help in (("status", "what you're doing now"), ("waiting", "something is pending, work continues"),
+                       ("blocked", "fully stopped"), ("done", "a milestone is finished, with numbers"),
+                       ("report", "a long report; `orch report -` reads stdin")):
+        s = sub.add_parser(verb, help=help)
+        s.add_argument("text", nargs="*")
+    s = sub.add_parser("ask", help="queue a question for the master; returns at once")
+    s.add_argument("question", nargs="+")
+    s.add_argument("--options", help='choices separated by "|"')
+    s.add_argument("--recommend")
+    s.add_argument("--meanwhile", help="what you'll do while waiting")
+    s.add_argument("--urgent", action="store_true")
+    s = sub.add_parser("join", help="make this session managed")
+    s.add_argument("name", nargs="*")
+    sub.add_parser("leave", help="stop being managed")
+    sub.add_parser("whoami", help="this session's id and managed state")
+
+    s = sub.add_parser("decide", help="master: decide or escalate a queued item")
+    s.add_argument("id")
+    s.add_argument("action", choices=("allow", "deny", "escalate"))
+    s.add_argument("--scope", choices=("once", "session"), default="once")
+    s.add_argument("--by", choices=("master", "user"), default="master")
+    s.add_argument("reason", nargs="*")
+    s = sub.add_parser("answer", help="master: answer a queued question")
+    s.add_argument("id")
+    s.add_argument("text", nargs="+")
+    s.add_argument("--by", choices=("master", "user"), default="master")
+    s = sub.add_parser("delegate", help="master: record, list or revoke a per-project delegation")
+    s.add_argument("project", nargs="?")
+    s.add_argument("rule", nargs="*")
+    s.add_argument("--allow-floor", help="floor categories this delegation lifts, comma-separated")
+    s.add_argument("--list", action="store_true")
+    s.add_argument("--revoke", metavar="ID")
+    sub.add_parser("pending", help="master: open queue items")
+    sub.add_parser("snapshot", help="master: compact JSON state of every managed session")
+    s = sub.add_parser("setup", help="write the config for this machine")
+    s.add_argument("--user-name")
+    s.add_argument("--workspace", action="append", help="a workspace root (repeatable)")
+    s.add_argument("--state-dir")
+    s.add_argument("--policy-dir")
+    s.add_argument("--port", type=int)
+    return p
+
+
+COMMANDS = {"status": cmd_report, "waiting": cmd_report, "blocked": cmd_report, "done": cmd_report,
+            "report": cmd_report, "ask": cmd_ask, "join": cmd_join, "leave": cmd_leave, "whoami": cmd_whoami,
+            "decide": cmd_decide, "answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending,
+            "snapshot": cmd_snapshot}
+
+
+def main(argv=None):
+    p = parser()
+    a = p.parse_args(sys.argv[1:] if argv is None else argv)
+    if not a.cmd:
+        p.print_help()
+        return 0
+    try:
+        if a.cmd == "setup":
+            cmd_setup(a)
+            return 0
+        try:
+            cfg = config.load()
+        except config.NotConfigured:
+            print(NOT_SET_UP, file=sys.stderr)
+            return 2
+        COMMANDS[a.cmd](cfg, a)
+        return 0
+    except CliError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    except (ValueError, KeyError) as e:
+        print(f"orch {a.cmd}: {e.args[0] if e.args else e}", file=sys.stderr)
+        return 1

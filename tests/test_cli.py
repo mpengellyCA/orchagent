@@ -1,0 +1,214 @@
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from tests.helpers import TempConfig
+from orchagent import cli, config, mailbox, policy, queue, sessions, store
+
+ORCH = Path(__file__).resolve().parent.parent / "plugins" / "orchagent" / "bin" / "orch"
+
+
+def run_cli(*argv, stdin=None, sid="s1"):
+    out, err = io.StringIO(), io.StringIO()
+    old_sid = os.environ.get("ORCH_SESSION_ID")
+    if sid:
+        os.environ["ORCH_SESSION_ID"] = sid
+    old_in = sys.stdin
+    if stdin is not None:
+        sys.stdin = io.StringIO(stdin)
+    code = 0
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = cli.main(list(argv)) or 0
+            except SystemExit as e:
+                code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+                if isinstance(e.code, str):
+                    err.write(e.code)
+    finally:
+        sys.stdin = old_in
+        if old_sid is None:
+            os.environ.pop("ORCH_SESSION_ID", None)
+        else:
+            os.environ["ORCH_SESSION_ID"] = old_sid
+    return code, out.getvalue(), err.getvalue()
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        self.t = TempConfig().__enter__()
+        self.cfg = self.t.cfg
+        self.proj = self.t.root / "Projects" / "demo-app"
+        self.proj.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "feat", str(self.proj)], check=True)
+        self.old_cwd = os.getcwd()
+        os.chdir(self.proj)
+
+    def tearDown(self):
+        os.chdir(self.old_cwd)
+        self.t.__exit__()
+
+    def test_join_and_whoami(self):
+        code, out, _ = run_cli("join", "fix login")
+        self.assertEqual(code, 0)
+        self.assertIn("demo-app: fix login", out)
+        self.assertEqual(sessions.managed_entry(self.cfg, "s1")["name"], "fix login")
+        code, out, _ = run_cli("whoami")
+        self.assertTrue(json.loads(out)["managed"])
+        run_cli("leave")
+        self.assertIsNone(sessions.managed_entry(self.cfg, "s1"))
+
+    def test_reports(self):
+        run_cli("join", "t")
+        for verb in ("status", "waiting", "blocked", "done"):
+            code, out, _ = run_cli(verb, f"{verb} text")
+            self.assertEqual(code, 0)
+        run_cli("report", "-", stdin="long\nreport")
+        live = sessions.live_get(self.cfg, "s1")
+        self.assertEqual([r["kind"] for r in live["reports"]], ["status", "waiting", "blocked", "done", "report"])
+        self.assertEqual(live["reports"][-1]["text"], "long\nreport")
+        self.assertEqual(live["orchState"], "done")
+        code, _, err = run_cli("status")
+        self.assertEqual(code, 2)
+
+    def test_ask_creates_question_and_returns_immediately(self):
+        run_cli("join", "t")
+        t0 = time.time()
+        code, out, _ = run_cli("ask", "Which DB?", "--options", "sqlite|postgres", "--recommend", "sqlite",
+                               "--meanwhile", "write the schema tests", "--urgent")
+        self.assertLess(time.time() - t0, 2)
+        self.assertEqual(code, 0)
+        q = queue.list(self.cfg)[0]
+        self.assertEqual((q["type"], q["question"], q["options"], q["recommend"], q["urgent"]),
+                         ("question", "Which DB?", ["sqlite", "postgres"], "sqlite", True))
+        self.assertEqual(q["project"], "demo-app")
+        self.assertEqual(out.strip(), f"orchAgent: question {q['id']} queued. Keep working; the answer arrives "
+                                      "as an [orchAgent] message.")
+
+    def perm(self, category="judge"):
+        sessions.register(self.cfg, "s1", "t", str(self.proj), "joined")
+        return queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "touch x"},
+                            category=category, rule=category)
+
+    def test_decide_allow_posts_mail(self):
+        p = self.perm()
+        code, out, _ = run_cli("decide", p["id"], "allow", "routine", "local", sid=None)
+        self.assertEqual(code, 0)
+        item = queue.get(self.cfg, p["id"])
+        self.assertEqual(item["decision"], {**item["decision"], "behavior": "allow", "scope": "once",
+                                            "by": "master", "reason": "routine local"})
+        mail = mailbox.pending(self.cfg, "s1")
+        self.assertEqual(mail[-1]["text"], f"[orchAgent] {p['id']} approved (once): retry it")
+        p2 = self.perm()
+        run_cli("decide", p2["id"], "deny", "use make", sid=None)
+        self.assertEqual(mailbox.pending(self.cfg, "s1")[-1]["text"], f"[orchAgent] {p2['id']} denied: use make")
+
+    def test_decide_session_by_master_rejected(self):
+        p = self.perm()
+        code, _, err = run_cli("decide", p["id"], "allow", "--scope", "session", "x", sid=None)
+        self.assertEqual(code, 1)
+        self.assertIn("only the user can grant session scope", err)
+        code, _, _ = run_cli("decide", p["id"], "allow", "--scope", "session", "--by", "user", "x", sid=None)
+        self.assertEqual(code, 0)
+
+    def test_decide_escalate(self):
+        p = self.perm()
+        code, out, _ = run_cli("decide", p["id"], "escalate", "needs", "the", "user", sid=None)
+        self.assertEqual(code, 0)
+        self.assertEqual(queue.get(self.cfg, p["id"])["status"], "escalated")
+        self.assertEqual(mailbox.pending(self.cfg, "s1"), [])
+
+    def test_decide_desktop_child_queues_relay(self):
+        with sessions.registry(self.cfg) as reg:
+            reg.append({"key": "k1", "desktopId": "local_x", "sessionId": "s9", "name": "d", "kind": "desktop",
+                        "project": "demo-app", "status": "active"})
+        p = queue.create(self.cfg, "permission", "s9", "demo-app", tool="Bash", input={"command": "x"},
+                         category="judge", rule="judge")
+        run_cli("decide", p["id"], "allow", "ok", sid=None)
+        reqs = store.read(self.cfg.state_dir / "session-requests.json", [])
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual((reqs[0]["sessionId"], reqs[0]["status"], reqs[0]["kind"]), ("local_x", "queued", "notice"))
+
+    def test_answer_posts_mail(self):
+        sessions.register(self.cfg, "s1", "t", str(self.proj), "joined")
+        q = queue.create(self.cfg, "question", "s1", "demo-app", question="A?")
+        code, _, _ = run_cli("answer", q["id"], "use", "A", sid=None)
+        self.assertEqual(code, 0)
+        self.assertEqual(queue.get(self.cfg, q["id"])["status"], "answered")
+        self.assertEqual(mailbox.pending(self.cfg, "s1")[-1]["text"], f"[orchAgent] Answer to {q['id']}: use A")
+
+    def test_delegate_roundtrip(self):
+        code, out, _ = run_cli("delegate", "demo-app", "pushes to wip branches are fine", "--allow-floor", "push",
+                               sid=None)
+        self.assertEqual(code, 0)
+        self.assertIn("pushes to wip branches are fine", out)
+        d = policy.list_delegations(self.cfg, "demo-app")[0]
+        self.assertEqual(d["allow_floor"], ["push"])
+        code, out, _ = run_cli("delegate", "--list", sid=None)
+        self.assertIn(d["id"], out)
+        code, out, _ = run_cli("delegate", "--revoke", d["id"], sid=None)
+        self.assertEqual(code, 0)
+        self.assertEqual(policy.list_delegations(self.cfg), [])
+        code, _, err = run_cli("delegate", "demo-app", "x", "--allow-floor", "nonsense", sid=None)
+        self.assertEqual(code, 1)
+
+    def test_pending(self):
+        p = self.perm()
+        code, out, _ = run_cli("pending", sid=None)
+        self.assertIn(p["id"], out)
+        self.assertIn("touch x", out)
+
+    def test_snapshot_shape(self):
+        run_cli("join", "fix login")
+        run_cli("status", "working on it")
+        p = self.perm()
+        code, out, _ = run_cli("snapshot", sid=None)
+        self.assertEqual(code, 0)
+        snap = json.loads(out)
+        self.assertEqual(len(snap), 1)
+        s = snap[0]
+        for k in ("name", "project", "state", "lastReport", "pending", "branch", "ahead", "dirty", "idleFor"):
+            self.assertIn(k, s)
+        self.assertEqual(s["pending"], [p["id"]])
+        self.assertEqual(s["branch"], "feat")
+        self.assertEqual(s["lastReport"]["text"], "working on it")
+
+    def test_missing_config_message(self):
+        os.environ["ORCH_CONFIG"] = str(self.t.root / "missing.toml")
+        code, _, err = run_cli("pending", sid=None)
+        self.assertEqual(code, 2)
+        self.assertIn("orchAgent isn't set up on this machine: run `orch setup`", err)
+
+    def test_setup_writes_config_and_policy(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["ORCH_CONFIG"] = str(Path(d) / "cfg" / "config.toml")
+            code, out, _ = run_cli("setup", "--user-name", "bob", "--workspace", str(Path(d) / "ws"),
+                                   "--state-dir", str(Path(d) / "state"), sid=None)
+            self.assertEqual(code, 0)
+            cfg = config.load()
+            self.assertEqual(cfg.user_name, "bob")
+            self.assertEqual(cfg.workspace_roots, [Path(d) / "ws"])
+            pol = cfg.policy_dir / "policy.toml"
+            self.assertTrue(pol.exists())
+            pol.write_text("# mine\n")
+            run_cli("setup", "--user-name", "carol", sid=None)
+            self.assertEqual(pol.read_text(), "# mine\n")
+            cfg = config.load()
+            self.assertEqual((cfg.user_name, cfg.state_dir), ("carol", Path(d) / "state"))
+
+    def test_bin_orch_runs(self):
+        env = dict(os.environ, ORCH_CONFIG=str(self.t.path))
+        r = subprocess.run([sys.executable, str(ORCH), "pending"], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.access(ORCH, os.X_OK))
+
+
+if __name__ == "__main__":
+    unittest.main()
