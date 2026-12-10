@@ -52,3 +52,11 @@ ambiguous or wrong. Each entry: what was decided, and why.
 - CLI: `delegate --allow-floor` rejects names that aren't floor categories in the active policy.
   `orch setup` merges into an existing config instead of overwriting it, and never overwrites an
   existing `policy.toml`. `orch decide <id> escalate` only records; the master pushes.
+
+## Task 9
+
+- `REPORT <session>: …` is an extra line type, for `orch report -` (it replaces SendMessage to the
+  master, so it can't wait for a digest). `DIGEST` is one line per session: `DIGEST <name> (<project>): …`.
+- `orch watch` also writes `state_dir/relay.json` (the old dashboard's "relay live" heartbeat).
+- `claude plugin validate` warns that claude.ai refuses plugins with a `bin/` folder; Claude Code loads
+  it, and the spec relies on `bin/orch` being on PATH, so it stays.
