@@ -84,3 +84,19 @@ ambiguous or wrong. Each entry: what was decided, and why.
 - Browser check (Task 12 step 4) used Playwright's headless Chromium in a scratch dir: the Pending tab
   rendered three fake items (no "Approve for session" on the floor item), the delegation list showed,
   and "Approve once" decided the item by `user`, posted the mail notice and updated the badge.
+
+## Task 13 (end-to-end) and the headless-presence fix it found
+
+- The first e2e run found a real bug: a `claude -p` prompt went through UserPromptSubmit as if a human
+  had typed it, so the presence window (`gate.presence_seconds`) handed every `judge` request to the
+  normal prompt, which `-p` turns into a denial. Fix: hooks detect a headless run by walking the
+  process tree for a `claude -p`/`--print` ancestor (`sessions.headless_claude_ancestor`; hooks get no
+  reliable env marker, and `CLAUDE_CODE_ENTRYPOINT` is `sdk-cli` for Agent-SDK hosts too, which may
+  include the desktop app). Headless prompts are not presence, and headless children are not
+  "interactive" for the hold length. `ORCH_HEADLESS=0|1` overrides the check (the unit tests set 0,
+  because the test runner itself may run under `claude -p`).
+- `tests/e2e/test_gate_e2e.py` runs with `ORCH_E2E=1` (skipped otherwise). It uses the real `claude`
+  binary with `--plugin-dir plugins/orchagent`, `--session-id` (so the session can be registered as
+  managed before it starts), `--model haiku` (override with `ORCH_E2E_MODEL`), in a temp workspace
+  outside the real projects, with the real HOME (a temp HOME would lose the CLI login). All three
+  scenarios passed on 2026-12-10 (about 28 s, a few cents).
