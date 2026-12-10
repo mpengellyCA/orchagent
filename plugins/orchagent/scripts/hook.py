@@ -83,7 +83,8 @@ def main():
 
     elif event == "UserPromptSubmit":
         prompt = data.get("prompt") or ""
-        human = not is_orch_prompt(prompt)
+        # a `claude -p` prompt or an orchAgent message isn't a human at the keyboard (no presence window)
+        human = not is_orch_prompt(prompt) and not sessions.headless_claude_ancestor()
         sessions.live_update(cfg, sid, **base, state="busy", turnStartedAt=store.now(), lastPrompt=prompt[:300],
                              tool="", needs="", lastPromptAt=store.now() if human else None)
         if managed:

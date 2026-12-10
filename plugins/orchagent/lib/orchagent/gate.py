@@ -74,9 +74,10 @@ def _decision_out(cfg, item):
 
 
 def is_interactive(entry):
+    """Background (`claude --bg`) and headless (`claude -p`) children aren't interactive."""
     if (entry or {}).get("kind") == "background":
         return False
-    return not os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk")
+    return not sessions.headless_claude_ancestor()
 
 
 def _context(cfg, event):

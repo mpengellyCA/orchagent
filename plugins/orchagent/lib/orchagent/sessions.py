@@ -80,6 +80,34 @@ def session_id_from_process():
     return None, None
 
 
+def is_print_mode(argv) -> bool:
+    """True for a `claude -p` / `--print` command line: a headless run with no human at the keyboard."""
+    if not argv or "claude" not in os.path.basename(argv[0]) and not any("claude" in a for a in argv[:2]):
+        return False
+    return any(a in ("-p", "--print") for a in argv[1:])
+
+
+def headless_claude_ancestor(max_depth=6) -> bool:
+    """Is this hook running under a `claude -p` process? (Hooks inherit no reliable marker for it.)
+    $ORCH_HEADLESS=0|1 overrides the process-tree check."""
+    env = os.environ.get("ORCH_HEADLESS")
+    if env in ("0", "1"):
+        return env == "1"
+    pid = os.getppid()
+    for _ in range(max_depth):
+        try:
+            argv = [a for a in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="ignore").split("\0") if a]
+            if is_print_mode(argv):
+                return True
+            with open(f"/proc/{pid}/stat") as fh:
+                pid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except Exception:
+            return False
+        if pid <= 1:
+            return False
+    return False
+
+
 def live_update(cfg, session_id, **fields):
     if not session_id:
         return {}

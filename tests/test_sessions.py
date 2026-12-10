@@ -71,6 +71,29 @@ class SessionsTest(unittest.TestCase):
         self.assertTrue(sessions.master_alive(self.cfg, now=t + 30))
         self.assertFalse(sessions.master_alive(self.cfg, now=t + 121))
 
+    def test_is_print_mode(self):
+        self.assertTrue(sessions.is_print_mode(["/usr/bin/claude", "-p", "hi"]))
+        self.assertTrue(sessions.is_print_mode(["node", "/x/claude", "--model", "haiku", "--print", "hi"]))
+        self.assertFalse(sessions.is_print_mode(["/usr/bin/claude", "--resume", "x"]))
+        self.assertFalse(sessions.is_print_mode(["python3", "-p"]))
+        self.assertFalse(sessions.is_print_mode([]))
+
+    def test_headless_override(self):
+        import os as _os
+        _os.environ["ORCH_HEADLESS"] = "1"
+        self.assertTrue(sessions.headless_claude_ancestor())
+        _os.environ["ORCH_HEADLESS"] = "0"
+        self.assertFalse(sessions.headless_claude_ancestor())
+
+    def test_headless_prompt_is_not_presence(self):
+        import json as _json, subprocess as _sp, sys as _sys, os as _os
+        hook = Path(__file__).resolve().parent.parent / "plugins" / "orchagent" / "scripts" / "hook.py"
+        sessions.register(self.cfg, "s1", "t", str(self.proj), "joined")
+        env = dict(_os.environ, ORCH_HEADLESS="1")
+        _sp.run([_sys.executable, str(hook), "UserPromptSubmit"], env=env, text=True, capture_output=True,
+                input=_json.dumps({"session_id": "s1", "cwd": str(self.proj), "prompt": "do it"}))
+        self.assertFalse(sessions.live_get(self.cfg, "s1").get("lastPromptAt"))
+
     def test_master_heartbeat_keeps_other_fields(self):
         store.write(self.cfg.state_dir / "master.json", {"title": "master"})
         sessions.master_heartbeat(self.cfg)
