@@ -1,0 +1,198 @@
+"""The pending queue: permission requests and questions, one JSON file per item in state_dir/queue."""
+import builtins
+import hashlib
+import json
+import re
+
+from . import store
+
+OPEN = ("pending", "escalated")
+_ID = re.compile(r"^[pq]\d+$")
+
+
+def _dir(cfg):
+    return cfg.state_dir / "queue"
+
+
+def _path(cfg, item_id):
+    if not _ID.match(str(item_id)):
+        return None
+    return _dir(cfg) / f"{item_id}.json"
+
+
+def _log(cfg, type, **fields):
+    """Append one event line to state_dir/events.log (Task 9 moves this to events.append)."""
+    try:
+        from . import events
+        return events.append(cfg, type, **fields)
+    except ImportError:
+        pass
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    with open(cfg.state_dir / "events.log", "a") as fh:
+        fh.write(json.dumps({"ts": store.now(), "type": type, **fields}, ensure_ascii=False) + "\n")
+
+
+def _norm(v):
+    if isinstance(v, str):
+        return " ".join(v.split())
+    if isinstance(v, dict):
+        return {k: _norm(x) for k, x in v.items()}
+    if isinstance(v, (builtins.list, tuple)):
+        return [_norm(x) for x in v]
+    return v
+
+
+def fingerprint(tool: str, tool_input: dict) -> str:
+    inp = {k: v for k, v in (tool_input or {}).items() if k != "description"}
+    canon = json.dumps({"tool": tool, "input": _norm(inp)}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha1(canon.encode()).hexdigest()
+
+
+def _next_id(cfg, prefix):
+    with store.locked(_dir(cfg) / ".seq", {"n": 0}) as seq:
+        seq["n"] = int(seq.get("n", 0)) + 1
+        return f"{prefix}{seq['n']}"
+
+
+def create(cfg, type, session_id, project, **fields) -> dict:
+    if type not in ("permission", "question"):
+        raise ValueError("type must be permission or question")
+    item_id = _next_id(cfg, "p" if type == "permission" else "q")
+    item = {"id": item_id, "type": type, "sessionId": session_id, "project": project,
+            "createdAt": store.now(), "status": "pending"}
+    item.update(fields)
+    if type == "permission":
+        item.setdefault("fingerprint", fingerprint(item.get("tool", ""), item.get("input") or {}))
+    store.write(_path(cfg, item_id), item)
+    _log(cfg, "created", id=item_id, itemType=type, sessionId=session_id, project=project)
+    return item
+
+
+def get(cfg, item_id):
+    p = _path(cfg, item_id)
+    if p is None or not p.exists():
+        return None
+    return store.read(p, None)
+
+
+def list_items(cfg, status=None):
+    d = _dir(cfg)
+    if not d.exists():
+        return []
+    items = []
+    for f in d.glob("*.json"):
+        it = store.read(f, None)
+        if it and (status is None or it.get("status") == status
+                   or (status == "open" and it.get("status") in OPEN)):
+            items.append(it)
+    items.sort(key=lambda i: (i.get("createdAt", ""), int(i["id"][1:]) if i.get("id", "x")[1:].isdigit() else 0))
+    return items
+
+
+def _update(cfg, item_id, fn):
+    p = _path(cfg, item_id)
+    if p is None or not p.exists():
+        raise KeyError(f"no queue item {item_id}")
+    with store.locked(p, None) as item:
+        if item is None:
+            raise KeyError(f"no queue item {item_id}")
+        fn(item)
+        return dict(item)
+
+
+def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
+    if behavior not in ("allow", "deny"):
+        raise ValueError("behavior must be allow or deny")
+    if scope not in ("once", "session"):
+        raise ValueError("scope must be once or session")
+    if scope == "session" and by != "user":
+        raise ValueError("only the user can grant session scope; the master and the judge grant once")
+
+    def apply(item):
+        if scope == "session" and item.get("category") == "floor":
+            raise ValueError(f"{item_id} is a floor item ({item.get('rule')}); session scope never covers the floor")
+        if scope == "session" and item.get("type") != "permission":
+            raise ValueError("session scope only applies to permission requests")
+        item["status"] = "decided"
+        item["decision"] = {"behavior": behavior, "scope": scope, "by": by, "reason": reason, "at": store.now()}
+
+    item = _update(cfg, item_id, apply)
+    _log(cfg, "decided", id=item_id, behavior=behavior, scope=scope, by=by, reason=reason,
+         sessionId=item.get("sessionId"))
+    return item
+
+
+def escalate(cfg, item_id, why) -> dict:
+    def apply(item):
+        if item.get("status") in OPEN:
+            item["status"] = "escalated"
+        item["escalation"] = {"why": why, "at": store.now()}
+
+    item = _update(cfg, item_id, apply)
+    _log(cfg, "escalated", id=item_id, why=why, sessionId=item.get("sessionId"))
+    return item
+
+
+def answer(cfg, item_id, text, by) -> dict:
+    def apply(item):
+        item["status"] = "answered"
+        item["answer"] = text
+        item["answeredBy"] = by
+        item["answeredAt"] = store.now()
+
+    item = _update(cfg, item_id, apply)
+    _log(cfg, "answered", id=item_id, by=by, sessionId=item.get("sessionId"))
+    return item
+
+
+def note(cfg, item_id, text) -> dict:
+    return _update(cfg, item_id, lambda item: item.__setitem__("note", text))
+
+
+def mark_answered_in_session(cfg, session_id, prompt_text) -> list:
+    """The human typed into the session: its open questions count as answered there."""
+    changed = []
+    for it in list_items(cfg):
+        if it.get("sessionId") == session_id and it.get("type") == "question" and it.get("status") in OPEN:
+            def apply(item):
+                if item.get("status") in OPEN:
+                    item["status"] = "answered_in_session"
+                    item["answer"] = (prompt_text or "")[:2000]
+                    item["answeredBy"] = "user"
+                    item["answeredAt"] = store.now()
+            _update(cfg, it["id"], apply)
+            changed.append(it["id"])
+            _log(cfg, "answered_in_session", id=it["id"], sessionId=session_id)
+    return changed
+
+
+def find_decision(cfg, session_id, fp):
+    """A decided permission for this session and fingerprint that still applies: an unconsumed `once`
+    decision or a `session` grant. Newest wins."""
+    for it in reversed(list_items(cfg, "decided")):
+        if it.get("type") != "permission" or it.get("sessionId") != session_id or it.get("fingerprint") != fp:
+            continue
+        d = it.get("decision") or {}
+        if d.get("scope") == "session" or not it.get("consumed"):
+            return it
+    return None
+
+
+def find_open(cfg, session_id, fp):
+    for it in list_items(cfg):
+        if (it.get("status") in OPEN and it.get("sessionId") == session_id
+                and it.get("type") == "permission" and it.get("fingerprint") == fp):
+            return it
+    return None
+
+
+def consume(cfg, item_id):
+    def apply(item):
+        if (item.get("decision") or {}).get("scope") == "once":
+            item["consumed"] = True
+            item["consumedAt"] = store.now()
+
+    return _update(cfg, item_id, apply)
+
+
+list = list_items  # noqa: A001  (the planned public name)

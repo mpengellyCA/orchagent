@@ -1,0 +1,146 @@
+"""Managed-session registry, live state, process → session lookup and the master heartbeat."""
+import json
+import os
+import time
+from pathlib import Path
+
+from . import store
+
+
+def _registry_path(cfg):
+    return cfg.state_dir / "managed.json"
+
+
+def _live_path(cfg, session_id):
+    return cfg.state_dir / "live" / f"{session_id}.json"
+
+
+def _desktop_meta():
+    return Path.home() / ".config" / "Claude" / "claude-code-sessions"
+
+
+def _cli_sessions():
+    return Path.home() / ".claude" / "sessions"
+
+
+def registry(cfg, write=True):
+    return store.locked(_registry_path(cfg), [], write)
+
+
+def desktop_cli_ids(desktop_ids):
+    """Map CLI session id → desktop session id, for the given desktop ids."""
+    out = {}
+    for f in _desktop_meta().glob("*/*/local_*.json"):
+        if f.stem in desktop_ids:
+            try:
+                out[json.loads(f.read_text()).get("cliSessionId")] = f.stem
+            except Exception:
+                pass
+    return out
+
+
+def managed_entry(cfg, session_id):
+    """The active registry entry for a CLI session id (directly or through its desktop session), else None."""
+    if not session_id:
+        return None
+    reg = store.read(_registry_path(cfg), [])
+    live = [e for e in reg if e.get("status") not in ("removed", "stopped")]
+    for e in live:
+        if e.get("sessionId") == session_id:
+            return e
+    desk = {e["desktopId"]: e for e in live if e.get("desktopId")}
+    if desk:
+        m = desktop_cli_ids(set(desk))
+        if session_id in m:
+            return desk[m[session_id]]
+    return None
+
+
+def session_id_from_process():
+    """The Claude Code session that owns this process, found by walking up the process tree.
+    $ORCH_SESSION_ID overrides it (tests, scripts)."""
+    env = os.environ.get("ORCH_SESSION_ID")
+    if env:
+        return env, None
+    pid = os.getppid()
+    for _ in range(12):
+        f = _cli_sessions() / f"{pid}.json"
+        if f.exists():
+            try:
+                return json.loads(f.read_text()).get("sessionId"), pid
+            except Exception:
+                return None, pid
+        try:
+            with open(f"/proc/{pid}/stat") as fh:
+                pid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except Exception:
+            break
+        if pid <= 1:
+            break
+    return None, None
+
+
+def live_update(cfg, session_id, **fields):
+    if not session_id:
+        return {}
+    with store.locked(_live_path(cfg, session_id), {}) as d:
+        d.update({k: v for k, v in fields.items() if v is not None})
+        d["sessionId"] = session_id
+        d["updatedAt"] = store.now()
+        return dict(d)
+
+
+def live_get(cfg, session_id) -> dict:
+    if not session_id:
+        return {}
+    return store.read(_live_path(cfg, session_id), {})
+
+
+def register(cfg, session_id, name, cwd, kind) -> dict:
+    """Make a session managed. An active entry with the same project and name under another session id is
+    taken to be the same work resumed under a new id: it is re-linked rather than duplicated."""
+    project = cfg.project_of(cwd)
+    with registry(cfg) as reg:
+        e = next((x for x in reg if x.get("sessionId") == session_id), None)
+        if e is None:
+            e = next((x for x in reg if x.get("status") == "active" and x.get("project") == project
+                      and x.get("name") == name and x.get("sessionId")), None)
+            if e is not None:
+                e.setdefault("previousIds", []).append(e["sessionId"])
+                e["sessionId"] = session_id
+                e.setdefault("history", []).append({"ts": store.now(), "event": "relinked"})
+        if e is None:
+            e = {"key": session_id[:10], "id": session_id[:8], "sessionId": session_id, "name": name,
+                 "cwd": str(cwd), "project": project, "kind": kind, "createdAt": store.now()}
+            reg.append(e)
+        e.update({"status": "active", "name": name, "cwd": str(cwd)})
+        out = dict(e)
+    live_update(cfg, session_id, managed=True, managedName=name, cwd=str(cwd))
+    return out
+
+
+def unregister(cfg, session_id):
+    with registry(cfg) as reg:
+        for x in reg:
+            if x.get("sessionId") == session_id:
+                x["status"] = "removed"
+    live_update(cfg, session_id, managed=False)
+
+
+def active_entries(cfg):
+    return [e for e in store.read(_registry_path(cfg), []) if e.get("status") == "active"]
+
+
+def master_heartbeat(cfg):
+    with store.locked(cfg.state_dir / "master.json", {}) as d:
+        d["heartbeat"] = store.now()
+        d["heartbeatEpoch"] = time.time()
+        d["pid"] = os.getpid()
+
+
+def master_alive(cfg, now: float | None = None) -> bool:
+    d = store.read(cfg.state_dir / "master.json", {})
+    t = d.get("heartbeatEpoch") or store.parse_ts(d.get("heartbeat"))
+    if not t:
+        return False
+    return ((now if now is not None else time.time()) - t) < cfg.master_stale_seconds

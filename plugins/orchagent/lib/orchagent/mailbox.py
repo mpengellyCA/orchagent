@@ -1,0 +1,52 @@
+"""Per-session mailbox, delivered at turn boundaries by the Stop and UserPromptSubmit hooks."""
+from . import store
+
+MASTER_SENDERS = ("master", "agent", "orchAgent")
+
+
+def _path(cfg, session_id):
+    return cfg.state_dir / "mailbox" / f"{session_id}.json"
+
+
+def post(cfg, session_id, text, sender="user", kind="message"):
+    with store.locked(_path(cfg, session_id), []) as box:
+        m = {"ts": store.now(), "from": sender, "kind": kind, "text": text, "delivered": False}
+        box.append(m)
+        return dict(m)
+
+
+def take(cfg, session_id):
+    """Undelivered messages for a session, marked delivered."""
+    p = _path(cfg, session_id)
+    if not p.exists():
+        return []
+    with store.locked(p, []) as box:
+        pending = [m for m in box if not m.get("delivered")]
+        for m in pending:
+            m["delivered"] = True
+            m["deliveredAt"] = store.now()
+        del box[:-100]
+        return [dict(m) for m in pending]
+
+
+def pending(cfg, session_id):
+    return [m for m in store.read(_path(cfg, session_id), []) if not m.get("delivered")]
+
+
+def format(cfg, msgs, for_stop=False) -> str:
+    parts = []
+    for m in msgs:
+        if m.get("kind") == "notice":
+            parts.append(m["text"])
+            continue
+        # anything that isn't the master is the human (older installs used a personal sender id)
+        if m.get("from") in MASTER_SENDERS:
+            who = f"the orchAgent master session, on {cfg.user_name}'s behalf"
+        else:
+            who = f"{cfg.user_name} via orchAgent"
+        head = "PAUSE & REPORT" if m.get("kind") == "pause_report" else "Message"
+        parts.append(f"[orchAgent] {head} from {who}, sent {m.get('ts', '')}:\n{m.get('text', '')}")
+    text = "\n\n---\n\n".join(parts)
+    if for_stop:
+        text = "orchAgent mailbox (not an error):\n\n" + text
+    return text
