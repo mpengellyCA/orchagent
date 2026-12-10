@@ -1,0 +1,8 @@
+[
+  {
+    "name": "orch-events",
+    "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/orch\" watch",
+    "description": "orchAgent events: approvals, questions, blocked/done, inbox, relay, digests",
+    "when": "on-skill-invoke:orchagent:master"
+  }
+]

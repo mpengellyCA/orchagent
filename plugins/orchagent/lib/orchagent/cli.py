@@ -247,6 +247,11 @@ def cmd_snapshot(cfg, a):
     print(json.dumps(snapshot(cfg), ensure_ascii=False, separators=(",", ":")))
 
 
+def cmd_watch(cfg, a):
+    from . import events
+    return events.watch(cfg)
+
+
 # ---------------------------------------------------------------- setup
 
 def cmd_setup(a):
@@ -323,6 +328,7 @@ def parser():
     s.add_argument("--list", action="store_true")
     s.add_argument("--revoke", metavar="ID")
     sub.add_parser("pending", help="master: open queue items")
+    sub.add_parser("watch", help="master: the persistent event stream (runs as a plugin monitor)")
     sub.add_parser("snapshot", help="master: compact JSON state of every managed session")
     s = sub.add_parser("setup", help="write the config for this machine")
     s.add_argument("--user-name")
@@ -335,7 +341,7 @@ def parser():
 
 COMMANDS = {"status": cmd_report, "waiting": cmd_report, "blocked": cmd_report, "done": cmd_report,
             "report": cmd_report, "ask": cmd_ask, "join": cmd_join, "leave": cmd_leave, "whoami": cmd_whoami,
-            "decide": cmd_decide, "answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending,
+            "decide": cmd_decide, "answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending, "watch": cmd_watch,
             "snapshot": cmd_snapshot}
 
 

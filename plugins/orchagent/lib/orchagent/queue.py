@@ -21,15 +21,8 @@ def _path(cfg, item_id):
 
 
 def _log(cfg, type, **fields):
-    """Append one event line to state_dir/events.log (Task 9 moves this to events.append)."""
-    try:
-        from . import events
-        return events.append(cfg, type, **fields)
-    except ImportError:
-        pass
-    cfg.state_dir.mkdir(parents=True, exist_ok=True)
-    with open(cfg.state_dir / "events.log", "a") as fh:
-        fh.write(json.dumps({"ts": store.now(), "type": type, **fields}, ensure_ascii=False) + "\n")
+    from . import events
+    events.append(cfg, type, **fields)
 
 
 def _norm(v):
