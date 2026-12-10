@@ -16,7 +16,21 @@ QUEUED = ("orchAgent is reviewing this as request {id} ({rule}). Don't wait. Car
           "an alternative approach. You'll get an `[orchAgent]` message when it's decided; then retry the same call.")
 
 
-def queued_message(item):
+FLOOR_QUEUED = ("orchAgent: this needs {user}'s approval: request {id} ({rule}). Don't wait, and don't try to get "
+                "the same effect another way: carry on with other work. You'll get an `[orchAgent]` message when "
+                "it's decided; then retry the same call.")
+FLOOR_OFFLINE = ("orchAgent: this needs {user}'s approval: request {id} ({rule}). The master is offline, so it waits "
+                 "for {user} on the dashboard. Don't try to get the same effect another way: carry on with other "
+                 "work; you'll get an `[orchAgent]` message when it's decided.")
+
+
+class GateKilled(Exception):
+    """Claude Code terminated the gate mid-hold: the human answered the dialog in the session."""
+
+
+def queued_message(item, cfg=None):
+    if item.get("category") == "floor" and cfg is not None:
+        return FLOOR_QUEUED.format(user=cfg.user_name, id=item["id"], rule=item.get("rule"))
     return QUEUED.format(id=item["id"], rule=item.get("rule") or item.get("category"))
 
 
@@ -131,8 +145,8 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
         if item.get("status") != "escalated":
             item = queue.escalate(cfg, item["id"], f"floor: {v.rule}")
         if sessions.master_alive(cfg):
-            return _pr_out("deny", queued_message(item))
-        queue.note(cfg, item["id"], "fell through to prompt")
+            return _pr_out("deny", queued_message(item, cfg))
+        queue.mark_prompted(cfg, item["id"])
         return None
 
     # 5. hold. If the human answers the dialog meanwhile, Claude Code kills this process (spike, spec §11):
@@ -141,11 +155,9 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
 
 
 def _on_term(cfg, item_id):
+    """Raise instead of writing here: the signal may land while this process holds the item's lock."""
     def handler(signum, frame):
-        try:
-            queue.mark_answered_locally(cfg, item_id)
-        finally:
-            raise SystemExit(0)
+        raise GateKilled()
     return handler
 
 
@@ -157,8 +169,15 @@ def _hold(cfg, item, entry, clock, sleep, judge, interactive):
             old[sig] = signal.signal(sig, _on_term(cfg, item["id"]))
         except (ValueError, OSError):  # not the main thread
             pass
+    track = {"delivered": False, "killed": False}
     try:
-        return _hold_loop(cfg, item, entry, clock, sleep, judge, interactive)
+        return _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track)
+    except GateKilled:
+        track["killed"] = True
+        for sig in old:
+            signal.signal(sig, signal.SIG_IGN)
+        queue.mark_answered_locally(cfg, item["id"])
+        raise SystemExit(0)
     finally:
         for sig, h in old.items():
             signal.signal(sig, h)
@@ -166,9 +185,24 @@ def _hold(cfg, item, entry, clock, sleep, judge, interactive):
             queue._update(cfg, item["id"], lambda it: it.pop("gatePid", None))
         except KeyError:
             pass
+        if not track["killed"] and not track["delivered"]:
+            _notify_late_decision(cfg, item["id"])
 
 
-def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive):
+def _notify_late_decision(cfg, item_id):
+    """A decision that landed after this gate stopped looking (apply_decision skipped the notice while the
+    gate was alive): send the child its retry notice now."""
+    cur = queue.get(cfg, item_id) or {}
+    if cur.get("status") != "decided" or cur.get("consumed"):
+        return
+    try:
+        from . import cli
+        cli.notify_child(cfg, cur["sessionId"], cli.decision_notice(cur))
+    except Exception:
+        pass
+
+
+def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track):
     if interactive is None:
         interactive = is_interactive(entry)
     hold = cfg.interactive_hold_seconds if interactive else cfg.hold_seconds
@@ -178,23 +212,28 @@ def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive):
         sleep(POLL)
         cur = queue.get(cfg, item["id"]) or item
         if cur.get("status") == "decided":
+            track["delivered"] = True
             return _decision_out(cfg, cur)
+        if cur.get("status") in queue.CLOSED_LOCALLY:
+            return None
         alive = sessions.master_alive(cfg)
 
     cur = queue.get(cfg, item["id"]) or item
     if cur.get("status") == "decided":
+        track["delivered"] = True
         return _decision_out(cfg, cur)
 
     # 6. master offline: the judge, then the human prompt
     if not alive:
         if judge(cfg, cur) == "allow":
             decided = queue.decide(cfg, cur["id"], "allow", "once", "judge", "offline judge: routine")
+            track["delivered"] = True
             return _decision_out(cfg, decided)
-        queue.note(cfg, cur["id"], "fell through to prompt")
+        queue.mark_prompted(cfg, cur["id"])
         return None
 
     # 7. master live but undecided: queue and carry on
-    return _pr_out("deny", queued_message(cur))
+    return _pr_out("deny", queued_message(cur, cfg))
 
 
 def pre_tool_use(cfg, event):
@@ -208,6 +247,8 @@ def pre_tool_use(cfg, event):
         return None
     fp = queue.fingerprint(tool, inp)
     hit = queue.find_decision(cfg, sid, fp)
+    if hit and hit.get("category") != "floor" and (hit.get("decision") or {}).get("by") != "user":
+        hit = None  # a master/judge approval of a non-floor request never unlocks a floor call
     if hit:
         d = hit["decision"]
         if d.get("scope") == "once":
@@ -221,7 +262,13 @@ def pre_tool_use(cfg, event):
                             category="floor", rule=v.rule)
     if item.get("status") != "escalated":
         item = queue.escalate(cfg, item["id"], f"floor: {v.rule}")
-    return _ptu_out("deny", queued_message(item))
+    if sessions.master_alive(cfg):
+        return _ptu_out("deny", queued_message(item, cfg))
+    if is_interactive(entry):
+        # nobody to route it to: the floor holds by asking the human in this session
+        queue.mark_prompted(cfg, item["id"], "master offline: asked in the session")
+        return _ptu_out("ask", f"orchAgent: {v.rule} needs {cfg.user_name}'s approval (master offline)")
+    return _ptu_out("deny", FLOOR_OFFLINE.format(user=cfg.user_name, id=item["id"], rule=v.rule))
 
 
 def _safe(fn, cfg, event, **kw):

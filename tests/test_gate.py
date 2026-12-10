@@ -134,7 +134,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual(ft.ticks, 4)
         item = queue.list(self.cfg)[0]
         self.assertEqual(calls, [item["id"]])
-        self.assertEqual(item["status"], "pending")
+        self.assertEqual(item["status"], "prompted")  # closed: the human answers the normal prompt
         self.assertEqual(item["note"], "fell through to prompt")
 
     def test_master_offline_judge_allows(self):

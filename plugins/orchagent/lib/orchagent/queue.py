@@ -7,6 +7,7 @@ import re
 from . import store
 
 OPEN = ("pending", "escalated")
+CLOSED_LOCALLY = ("answered_locally", "answered_in_session", "prompted")
 _ID = re.compile(r"^[pq]\d+$")
 
 
@@ -27,7 +28,7 @@ def _log(cfg, type, **fields):
 
 def _norm(v):
     if isinstance(v, str):
-        return " ".join(v.split())
+        return re.sub(r"[ \t]+", " ", re.sub(r"[ \t]*\n[ \t]*", "\n", v)).strip()
     if isinstance(v, dict):
         return {k: _norm(x) for k, x in v.items()}
     if isinstance(v, (builtins.list, tuple)):
@@ -35,8 +36,16 @@ def _norm(v):
     return v
 
 
+VOLATILE = ("description", "timeout", "run_in_background", "dangerouslyDisableSandbox")
+
+
 def fingerprint(tool: str, tool_input: dict) -> str:
-    inp = {k: v for k, v in (tool_input or {}).items() if k != "description"}
+    """Identity of a tool call for matching a retry to its decision. For Bash only the command counts;
+    runs of spaces/tabs are collapsed but newlines are kept (they separate commands)."""
+    if tool == "Bash":
+        inp = {"command": (tool_input or {}).get("command", "")}
+    else:
+        inp = {k: v for k, v in (tool_input or {}).items() if k not in VOLATILE}
     canon = json.dumps({"tool": tool, "input": _norm(inp)}, sort_keys=True, ensure_ascii=False)
     return hashlib.sha1(canon.encode()).hexdigest()
 
@@ -102,8 +111,11 @@ def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
         raise ValueError("only the user can grant session scope; the master and the judge grant once")
 
     def apply(item):
-        if item.get("status") in ("answered_locally", "answered_in_session"):
+        if item.get("status") in CLOSED_LOCALLY:
             raise ValueError(f"{item_id} was already answered in the session ({item['status']}); nothing to decide")
+        if behavior == "allow" and item.get("category") == "floor" and by != "user":
+            raise ValueError(f"{item_id} is a floor item ({item.get('rule')}): only the user can approve it "
+                             "(or a delegation that lifts that floor category)")
         if scope == "session" and item.get("category") == "floor":
             raise ValueError(f"{item_id} is a floor item ({item.get('rule')}); session scope never covers the floor")
         if scope == "session" and item.get("type") != "permission":
@@ -142,6 +154,17 @@ def answer(cfg, item_id, text, by) -> dict:
 
 def note(cfg, item_id, text) -> dict:
     return _update(cfg, item_id, lambda item: item.__setitem__("note", text))
+
+
+def mark_prompted(cfg, item_id, why="fell through to prompt") -> dict:
+    """The request went to the session's normal permission prompt: the human there resolves it."""
+    def apply(item):
+        if item.get("status") in OPEN:
+            item["status"] = "prompted"
+        item["note"] = why
+    item = _update(cfg, item_id, apply)
+    _log(cfg, "prompted", id=item_id, sessionId=item.get("sessionId"))
+    return item
 
 
 def mark_answered_in_session(cfg, session_id, prompt_text) -> list:

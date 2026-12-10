@@ -15,7 +15,8 @@ from . import store
 TEMPLATE = Path(__file__).resolve().parent.parent.parent / "templates" / "policy.default.toml"
 SEVERITY = {"allow": 0, "judge": 1, "floor": 2, "deny": 3}
 DEFAULT_BRANCHES = ("main", "master")
-GIT = r"^git\s+(?:-[Cc]\s+\S+\s+|--[\w-]+(?:=\S+)?\s+)*"
+GIT = (r"^git\s+(?:(?:-C|-c|--git-dir|--work-tree|--namespace|--exec-path|--config-env)(?:\s+|=)\S+\s+"
+       r"|--?[\w-]+(?:=\S+)?\s+)*")
 FILE_KEYS = ("file_path", "notebook_path", "path")
 
 
@@ -59,28 +60,59 @@ def _split(command):
 
 
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*\s+")
-_WRAPPERS = re.compile(r"^(time|nohup|exec|command|builtin|nice(\s+-n\s*-?\d+)?|stdbuf(\s+-\S+)*)\s+")
-_ENV = re.compile(r"^env(\s+-\S+)*\s+")
-_SHELL_C = re.compile(r"^(?:/\S*/)?(?:ba|z|da)?sh\s+(?:-\w+\s+)*-\w*c\w*\s+(.+)$", re.S)
+_KEYWORDS = re.compile(r"^(\{|\(|!|then|do|else|elif|if|while|until|time|nohup|exec|command|builtin)(\s+|$)")
+_WRAPPERS = [
+    re.compile(r"^env(\s+(-u\s*\S+|-[iS0v]+|--[\w-]+(=\S+)?))*\s+"),
+    re.compile(r"^nice(\s+(-n\s*-?\d+|-\d+|--adjustment=\S+))*\s+"),
+    re.compile(r"^ionice(\s+(-[cnp]\s*\S+|-t))*\s+"),
+    re.compile(r"^timeout(\s+(-[sk]\s*\S+|--[\w-]+(=\S+)?|-v))*\s+\S+\s+"),
+    re.compile(r"^xargs(\s+(-[0rtpx]+|-[nIPLdEs]\s*\S+|--[\w-]+(=\S+)?))*\s+"),
+    re.compile(r"^watch(\s+(-[ndg]\s*\S+|-\w+|--[\w-]+(=\S+)?))*\s+"),
+    re.compile(r"^stdbuf(\s+-\S+)*\s+"),
+    re.compile(r"^(unbuffer|chronic|flock\s+\S+)\s+"),
+]
+_TRAILERS = re.compile(r"(\s*(\}|\)|fi|done|esac))+\s*$")
+_SHELL_C = re.compile(r"^(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\w*\s+(?:--\s+)?(.+)$", re.S)
 _SUDO = re.compile(r"^(sudo|doas|run0)(\s+-\S+(\s+\S+)?)*?\s+(?=[^-\s])")
+_SUBST = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
+
+
+def _first_word(seg):
+    """Normalise the command word: strip quotes and a leading backslash, and drop a directory prefix."""
+    m = re.match(r"""^(["']?)\\?([^\s"']+)\1(?=\s|$)""", seg)
+    if not m:
+        return seg
+    word = m.group(2)
+    if "/" in word and not word.endswith("/"):
+        word = word.rsplit("/", 1)[1] or word
+    return word + seg[m.end():]
 
 
 def _strip(seg):
+    seg = _TRAILERS.sub("", seg).strip()
     while True:
-        new = _ASSIGN.sub("", seg, count=1)
-        new = _WRAPPERS.sub("", new, count=1)
-        new = _ENV.sub("", new, count=1)
-        new = new.lstrip("( ").rstrip(") ") if new.startswith("(") else new
+        new = _first_word(seg)
+        new = _ASSIGN.sub("", new, count=1)
+        new = _KEYWORDS.sub("", new, count=1)
+        for w in _WRAPPERS:
+            new = w.sub("", new, count=1)
+        new = new.strip()
         if new == seg:
             return seg
         seg = new
 
 
 def segments(command: str) -> list:
-    """Every simple command in `command`, looking through bash -c, sudo, env and time wrappers."""
+    """Every simple command in `command`, looking through bash -c, eval, sudo, env, timeout, xargs, watch,
+    nice and time wrappers, shell keywords and command substitutions."""
     out = []
-    for seg in _split(command or ""):
+    command = command or ""
+    for m in _SUBST.finditer(command):
+        out.extend(segments(m.group(1) if m.group(1) is not None else m.group(2)))
+    for seg in _split(command):
         seg = _strip(seg)
+        if not seg:
+            continue
         m = _SHELL_C.match(seg)
         if m:
             try:
@@ -88,6 +120,14 @@ def segments(command: str) -> list:
             except (ValueError, IndexError):
                 inner = m.group(1).strip("'\"")
             out.extend(segments(inner))
+            continue
+        if re.match(r"^eval(\s|$)", seg):
+            rest = seg[4:].strip()
+            try:
+                rest = " ".join(shlex.split(rest))
+            except ValueError:
+                pass
+            out.extend(segments(rest))
             continue
         out.append(seg)
         m = _SUDO.match(seg)
@@ -98,19 +138,27 @@ def segments(command: str) -> list:
 
 # ---------------------------------------------------------------- policy rules
 
-def _compile(pattern):
-    home = re.escape(str(Path.home()))
-    return re.compile(pattern.replace("{home}", home).replace("{git}", GIT))
+def _placeholders(cfg):
+    esc = lambda p: re.escape(os.path.realpath(str(p)))
+    return {"{home}": re.escape(str(Path.home())), "{git}": GIT, "{state_dir}": esc(cfg.state_dir),
+            "{policy_dir}": esc(cfg.policy_dir), "{port}": str(cfg.port),
+            "{config_path}": esc(cfg.path) if cfg.path else "(?!)"}
 
 
-def _load_rules_file(path):
+def _compile(pattern, ph):
+    for k, v in ph.items():
+        pattern = pattern.replace(k, v)
+    return re.compile(pattern)
+
+
+def _load_rules_file(path, cfg):
     raw = tomllib.loads(Path(path).read_text())
     rules = []
     for r in raw.get("rule", []):
         rules.append({
             "name": r["name"], "category": r["category"],
             "tool": re.compile(r"^(" + r.get("tool", "Bash") + r")$"),
-            "pattern": _compile(r.get("pattern", "")) if "pattern" in r else None,
+            "pattern": _compile(r.get("pattern", ""), _placeholders(cfg)) if "pattern" in r else None,
             "check": r.get("check"),
             "when_branch_default": r.get("when_branch_default"),
         })
@@ -126,12 +174,12 @@ def rules(cfg):
     user = cfg.policy_dir / "policy.toml"
     for path in (user, TEMPLATE):
         try:
-            key = (str(path), path.stat().st_mtime)
+            key = (str(path), path.stat().st_mtime, tuple(sorted(_placeholders(cfg).items())))
         except OSError:
             continue
         if key not in _cache:
             try:
-                _cache[key] = _load_rules_file(path)
+                _cache[key] = _load_rules_file(path, cfg)
             except Exception:
                 continue  # a broken user policy falls back to the shipped default
         return _cache[key]
@@ -149,26 +197,58 @@ def _git_toplevel(cwd):
     return cwd
 
 
-def _delete_outside(seg, cwd):
+def _targets(words):
+    """The paths a deleting command touches, or None if it doesn't delete."""
+    cmd, args = words[0], words[1:]
+    plain = [a for a in args if not a.startswith("-")]
+    if cmd in ("rm", "rmdir", "shred", "unlink", "mv"):
+        return plain
+    if cmd == "truncate":
+        out, skip = [], False
+        for a in args:
+            if skip:
+                skip = False
+            elif a in ("-s", "--size", "-r", "--reference"):
+                skip = True
+            elif not a.startswith("-"):
+                out.append(a)
+        return out
+    if cmd == "find":
+        if not any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for a in args):
+            return None
+        out = []
+        for a in args:
+            if a.startswith(("-", "(", "!")):
+                break
+            out.append(a)
+        return out or ["."]
+    if cmd == "rsync":
+        if not any(a.startswith(("--delete", "--remove-source-files")) for a in args):
+            return None
+        local = [a for a in plain if not re.match(r"^[^/]*:", a)]
+        return local
+    return None
+
+
+def _delete_outside(seg, cwd, top=None):
+    """A deleting command with a target outside the session's repo (or the repo root itself, for rm/mv)."""
     try:
         words = shlex.split(seg)
     except ValueError:
         words = seg.split()
-    if not words or words[0] not in ("rm", "rmdir", "shred", "unlink"):
+    if not words:
         return False
-    targets = [w for w in words[1:] if not w.startswith("-")]
+    targets = _targets(words)
     if not targets:
         return False
-    top = os.path.realpath(_git_toplevel(cwd or "/"))
+    top = os.path.realpath(top or _git_toplevel(cwd or "/"))
+    root_ok = words[0] in ("find", "rsync")  # `find . -delete` works inside the repo root
     for t in targets:
         if "$" in t or "`" in t:
             return True  # can't tell where it points: treat as outside
-        p = os.path.expanduser(t)
-        p = os.path.realpath(os.path.join(cwd or "/", p))
-        if p != top and not p.startswith(top.rstrip("/") + "/"):
+        p = os.path.realpath(os.path.join(cwd or "/", os.path.expanduser(t)))
+        if (p == top and not root_ok) or (p != top and not p.startswith(top.rstrip("/") + "/")):
             return True
-        if p == top:
-            return True  # deleting the whole repo
     return False
 
 
@@ -180,14 +260,14 @@ def _branch_ok(rule, branch):
     return is_default if w else not is_default
 
 
-def _classify(rs, tool, subject, cwd, branch):
+def _classify(rs, tool, subject, cwd, branch, top=None):
     """The first matching rule per category for one subject, most severe category first."""
     for cat in ("deny", "floor", "allow"):
         for r in rs:
             if r["category"] != cat or not r["tool"].match(tool) or not _branch_ok(r, branch):
                 continue
             if r["check"] == "delete_outside":
-                if tool == "Bash" and _delete_outside(subject, cwd):
+                if tool == "Bash" and _delete_outside(subject, cwd, top):
                     return Verdict(cat, r["name"])
                 continue
             if r["pattern"] is not None and r["pattern"].search(subject):
@@ -195,26 +275,86 @@ def _classify(rs, tool, subject, cwd, branch):
     return Verdict("judge", "judge")
 
 
-def _subjects(tool, tool_input):
-    if tool == "Bash":
-        return segments(str((tool_input or {}).get("command", ""))) or [""]
-    for k in FILE_KEYS:
-        if (tool_input or {}).get(k):
-            return [os.path.expanduser(str(tool_input[k]))]
-    return [""]
+def _file_subjects(tool, tool_input):
+    keys = FILE_KEYS + (("pattern",) if tool == "Glob" else ()) + (("glob",) if tool == "Grep" else ())
+    subs = [os.path.expanduser(str(tool_input[k])) for k in keys if (tool_input or {}).get(k)]
+    return subs or [""]
+
+
+_CD = re.compile(r"^(cd|pushd)(\s+(\S+))?\s*$")
+_GIT_C = re.compile(r"^git\s+(?:-c\s+\S+\s+|--[\w-]+(?:=\S+)?\s+)*-C\s+(\S+)")
+_SWITCH_DEFAULT = re.compile(GIT + r"(switch|checkout)\s+(?:-\S+\s+)*(main|master)\b")
+
+
+def _git_branch(d):
+    for args in (["symbolic-ref", "--short", "-q", "HEAD"], ["rev-parse", "--abbrev-ref", "HEAD"]):
+        try:
+            r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=2)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except Exception:
+            return None
+    return None
+
+
+def _unquote(s):
+    try:
+        return shlex.split(s)[0]
+    except (ValueError, IndexError):
+        return s
 
 
 def evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
     rs = rules(cfg)
-    delegs = list_delegations(cfg, project) if project else []
+    deleg_cache = {}
+
+    def delegs(proj):
+        if proj not in deleg_cache:
+            deleg_cache[proj] = list_delegations(cfg, proj) if proj else []
+        return deleg_cache[proj]
+
+    home_real = os.path.realpath(cwd) if cwd else None
+    top = _git_toplevel(cwd) if cwd and tool == "Bash" else None
     worst = None
-    for subj in _subjects(tool, tool_input):
-        v = _classify(rs, tool, subj, cwd, branch)
+    if tool == "Bash":
+        cur_dir, cur_branch = cwd, branch
+        items = []
+        for seg in segments(str((tool_input or {}).get("command", ""))) or [""]:
+            m = _CD.match(seg)
+            if m:
+                target = _unquote(m.group(3)) if m.group(3) else str(Path.home())
+                if "$" in target or "`" in target:
+                    cur_dir, cur_branch = None, None  # unknown directory from here on
+                elif cur_dir is not None:
+                    cur_dir = os.path.realpath(os.path.join(cur_dir, os.path.expanduser(target)))
+                    cur_branch = branch if cur_dir == home_real else _git_branch(cur_dir)
+                items.append((seg, cur_dir, cur_branch))
+                continue
+            seg_dir, seg_branch = cur_dir, cur_branch
+            g = _GIT_C.match(seg)
+            if g:
+                d = _unquote(g.group(1))
+                seg_dir = None if "$" in d else os.path.realpath(os.path.join(cur_dir or "/", os.path.expanduser(d)))
+                seg_branch = _git_branch(seg_dir) if seg_dir else None
+            if _SWITCH_DEFAULT.search(seg):
+                cur_branch = _SWITCH_DEFAULT.search(seg).group(2)
+            items.append((seg, seg_dir, seg_branch))
+    else:
+        items = [(s, cwd, branch) for s in _file_subjects(tool, tool_input)]
+    for subj, d, br in items:
+        v = _classify(rs, tool, subj, d or cwd, br, top)
         if v.category == "floor":
+            # a delegation applies to the repo the command acts on, not to where the session sits
+            if d is None:
+                proj = None
+            elif home_real and os.path.realpath(d) == home_real:
+                proj = project
+            else:
+                proj = cfg.project_of(d)
             floor_name = v.rule.split(":", 1)[-1]
-            d = next((d for d in delegs if floor_name in (d.get("allow_floor") or [])), None)
-            if d:
-                v = Verdict("allow", f"delegated:{d['id']}")
+            dl = next((x for x in delegs(proj) if floor_name in (x.get("allow_floor") or [])), None)
+            if dl:
+                v = Verdict("allow", f"delegated:{dl['id']}")
         if worst is None or SEVERITY[v.category] > SEVERITY[worst.category]:
             worst = v
     return worst

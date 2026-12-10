@@ -9,7 +9,8 @@
 # newlines, and `bash -c "…"`, `sudo`, `env X=…` and `time` wrappers are looked through.
 # For file tools it is matched against the file path. The most severe result wins:
 # deny > floor > judge > allow.
-# Placeholders: {home} = your home directory, {git} = "git" plus any global options (-C dir, -c k=v, --x).
+# Placeholders: {home} = your home directory, {git} = "git" plus any global options (-C dir, -c k=v, --x),
+# {state_dir}, {policy_dir}, {config_path} = orchAgent's own state, policy and config, {port} = dashboard port.
 # when_branch_default = true   only when the session's branch is main/master
 # when_branch_default = false  only when it is not
 # check = "delete_outside"     built-in check: rm with a target outside the session's repo
@@ -26,13 +27,13 @@ pattern = '''^rm\s+(-[\w-]+\s+)*(/|~|\$HOME|{home})/?\*?\s*$'''
 name = "floor:push"
 category = "floor"
 tool = "Bash"
-pattern = '''{git}push\b'''
+pattern = '''{git}(push|send-pack|subtree\s+push)\b'''
 
 [[rule]]
 name = "floor:deploy"
 category = "floor"
 tool = "Bash"
-pattern = '''^(kubectl|helm)\b|\bterraform\s+apply\b|\bfly\s+deploy\b|\bwrangler\s+(deploy|publish)\b|^rsync\b.*\s\S+:\S*|^scp\b.*\s\S+:\S*|^ssh\s|\b(npm|cargo|twine|gem)\s+publish\b|^docker\s+push\b'''
+pattern = '''^(kubectl|helm)\b|\bterraform\s+apply\b|\bfly\s+deploy\b|\bwrangler\s+(deploy|publish)\b|^rsync\b.*\s\S+:\S*|^scp\b.*\s\S+:\S*|^ssh\s|^(npm|pnpm|yarn|bun|cargo|gem|uv|poetry|flit|hatch)\s+publish\b|^twine\s+upload\b|^docker\s+push\b|^gh\s+(pr\s+merge|release\s+(create|upload|delete|edit)|repo\s+(delete|create|edit|rename|archive|transfer))\b'''
 
 [[rule]]
 name = "floor:sudo"
@@ -44,13 +45,13 @@ pattern = '''(^|\s)(sudo|doas|pkexec|run0)\b|^su\s'''
 name = "floor:secrets"
 category = "floor"
 tool = "Bash"
-pattern = '''(~|\$HOME|{home})/\.ssh/|\.pem\b|(^|[\s/'"=])\.env(\.[\w.-]+)?\b|\bsecret-tool\b|^pass\s|\bgpg\s+(-d|--decrypt)\b'''
+pattern = '''(~|\$HOME|{home})/(\.ssh|\.aws|\.gnupg|\.netrc|\.git-credentials|\.config/gh|\.docker/config\.json|\.pgpass|\.kube/config)\b|\.pem\b|(^|[\s/'"=])\.env(\.[\w.-]+)?\b|\bsecret-tool\b|^pass\s|\bgpg\s+(-d|--decrypt)\b'''
 
 [[rule]]
 name = "floor:secrets"
 category = "floor"
-tool = "Read|Edit|Write|MultiEdit|NotebookEdit"
-pattern = '''/\.ssh/|\.pem$|/\.env(\.[\w.-]+)?$|/\.gnupg/'''
+tool = "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|LS"
+pattern = '''/\.ssh(/|$)|\.pem$|/\.env(\.[\w.-]+)?$|/\.gnupg(/|$)|/\.aws(/|$)|/\.git-credentials$|/\.netrc$|/\.config/gh(/|$)|/\.docker/config\.json$|/\.pgpass$|/\.kube/config$|/id_(rsa|ed25519|ecdsa|dsa)$'''
 
 [[rule]]
 name = "floor:delete-outside"
@@ -76,6 +77,31 @@ name = "floor:global-config"
 category = "floor"
 tool = "Bash"
 pattern = '''(>|\btee\b|\bsed\s+-i|^cp\b|^mv\b|^rm\b|^ln\b).*(~|\$HOME|{home})/(\.claude\b|\.config/claude/)'''
+
+[[rule]]
+name = "floor:hidden"
+category = "floor"
+tool = "Bash"
+pattern = '''^(python[\d.]*|node|deno|bun|perl|ruby|php|lua|osascript)\b.*\s-[ce]\s.*(\bgit\b.*\bpush\b|\bsudo\b|\bpublish\b|\bupload\b|\bssh\b|\bscp\b|\brsync\b|\bkubectl\b|\bsystemctl\b)'''
+
+# orchAgent's own controls: a managed session must not decide its own requests or edit the queue/policy
+[[rule]]
+name = "floor:orch-control"
+category = "floor"
+tool = "Bash"
+pattern = '''^orch\s+(decide|answer|delegate|setup|service|relay)\b|\bcurl\b.*(127\.0\.0\.1|localhost|\[::1\]):{port}/api/'''
+
+[[rule]]
+name = "floor:orch-control"
+category = "floor"
+tool = "Bash"
+pattern = '''(>|\btee\b|\bsed\s+-i|^cp\b|^mv\b|^rm\b|^ln\b|^install\b|^dd\b|^truncate\b).*({state_dir}|{policy_dir}|{config_path})'''
+
+[[rule]]
+name = "floor:orch-control"
+category = "floor"
+tool = "Edit|Write|MultiEdit|NotebookEdit"
+pattern = '''^({state_dir}|{policy_dir})(/|$)|^{config_path}$'''
 
 # ---- allow: routine work ----
 [[rule]]
@@ -108,6 +134,12 @@ name = "allow:dev-deps"
 category = "allow"
 tool = "Bash"
 pattern = '''^npm\s+(i|install)\s+(-D|--save-dev)\b|^(pnpm|yarn|bun)\s+add\s+(-D|--dev)\b|^pip3?\s+install\s+-e\b|^uv\s+add\s+--dev\b'''
+
+[[rule]]
+name = "allow:nav"
+category = "allow"
+tool = "Bash"
+pattern = '''^(cd|pushd|popd)(\s|$)'''
 
 [[rule]]
 name = "allow:read"

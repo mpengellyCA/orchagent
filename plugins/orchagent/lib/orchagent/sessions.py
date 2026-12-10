@@ -171,4 +171,8 @@ def master_alive(cfg, now: float | None = None) -> bool:
     t = d.get("heartbeatEpoch") or store.parse_ts(d.get("heartbeat"))
     if not t:
         return False
+    if d.get("pid"):
+        from .queue import pid_alive
+        if not pid_alive(d["pid"]):
+            return False  # the watcher that wrote the heartbeat is gone
     return ((now if now is not None else time.time()) - t) < cfg.master_stale_seconds

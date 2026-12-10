@@ -146,7 +146,8 @@ class H(BaseHTTPRequestHandler):
         if host not in (f"127.0.0.1:{PORT}", f"localhost:{PORT}"):
             return False
         origin = self.headers.get("Origin")
-        if origin and origin not in (f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"):
+        # browsers always send Origin on a POST; a missing one means a script (e.g. curl from a child session)
+        if origin not in (f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"):
             return False
         return (self.headers.get("Content-Type") or "").startswith("application/json")
 

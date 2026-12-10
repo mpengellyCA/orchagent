@@ -36,7 +36,8 @@ class ServerQueueApiTest(unittest.TestCase):
     def call(self, method, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, method=method,
-                                     headers={"Content-Type": "application/json"})
+                                     headers={"Content-Type": "application/json",
+                                              "Origin": f"http://127.0.0.1:{self.port}"})
         try:
             with urllib.request.urlopen(req, timeout=10) as r:
                 return r.status, json.loads(r.read() or b"null")
@@ -96,6 +97,16 @@ class ServerQueueApiTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(req, timeout=10)
         self.assertEqual(cm.exception.code, 403)
+
+    def test_post_without_origin_forbidden(self):
+        p = self.perm()
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/queue/{p['id']}/decide",
+                                     data=b'{"behavior":"allow","scope":"once"}', method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=10)
+        self.assertEqual(cm.exception.code, 403)
+        self.assertEqual(queue.get(self.cfg, p["id"])["status"], "pending")
 
     def test_index_served(self):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=10) as r:

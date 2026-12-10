@@ -100,3 +100,40 @@ ambiguous or wrong. Each entry: what was decided, and why.
   managed before it starts), `--model haiku` (override with `ORCH_E2E_MODEL`), in a temp workspace
   outside the real projects, with the real HOME (a temp HOME would lose the CLI login). All three
   scenarios passed on 2026-12-10 (about 28 s, a few cents).
+
+## Final review fix pass
+
+A fresh whole-branch review found one critical and seven important issues. All were fixed test-first
+(`tests/test_review_fixes.py`):
+
+- **Floor bypasses (C1).** The segmenter now sees through path-qualified or quoted `git`,
+  `--git-dir x`, `timeout`/`env -u`/`xargs`/`watch`/`nice`/`ionice`, `bash -c --`, `eval`, `$(…)` and
+  backticks, `{ …; }`, and `if`/`for`/`while` bodies. New floor patterns: `git subtree push`,
+  `git send-pack`, `twine upload`, `uv|poetry|… publish`, destructive `gh` commands, and
+  `floor:hidden` (interpreter `-c`/`-e` strings that mention push/sudo/publish/ssh…). `delete-outside`
+  also covers `find -delete|-exec`, `rsync --delete`, `mv` and `truncate`. `git switch main && git commit`
+  is floored. Floor denials say "don't try to get the same effect another way".
+- **Self-approval (I1).** `queue.decide` refuses `allow` on a floor item unless `by == "user"`.
+  New `floor:orch-control` rules: a managed session running `orch decide|answer|delegate|setup|service|relay`,
+  curling the dashboard API, or writing into state_dir, policy_dir or the config file. Dashboard POSTs
+  now require a same-origin `Origin` header (browsers always send one; curl doesn't).
+- **Dead master (I2).** `master_alive` also needs the watcher pid in master.json to be alive. A floor
+  call with the master offline is `ask` in an interactive session (the human decides; the item becomes
+  `prompted`), and an honest "master is offline, waits for the user on the dashboard" denial otherwise.
+- **Fell-through items (I3).** A new closed status, `prompted`, is used when a request goes to the
+  session's own prompt. It is never announced or decided later.
+- **Double delivery (I4).** `apply_decision` skips the "retry it" notice while the holding gate is alive.
+  The gate sends the notice itself if a decision lands after it stopped looking.
+- **Fingerprint (I5).** For Bash, only `command` counts. Runs of spaces and tabs collapse, newlines
+  don't. A master or judge approval of a non-floor item never unlocks a floor call in PreToolUse.
+- **Secrets (I6).** The secrets floor covers Grep, Glob and LS, plus `.aws`, `.netrc`,
+  `.git-credentials`, `gh`/`docker`/`kube` configs, `.pgpass` and `id_*` keys.
+- **Delegation target (I7).** A delegation applies to the repo the command acts on (`cd X &&`,
+  `git -C X`), not to the session's project. `cd`/`pushd`/`popd` are `allow:nav`.
+- **Signal deadlock (M1, re-graded Important).** The SIGTERM handler only raises `GateKilled`. The item
+  is marked `answered_locally` after the lock has unwound. The hold loop also stops when its item is
+  closed (fixes M4).
+
+Deferred minors are listed in the final report: M2 (once grant race), M3 (find_open/create race),
+M5 (seq loss), M6 (judge time budget), M7 (silent policy fallback), M8 (setup over a malformed config),
+M9 (pid reuse), M10 (more global-config paths), M11 (dev runs repoint `current`), M12 (no retention).

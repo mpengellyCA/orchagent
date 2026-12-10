@@ -61,8 +61,14 @@ class HookTest(unittest.TestCase):
 
     def test_managed_pre_tool_use_floor_denied(self):
         self.manage()
+        sessions.master_heartbeat(self.cfg)
         out = json.loads(self.hook("PreToolUse", {"tool_name": "Bash", "tool_input": {"command": "git push"}}))
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_managed_pre_tool_use_floor_master_offline_asks(self):
+        self.manage()
+        out = json.loads(self.hook("PreToolUse", {"tool_name": "Bash", "tool_input": {"command": "git push"}}))
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
 
     def test_idle_notification_not_needs_input(self):
         self.hook("Notification", {"notification_type": "idle_prompt", "message": "Claude is waiting for your input"})

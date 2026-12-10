@@ -75,9 +75,19 @@ def apply_decision(cfg, item_id, behavior, scope, by, reason):
         text = f"[orchAgent] {item_id} approved ({scope}): retry it"
     else:
         text = f"[orchAgent] {item_id} denied: {reason}"
+    gate_pid = item.get("gatePid")
+    if gate_pid and queue.pid_alive(gate_pid):
+        return item  # the gate holding this request returns the decision itself; no retry notice needed
     if item.get("sessionId"):
         notify_child(cfg, item["sessionId"], text)
     return item
+
+
+def decision_notice(item):
+    d = item["decision"]
+    if d["behavior"] == "allow":
+        return f"[orchAgent] {item['id']} approved ({d['scope']}): retry it"
+    return f"[orchAgent] {item['id']} denied: {d.get('reason')}"
 
 
 def apply_answer(cfg, item_id, text, by):
