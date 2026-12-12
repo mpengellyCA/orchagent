@@ -38,6 +38,40 @@ class ServiceTest(unittest.TestCase):
         service.point_current(self.cfg, root2)
         self.assertEqual((self.cfg.state_dir / "current").resolve(), root2.resolve())
 
+    def test_heal_current_leaves_a_working_link_alone(self):
+        cache = self.t.root / "plugins" / "cache"
+        live = cache / "m" / "orchagent" / "0.2.0"
+        live.mkdir(parents=True)
+        service.point_current(self.cfg, live)
+        dev = self.t.root / "dev-checkout"
+        dev.mkdir()
+        self.assertFalse(service.heal_current(self.cfg, dev, cache_root=cache))
+        other = cache / "m" / "orchagent" / "0.3.0"
+        other.mkdir(parents=True)
+        self.assertFalse(service.heal_current(self.cfg, other, cache_root=cache))
+        self.assertEqual((self.cfg.state_dir / "current").resolve(), live.resolve())
+
+    def test_heal_current_repairs_a_dangling_link_from_an_installed_copy_only(self):
+        cache = self.t.root / "plugins" / "cache"
+        gone = cache / "m" / "orchagent" / "0.2.0"
+        gone.mkdir(parents=True)
+        service.point_current(self.cfg, gone)
+        gone.rmdir()
+        dev = self.t.root / "dev-checkout"
+        dev.mkdir()
+        self.assertFalse(service.heal_current(self.cfg, dev, cache_root=cache))
+        new = cache / "m" / "orchagent" / "0.3.0"
+        new.mkdir(parents=True)
+        self.assertTrue(service.heal_current(self.cfg, new, cache_root=cache))
+        self.assertEqual((self.cfg.state_dir / "current").resolve(), new.resolve())
+
+    def test_heal_current_does_nothing_without_an_existing_link(self):
+        cache = self.t.root / "plugins" / "cache"
+        new = cache / "m" / "orchagent" / "0.3.0"
+        new.mkdir(parents=True)
+        self.assertFalse(service.heal_current(self.cfg, new, cache_root=cache))
+        self.assertFalse((self.cfg.state_dir / "current").is_symlink())
+
     def test_install_writes_units_and_enables(self):
         code, out, err = run_cli("service", "install", sid=None)
         self.assertEqual(code, 0, err)

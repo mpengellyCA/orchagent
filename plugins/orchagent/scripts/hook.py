@@ -77,7 +77,7 @@ def main():
             out({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}})
         try:
             from orchagent import service
-            service.point_current(cfg, PLUGIN)
+            service.heal_current(cfg, PLUGIN)
         except Exception:
             pass
 
