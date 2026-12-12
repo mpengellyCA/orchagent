@@ -257,11 +257,12 @@ class GateKilledTest(unittest.TestCase):
         proc.stdin.write(_json.dumps(ev))
         proc.stdin.close()
         deadline = time.time() + 10
-        while time.time() < deadline and not queue.list(self.cfg):
+        # the gate files the item, then records its pid when the hold starts: wait for the pid, not the item
+        while time.time() < deadline and not any(i.get("gatePid") for i in queue.list(self.cfg)):
             time.sleep(0.05)
         items = queue.list(self.cfg)
         self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["gatePid"], proc.pid)
+        self.assertEqual(items[0].get("gatePid"), proc.pid)
         time.sleep(0.3)
         proc.send_signal(signal.SIGTERM)
         out = proc.stdout.read()
