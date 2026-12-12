@@ -70,10 +70,10 @@ def _ptu_out(decision, reason):
                                    "permissionDecisionReason": reason}}
 
 
-def _decision_out(cfg, item):
-    """Hook output for a decided item; consumes a `once` decision."""
+def _decision_out(cfg, item, claimed=False):
+    """Hook output for a decided item; consumes a `once` decision (unless the caller already claimed it)."""
     d = item["decision"]
-    if d.get("scope") == "once":
+    if d.get("scope") == "once" and not claimed:
         queue.consume(cfg, item["id"])
     if d["behavior"] == "allow":
         updated = None
@@ -85,6 +85,19 @@ def _decision_out(cfg, item):
         return _pr_out("allow", updated=updated)
     return _pr_out("deny", f"orchAgent: request {item['id']} was denied: {d.get('reason') or 'no reason given'}. "
                            "Try an alternative approach.")
+
+
+def _claim_decision(cfg, sid, entry, fp, accept=None):
+    """The decision this retry may use, claimed atomically so a `once` grant serves exactly one call. Grants
+    filed under the session's earlier ids count: a woken background session comes back under a new id."""
+    lineage = sessions.lineage(entry) - {sid}
+    for _ in range(8):
+        hit = queue.find_decision(cfg, sid, fp, lineage)
+        if not hit or (accept and not accept(hit)):
+            return None
+        if queue.claim(cfg, hit["id"]):
+            return hit
+    return None
 
 
 def is_interactive(entry):
@@ -115,9 +128,9 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
     fp = queue.fingerprint(tool, inp)
 
     # 1. retry fast path
-    hit = queue.find_decision(cfg, sid, fp)
+    hit = _claim_decision(cfg, sid, entry, fp)
     if hit:
-        return _decision_out(cfg, hit)
+        return _decision_out(cfg, hit, claimed=True)
 
     # 2. policy fast path
     branch = _branch(cwd)
@@ -137,7 +150,7 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
             return None
 
     # 4. queue it (one open item per fingerprint)
-    item = queue.find_open(cfg, sid, fp) or queue.create(
+    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry)) or queue.create(
         cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch, fingerprint=fp,
         category=v.category, rule=v.rule)
 
@@ -246,17 +259,15 @@ def pre_tool_use(cfg, event):
     if v.category != "floor":
         return None
     fp = queue.fingerprint(tool, inp)
-    hit = queue.find_decision(cfg, sid, fp)
-    if hit and hit.get("category") != "floor" and (hit.get("decision") or {}).get("by") != "user":
-        hit = None  # a master/judge approval of a non-floor request never unlocks a floor call
+    # a master/judge approval of a non-floor request never unlocks a floor call
+    hit = _claim_decision(cfg, sid, entry, fp, accept=lambda h: h.get("category") == "floor"
+                          or (h.get("decision") or {}).get("by") == "user")
     if hit:
         d = hit["decision"]
-        if d.get("scope") == "once":
-            queue.consume(cfg, hit["id"])
         if d["behavior"] == "allow":
             return _ptu_out("allow", f"orchAgent: request {hit['id']} approved by {d.get('by')}")
         return _ptu_out("deny", f"orchAgent: request {hit['id']} was denied: {d.get('reason') or ''}")
-    item = queue.find_open(cfg, sid, fp)
+    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry))
     if not item:
         item = queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, fingerprint=fp,
                             category="floor", rule=v.rule)

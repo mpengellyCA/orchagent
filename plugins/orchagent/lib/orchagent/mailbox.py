@@ -29,6 +29,21 @@ def take(cfg, session_id):
         return [dict(m) for m in pending]
 
 
+def move(cfg, src, dst):
+    """Move a session's undelivered messages to another session id (the same session resumed under a new id)."""
+    if not src or not dst or src == dst:
+        return 0
+    msgs = take(cfg, src)
+    if msgs:
+        with store.locked(_path(cfg, dst), []) as box:
+            for m in msgs:
+                m.pop("deliveredAt", None)
+                m["delivered"] = False
+                m["movedFrom"] = src
+                box.append(m)
+    return len(msgs)
+
+
 def pending(cfg, session_id):
     return [m for m in store.read(_path(cfg, session_id), []) if not m.get("delivered")]
 

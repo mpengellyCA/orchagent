@@ -55,6 +55,8 @@ def notify_child(cfg, session_id, text):
     """Deliver an orchAgent notice to a child: mailbox always; desktop children also get a relay request;
     an idle background child is woken with it."""
     entry = sessions.managed_entry(cfg, session_id) or {}
+    # a queue item keeps the id it was filed under; a resumed session has moved on to a new one
+    session_id = entry.get("sessionId") or session_id
     if entry.get("kind") == "background" and sessions.live_get(cfg, session_id).get("state") in ("idle", "ended", None):
         try:
             from . import launcher
@@ -244,7 +246,7 @@ def snapshot(cfg):
             "name": e.get("name"), "project": e.get("project"), "key": e.get("key"), "kind": e.get("kind"),
             "sessionId": sid, "state": live.get("state"), "orchState": live.get("orchState"),
             "lastReport": reports[-1] if reports else None,
-            "pending": [i["id"] for i in open_items if i.get("sessionId") == sid],
+            "pending": [i["id"] for i in open_items if i.get("sessionId") in sessions.lineage(e)],
             "branch": current_branch(cwd) if cwd else None,
             "ahead": int(ahead) if ahead and ahead.isdigit() else None,
             "dirty": None if status is None else bool(status),

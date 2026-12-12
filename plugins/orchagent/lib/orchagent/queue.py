@@ -184,21 +184,29 @@ def mark_answered_in_session(cfg, session_id, prompt_text) -> list:
     return changed
 
 
-def find_decision(cfg, session_id, fp):
+def find_decision(cfg, session_id, fp, lineage=()):
     """A decided permission for this session and fingerprint that still applies: an unconsumed `once`
-    decision or a `session` grant. Newest wins."""
+    decision or a `session` grant. Newest wins.
+
+    `lineage` holds the session's earlier ids (a resumed session has a new id): an unconsumed `once` decision
+    filed under one of them still applies, since the retry it was granted for arrives under the new id.
+    A `session` grant stays with the exact id it was given to."""
     for it in reversed(list_items(cfg, "decided")):
-        if it.get("type") != "permission" or it.get("sessionId") != session_id or it.get("fingerprint") != fp:
+        if it.get("type") != "permission" or it.get("fingerprint") != fp:
             continue
         d = it.get("decision") or {}
-        if d.get("scope") == "session" or not it.get("consumed"):
+        if it.get("sessionId") == session_id:
+            if d.get("scope") == "session" or not it.get("consumed"):
+                return it
+        elif it.get("sessionId") in lineage and d.get("scope") == "once" and not it.get("consumed"):
             return it
     return None
 
 
-def find_open(cfg, session_id, fp):
+def find_open(cfg, session_id, fp, lineage=()):
+    ids = {session_id, *lineage}
     for it in list_items(cfg):
-        if (it.get("status") in OPEN and it.get("sessionId") == session_id
+        if (it.get("status") in OPEN and it.get("sessionId") in ids
                 and it.get("type") == "permission" and it.get("fingerprint") == fp):
             return it
     return None
@@ -241,6 +249,23 @@ def sweep_dead_gates(cfg, session_id=None) -> list:
         if not pid_alive(it["gatePid"]) and mark_answered_locally(cfg, it["id"]):
             out.append(it["id"])
     return out
+
+
+def claim(cfg, item_id) -> bool:
+    """Atomically use a decision: True for a `session` grant or a `once` decision not yet consumed (which this
+    call consumes); False when another call already consumed it."""
+    won = []
+
+    def apply(item):
+        if (item.get("decision") or {}).get("scope") != "once":
+            won.append(True)
+        elif not item.get("consumed"):
+            item["consumed"] = True
+            item["consumedAt"] = store.now()
+            won.append(True)
+
+    _update(cfg, item_id, apply)
+    return bool(won)
 
 
 def consume(cfg, item_id):

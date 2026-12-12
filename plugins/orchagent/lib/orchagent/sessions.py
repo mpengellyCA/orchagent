@@ -39,14 +39,26 @@ def desktop_cli_ids(desktop_ids):
     return out
 
 
+def lineage(entry) -> set:
+    """Every Claude session id a managed session has had: a resume (`--resume`, a woken background session)
+    comes back under a new id, and the registry keeps the old ones in previousIds."""
+    if not entry:
+        return set()
+    return {i for i in [entry.get("sessionId"), *(entry.get("previousIds") or [])] if i}
+
+
 def managed_entry(cfg, session_id):
-    """The active registry entry for a CLI session id (directly or through its desktop session), else None."""
+    """The active registry entry for a CLI session id (its current id, an id it had before a resume, or
+    through its desktop session), else None."""
     if not session_id:
         return None
     reg = store.read(_registry_path(cfg), [])
     live = [e for e in reg if e.get("status") not in ("removed", "stopped")]
     for e in live:
         if e.get("sessionId") == session_id:
+            return e
+    for e in live:
+        if session_id in (e.get("previousIds") or []):
             return e
     desk = {e["desktopId"]: e for e in live if e.get("desktopId")}
     if desk:

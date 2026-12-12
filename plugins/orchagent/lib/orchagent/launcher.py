@@ -178,16 +178,22 @@ def message(cfg, key, text, kind="message", sender="user"):
     mail = mailbox.take(cfg, e["sessionId"])
     bg, sid = _start_bg(cfg, e["cwd"], e["name"], mailbox.format(cfg, mail), e.get("permission") or "auto",
                         e.get("model"), e.get("rc", True), resume=e["sessionId"])
+    old_ids = set()
     with sessions.registry(cfg) as reg:
         for x in reg:
             if x.get("key") == key:
                 x["id"] = bg
                 if sid and sid != x.get("sessionId"):
+                    # the resumed session has a new id: the registry follows it, and the gate, mailbox and
+                    # notices resolve the old ids through previousIds (sessions.lineage)
                     x.setdefault("previousIds", []).append(x.get("sessionId"))
                     x["sessionId"] = sid
+                    old_ids = sessions.lineage(x) - {sid}
                 x["rcUrl"] = None
                 x["status"] = "active"
                 x.setdefault("history", []).append({"ts": store.now(), "event": "woken with message", "bg": bg})
+    for old in old_ids:  # mail that reached an old id (a notice addressed by a queue item's sessionId)
+        mailbox.move(cfg, old, sid)
     if e.get("rc", True):
         threading.Thread(target=_capture_rc_url, args=(cfg, bg, key), daemon=True).start()
     return {"delivery": "session resumed with your message"}
