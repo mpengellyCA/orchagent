@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.2 (2026-12-12)
+
+- A `once` grant follows a background session across a resume. Resuming a `claude --bg` session to deliver mail
+  gives it a new session id; the gate's decision lookup, open-request dedup and child notices now match the
+  session's earlier ids too, so the child's retry uses the grant instead of filing a new request in a loop.
+
 ## 0.2.1 (2026-12-11)
 
 - The event producer is now a systemd service, `orchagent-watch.service` (`orch watchd`), writing
