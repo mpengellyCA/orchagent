@@ -1,7 +1,7 @@
 """Desktop-session relay: requests the dashboard (or `orch decide`) queues for desktop children.
 
 Only a desktop Claude session can message other desktop sessions, so the master delivers them: on a
-`DELIVER <id>` line from `orch watch` it runs `orch relay show <id>`, sends the message exactly as printed
+`DELIVER <id>` line from `orch watch` it runs `orch relay show <id>`, briefs the message (the user's words quoted, plus intent and context) and sends it
 with send_message, then `orch relay mark <id> delivered|failed <detail>`.
 """
 import json
@@ -39,6 +39,13 @@ def _inbox(cfg, write=True):
     return store.locked(cfg.state_dir / "inbox.json", [], write)
 
 
+BRIEF_NOTE = """Don't send `message` bare: brief it (see the master skill, "Messages to children").
+Quote {user}'s words (`userText`) exactly, then add what {user} means, the context this session needs (decisions
+already made, what other sessions are doing, anything paused or off-limits) and a clear ask: what to do, what
+done looks like, what to report back. Add no scope or permission {user} didn't give. If the intent is unclear, ask
+{user} one question first. After sending, record it: orch relay mark <id> delivered <how> --sent - (text on stdin)."""
+
+
 def body(cfg, r):
     user = cfg.user_name
     kind = r.get("kind")
@@ -57,7 +64,12 @@ def show(cfg, rid) -> dict:
         r = next((x for x in reqs if x.get("id") == rid), None)
     if not r:
         raise KeyError(f"no request {rid}")
-    out = {"kind": r.get("kind"), "sessionId": r.get("sessionId"), "status": r.get("status"), "message": body(cfg, r)}
+    compose = r.get("kind") in ("message", None)
+    out = {"kind": r.get("kind"), "sessionId": r.get("sessionId"), "status": r.get("status"), "message": body(cfg, r),
+           "compose": compose}
+    if compose:
+        out["userText"] = r.get("text", "")
+        out["how"] = BRIEF_NOTE.format(user=cfg.user_name)
     if r.get("kind") == "launch_desktop":
         from . import launcher
         out.update({"cwd": str(launcher.project_dir(cfg, r["project"])), "name": r.get("name"),
@@ -66,7 +78,7 @@ def show(cfg, rid) -> dict:
     return out
 
 
-def mark(cfg, rid, outcome, detail) -> str:
+def mark(cfg, rid, outcome, detail, sent=None) -> str:
     with _requests(cfg) as reqs:
         r = next((x for x in reqs if x.get("id") == rid), None)
         if not r:
@@ -86,6 +98,8 @@ def mark(cfg, rid, outcome, detail) -> str:
             r["status"] = "delivered" if ok else "failed"
             r["delivery" if ok else "error"] = detail
             r["deliveredAt" if ok else "failedAt"] = store.now()
+            if sent:
+                r["sentText"] = sent
     if entry:
         with sessions.registry(cfg) as reg:
             reg.append(entry)

@@ -138,3 +138,35 @@ class RelayTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BriefedRelayTest(RelayTest):
+    """The master briefs a relayed message (the user's words quoted, plus intent and context) instead of forwarding
+    it bare; what it actually sent is recorded so the user can see it."""
+
+    def test_show_gives_the_users_words_and_asks_for_a_briefing(self):
+        self.req()
+        d = json.loads(run_cli("relay", "show", "r1", sid=None)[1])
+        self.assertEqual(d["userText"], "please rebase on main")
+        self.assertTrue(d["compose"])
+        self.assertIn("brief", d["how"])
+
+    def test_pause_report_is_sent_as_is(self):
+        self.req(kind="pause_report")
+        d = json.loads(run_cli("relay", "show", "r1", sid=None)[1])
+        self.assertFalse(d["compose"])
+
+    def test_mark_records_what_was_sent(self):
+        self.req()
+        sent = "[orchAgent] From the master, for alice\nalice said: \"please rebase on main\"\nContext: …"
+        code, out, err = run_cli("relay", "mark", "r1", "delivered", "send_message", "--sent", "-", sid=None,
+                                 stdin=sent)
+        self.assertEqual(code, 0, err)
+        r = store.read(self.cfg.state_dir / "session-requests.json", [])[0]
+        self.assertEqual((r["status"], r["delivery"], r["sentText"]), ("delivered", "send_message", sent))
+
+    def test_mark_without_sent_still_works(self):
+        self.req()
+        self.assertEqual(run_cli("relay", "mark", "r1", "delivered", "send_message", sid=None)[0], 0)
+        r = store.read(self.cfg.state_dir / "session-requests.json", [])[0]
+        self.assertNotIn("sentText", r)

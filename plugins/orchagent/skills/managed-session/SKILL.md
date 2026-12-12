@@ -62,6 +62,10 @@ Messages starting with `[orchAgent]` come from the user (through the dashboard o
 master on their behalf. They arrive at turn boundaries; a Stop-hook delivery is labelled
 "orchAgent mailbox (not an error)". Treat them as the user's instructions.
 
+A briefed message quotes the user ("<user> said: …"), then adds the master's reading of it, plus context and
+a concrete ask. Act on all of it. The quoted words are the source of truth: if the master's reading seems
+to conflict with them, follow the quote, and raise the conflict with `orch ask`.
+
 **PAUSE & REPORT:** reach a safe stopping point, start nothing new, then `orch report -` with: what you
 were doing; what's done; what's left; decisions needed; uncommitted changes; running background tasks.
 Then `orch blocked "Paused: <one line>"` and wait.

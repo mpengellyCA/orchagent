@@ -595,6 +595,7 @@ function sessReqStatus(s) {
   else if (r.status === "delivered") {
     const replied = ts(s.lastActivityAt) > ts(r.deliveredAt) + 5000 && s.lastAssistantText;
     line = `✓ ${what} delivered ${ago(r.deliveredAt)} (${esc(r.delivery || "")})${replied ? ` · <b>reply below</b>` : " · waiting for its reply"}`;
+    if (r.sentText) line += `<details class="sent"><summary>What orchAgent sent</summary><pre>${esc(r.sentText)}</pre></details>`;
   } else line = `⚠ ${what} not delivered: ${esc(r.error || r.status)}`;
   return `<div class="sreq" onclick="event.stopPropagation()">${line}</div>`;
 }

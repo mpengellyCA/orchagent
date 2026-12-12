@@ -284,7 +284,8 @@ def cmd_relay(cfg, a):
     elif a.action == "mark":
         if not a.rest or a.rest[0] not in ("delivered", "failed", "launched"):
             raise ValueError("usage: orch relay mark <id> delivered|failed|launched <detail>")
-        print(relay.mark(cfg, a.id, a.rest[0], " ".join(a.rest[1:])))
+        sent = sys.stdin.read() if a.sent == "-" else a.sent
+        print(relay.mark(cfg, a.id, a.rest[0], " ".join(a.rest[1:]), sent=(sent or "").strip() or None))
     else:
         status = a.rest[0] if a.rest else "answered"
         text = " ".join(a.rest[1:]).strip()
@@ -409,6 +410,7 @@ def parser():
     s.add_argument("action", choices=("show", "mark", "inbox", "reply"))
     s.add_argument("id")
     s.add_argument("rest", nargs="*", help="mark: delivered|failed|launched <detail>; reply: <status> -")
+    s.add_argument("--sent", metavar="TEXT", help="mark: the briefed message actually sent ('-' reads stdin)")
     s = sub.add_parser("launch", help="master: launch a managed background session")
     s.add_argument("project")
     s.add_argument("task", nargs="+")

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.3 (2026-12-12)
+
+- **The master briefs messages instead of forwarding them bare.** It quotes the user's words exactly, then adds their
+  intent, the context the session lacks, and a concrete ask, with no added scope or permissions. `orch relay show` returns
+  `userText` and `compose`. `orch relay mark … --sent -` records what was actually sent, and the dashboard shows it
+  under the delivered request. Children treat the quote as the source of truth.
+
 ## 0.2.2 (2026-12-12)
 
 - A `once` grant follows a background session across a resume. Resuming a `claude --bg` session to deliver mail

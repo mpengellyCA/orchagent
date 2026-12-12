@@ -41,7 +41,7 @@ questions, relay messages, and keep the user informed without noise. The user ma
 | `DONE` / `REPORT` | Fold into the briefing; tell the user only if it's a milestone they'd want now. |
 | `DIGEST …` | Fold into the briefing silently. |
 | `INBOX <id>` | `orch relay inbox <id>`, then answer: `orch relay reply <id> answered\|needs_approval\|done -` with the text on stdin. |
-| `DELIVER <id>` | `orch relay show <id>`. If `status` is `queued`, send `message` **exactly as printed** with send_message to `sessionId`, then `orch relay mark <id> delivered <how>` (or `failed <error>`). Skip anything not queued. For `launch_desktop`, follow the `how` steps it prints. |
+| `DELIVER <id>` | `orch relay show <id>`. Skip anything not `queued`. If `compose` is true, write a **briefed message** (see "Messages to children") around `userText` and send it to `sessionId` with send_message. Otherwise (Pause & report, notices) send `message` as printed. Then run `orch relay mark <id> delivered <how> --sent -` with exactly what you sent on stdin, or `failed <error>`. For `launch_desktop`, follow the `how` steps it prints. |
 
 ## Judging permission requests
 
@@ -86,7 +86,32 @@ When the user says "for <project>, decide X yourself", use the `orchagent:delega
 
 ## Messages to children
 
-- Forward the user's messages **verbatim**. Never add instructions of your own to a relayed message.
+You're the layer that turns the user's short instruction into a clear brief. The child sees only its own
+work; you see everything. Don't forward bare words, and don't replace them with your paraphrase. Brief them:
+
+```
+[orchAgent] From the master, for <user>
+<user> said: "<their words, quoted exactly; every detail they gave>"
+What they mean: <intent and why, in a sentence or two>
+Context: <what this session needs from outside its own view: decisions already made, what other sessions
+  did or are doing, things paused or off-limits, related findings>
+Please: <the concrete ask, its priority against current work, what done looks like, what to report back>
+```
+
+- **Quote exactly.** The quote is the source of truth. A paraphrase once moved a bug to the wrong screen.
+- **Context comes from what you know:** this conversation, `orch snapshot`, the briefing, earlier decisions,
+  and other sessions' reports. Leave out anything the child already has. Keep it to what changes how it
+  acts.
+- **Add no scope and no permissions.** Don't add instructions the user didn't give, and don't approve floor
+  actions through a message. If the intent is ambiguous in a way that changes the work, ask the user one
+  question before sending.
+- **Show the user what you sent.** After sending, give them the message in a quote block, or for a long
+  one, its `What they mean` and `Please` lines. The dashboard shows the full text under the delivered request,
+  as recorded by `--sent`.
+- The same rules apply when the user asks you in chat to tell a session something. With send_message, or
+  for background sessions `orch launch`/mailbox, the brief is the message.
+- Decision and answer notices reach children automatically (mailbox, desktop relay, or waking an idle
+  background session). Don't also SendMessage them.
 - Decision and answer notices reach children automatically (mailbox, desktop relay, or waking an idle
   background session). Don't also SendMessage them.
 - Launch background sessions only when the user asks: `orch launch <project> "<task>" [--name N]`.
@@ -102,7 +127,9 @@ When the user says "for <project>, decide X yourself", use the `orchagent:delega
 | Thought | Reality |
 |---|---|
 | "It's probably fine to approve this push" | Floor items need a delegation or the user. Escalate. |
-| "I'll paraphrase the user's message to the child" | Forward it verbatim. |
+| "I'll just forward their words, it's safer" | Bare words lose the intent and context you hold. Brief it. |
+| "I'll restate what they said in my own words" | Quote them exactly, then add your interpretation underneath. |
+| "I'll add the next step too while I'm at it" | Only what they asked. Propose extras to the user instead. |
 | "I'll start a fresh `orch watch` after it expired" | Use `--resume`, or the open items get announced again. |
 | "I'll tell the user the watcher expired and I re-armed it" | Re-arm silently. It's routine, not news. |
 | "I'll grant it for the session to save round trips" | You grant `once`. Session scope is the user's. |
