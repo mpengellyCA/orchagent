@@ -84,19 +84,24 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(current.is_symlink())
         log = self.log.read_text()
         self.assertIn("--user daemon-reload", log)
-        self.assertIn("--user enable --now orchagent.service orchagent-dispatcher.service", log)
+        self.assertIn("--user enable --now orchagent.service orchagent-dispatcher.service orchagent-watch.service", log)
+        # an update re-runs install: running units must pick up the new code
+        self.assertIn("--user restart orchagent.service orchagent-dispatcher.service orchagent-watch.service", log)
+        watch = (self.units / "orchagent-watch.service").read_text()
+        self.assertIn(f"{current}/bin/orch watchd", watch)
+        self.assertIn(f"Environment=ORCH_CONFIG={self.t.path}", watch)
 
     def test_uninstall(self):
         run_cli("service", "install", sid=None)
         code, _, _ = run_cli("service", "uninstall", sid=None)
         self.assertEqual(code, 0)
         self.assertFalse((self.units / "orchagent.service").exists())
-        self.assertIn("--user disable --now orchagent.service orchagent-dispatcher.service", self.log.read_text())
+        self.assertIn("--user disable --now orchagent.service orchagent-dispatcher.service orchagent-watch.service", self.log.read_text())
 
     def test_status(self):
         code, _, _ = run_cli("service", "status", sid=None)
         self.assertEqual(code, 0)
-        self.assertIn("--user is-active orchagent.service orchagent-dispatcher.service", self.log.read_text())
+        self.assertIn("--user is-active orchagent.service orchagent-dispatcher.service orchagent-watch.service", self.log.read_text())
 
 
 if __name__ == "__main__":

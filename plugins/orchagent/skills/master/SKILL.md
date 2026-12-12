@@ -12,10 +12,23 @@ questions, relay messages, and keep the user informed without noise. The user ma
 
 1. If `orch` says it isn't set up, use `orchagent:setup` first.
 2. Record this session as master: write `{"title": "<this session's title>"}` into `<state_dir>/master.json`
-   if it isn't there (the heartbeat fields are written by the monitor).
-3. The `orch-events` monitor (`orch watch`) starts when this skill loads. It is persistent: never re-arm it.
-   If a line says `WATCH_BUSY`, another master is already running on this machine: tell the user.
+   if it isn't there. The heartbeat fields are written by `orch watch`.
+3. Events come from the `orchagent-watch` systemd service (`orch watchd`). It always runs and writes
+   `<state_dir>/events.stream`. Your `orch watch` follows that stream:
+   - **In a terminal session**, the plugin monitor `orch-events` starts it when this skill loads. Wait a
+     few seconds, then run `orch watch --check`.
+   - **If the check prints `NOT_RUNNING`**, start the follower yourself with the Monitor tool. This happens
+     in the desktop app, where plugin monitors don't start. Use command
+     `"${CLAUDE_PLUGIN_ROOT}/bin/orch" watch`, description `orchAgent events`, and `timeout_ms: 1800000`.
+   - If a line says `WATCH_BUSY`, another master already follows the stream on this machine. Tell the user.
+   - If a line says `WATCH_ERROR producer not running`, ask the user to run `orch service install`.
 4. Run `orch snapshot` and `orch pending` for the current picture. Give the user a 3–6 line briefing.
+
+**When the Monitor expires** (desktop only, every 30 minutes):
+- Re-arm it straight away with the same call, using `"${CLAUDE_PLUGIN_ROOT}/bin/orch" watch --resume`.
+- Write no reply to the user: the re-arm is the whole turn.
+- `--resume` continues from the saved cursor, so nothing is lost or repeated. Children don't see you as
+  offline for the few seconds it takes.
 
 ## Event lines
 
@@ -90,7 +103,8 @@ When the user says "for <project>, decide X yourself", use the `orchagent:delega
 |---|---|
 | "It's probably fine to approve this push" | Floor items need a delegation or the user. Escalate. |
 | "I'll paraphrase the user's message to the child" | Forward it verbatim. |
-| "I'll re-arm the watcher" | The monitor is persistent. Re-arming starts a second one (`WATCH_BUSY`). |
+| "I'll start a fresh `orch watch` after it expired" | Use `--resume`, or the open items get announced again. |
+| "I'll tell the user the watcher expired and I re-armed it" | Re-arm silently. It's routine, not news. |
 | "I'll grant it for the session to save round trips" | You grant `once`. Session scope is the user's. |
 | "Deny — no need to explain" | Every deny carries an alternative. |
 | "Let me pull list_sessions to see what's going on" | `orch snapshot`. |

@@ -137,3 +137,11 @@ A fresh whole-branch review found one critical and seven important issues. All w
 Deferred minors are listed in the final report: M2 (once grant race), M3 (find_open/create race),
 M5 (seq loss), M6 (judge time budget), M7 (silent policy fallback), M8 (setup over a malformed config),
 M9 (pid reuse), M10 (more global-config paths), M11 (dev runs repoint `current`), M12 (no retention).
+
+## 0.2.1: event producer as a systemd service (2026-12-11)
+- Plugin monitors start in terminal sessions, but not in desktop app sessions, which run Claude Code non-interactively. The Monitor tool caps a watch at 30 minutes.
+- The work is now split into two processes:
+  - `orch watchd` (systemd unit `orchagent-watch.service`, `Restart=always`) polls the state, sweeps dead gates, dedupes, writes digests and appends lines to `state_dir/events.stream`, which rotates at 4 MB. It keeps the set of announced items in `.watch-seen.json`, so a restart doesn't repeat them.
+  - `orch watch` is now only the master's follower. It prints new stream lines from a cursor (`.watch-cursor`: byte offset plus inode) and writes the master heartbeat. `--resume` continues from the cursor and is used when re-arming the Monitor tool. `--check` reports whether a follower is running.
+- `master_alive` gives a dead follower pid 20 s of grace (`gate.rearm_grace_seconds`), so a re-arm doesn't count as the master going offline.
+- `orch service install` now also restarts the units, so a plugin update takes effect.

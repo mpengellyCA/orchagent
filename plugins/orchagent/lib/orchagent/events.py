@@ -1,7 +1,14 @@
-"""The master's event stream (`orch watch`): one line per actionable event, deduplicated, with digests.
+"""The master's event stream: one line per actionable event, deduplicated, with digests.
 
 Lines start with their type: APPROVAL, ASK, ANSWERED_IN_SESSION, BLOCKED, DONE, REPORT, NEEDS_INPUT, INBOX,
 DELIVER, DIGEST. Non-urgent status/waiting reports and turn ends are folded into DIGEST lines every 10 min.
+
+Two processes:
+- the producer, `orch watchd` (systemd unit orchagent-watch.service), polls the state, sweeps dead gates and
+  appends lines to <state_dir>/events.stream. It runs whether or not a master is open.
+- the follower, `orch watch`, is what the master session runs (a plugin monitor in a terminal session, the Monitor
+  tool in the desktop app, which expires every 30 min). It prints new stream lines from a saved cursor and writes
+  the master heartbeat. `--resume` continues from the cursor, so re-arming neither loses nor repeats a line.
 """
 import json
 import time
@@ -25,11 +32,19 @@ def _one(text, n=SUMMARY):
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
+STREAM = "events.stream"
+CURSOR = ".watch-cursor"
+SEEN = ".watch-seen.json"
+ROTATE_BYTES = 4 * 1024 * 1024
+
+
 class Watcher:
-    def __init__(self, cfg, clock=time.time):
+    def __init__(self, cfg, clock=time.time, resume=False):
         self.cfg = cfg
         self.clock = clock
+        self.resume = resume
         self.seen = set()
+        self.announced = set(store.read(cfg.state_dir / SEEN, [])) if resume else set()
         self.first = True
         self.last_digest = clock()
         self.digest = {}       # session label → list of "kind: text"
@@ -51,7 +66,10 @@ class Watcher:
                 key = ("open", iid)
                 if key in self.seen:
                     continue
-                self.seen.add(key)  # pending items are (re-)announced even on the first poll
+                self.seen.add(key)  # pending items are (re-)announced on a fresh start, not on a resume
+                if iid in self.announced:
+                    continue
+                self.announced.add(iid)
                 proj = it.get("project") or "-"
                 if it.get("type") == "permission":
                     inp = it.get("input") or {}
@@ -147,30 +165,169 @@ class Watcher:
         self._inbox(out)
         self._digest(out)
         self.first = False
+        self._save_announced()
+        return out
+
+    def _save_announced(self):
+        from . import queue
+        open_ids = {it["id"] for it in queue.list(self.cfg) if it.get("status") in queue.OPEN}
+        self.announced &= open_ids | self.announced  # keep everything we announced …
+        keep = sorted(i for i in self.announced if i in open_ids)  # … but only persist what is still open
+        if keep != sorted(store.read(self.cfg.state_dir / SEEN, [])):
+            store.write(self.cfg.state_dir / SEEN, keep)
+
+
+def _lock(cfg, name):
+    """A non-blocking exclusive lock on <state_dir>/<name>; returns the open file, or None if another holds it."""
+    import fcntl
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    lk = open(cfg.state_dir / name, "w")
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lk
+    except BlockingIOError:
+        lk.close()
+        return None
+
+
+def held(cfg, name) -> bool:
+    lk = _lock(cfg, name)
+    if lk is None:
+        return True
+    lk.close()
+    return False
+
+
+class Producer:
+    """One step = one poll of the state, appended to events.stream. Always resumes, so a restart doesn't repeat."""
+
+    def __init__(self, cfg, clock=time.time):
+        self.cfg = cfg
+        self.w = Watcher(cfg, clock=clock, resume=True)
+
+    def step(self):
+        lines = self.w.poll()
+        if not lines:
+            return 0
+        path = self.cfg.state_dir / STREAM
+        if path.exists() and path.stat().st_size > ROTATE_BYTES:
+            path.replace(path.with_name(STREAM + ".1"))  # followers see a shorter file and restart at 0
+        with open(path, "a") as fh:
+            for line in lines:
+                fh.write(line.replace("\n", " ") + "\n")
+        return len(lines)
+
+
+class Follower:
+    """Reads new lines of events.stream from a saved cursor (byte offset)."""
+
+    def __init__(self, cfg, resume=False):
+        self.cfg = cfg
+        self.path = cfg.state_dir / STREAM
+        self.cursor_path = cfg.state_dir / CURSOR
+        self.warned = False
+        self.intro = []
+        st = self.path.stat() if self.path.exists() else None
+        size, ino = (st.st_size, st.st_ino) if st else (0, None)
+        saved = store.read(self.cursor_path, None) if resume else None
+        if isinstance(saved, dict) and saved.get("ino") == ino and 0 <= saved.get("pos", -1) <= size:
+            self.pos, self.ino = saved["pos"], ino
+        elif isinstance(saved, dict) and saved.get("ino") != ino and resume:
+            # the stream rotated while no one followed it: the unread tail is in events.stream.1
+            self.pos, self.ino = 0, ino
+            self.intro = self._unread_rotated(saved)
+        else:
+            self.pos, self.ino = size, ino
+            if not resume:  # a fresh master: tell it what is already open
+                w = Watcher(cfg)
+                w.first = True
+                self.intro = [l for l in w.poll() if l.startswith(("APPROVAL", "ASK"))]
+        self._save()
+
+    def _unread_rotated(self, saved):
+        old = self.path.with_name(STREAM + ".1")
+        try:
+            if old.stat().st_ino != saved.get("ino"):
+                return []
+            with open(old, "rb") as fh:
+                fh.seek(saved.get("pos", 0))
+                return [l for l in fh.read().decode("utf-8", "replace").splitlines() if l.strip()]
+        except OSError:
+            return []
+
+    def _save(self):
+        store.write(self.cursor_path, {"pos": self.pos, "ino": self.ino})
+
+    def poll(self):
+        out, self.intro = self.intro, []
+        if not held(self.cfg, ".producer.lock"):
+            if not self.warned:
+                out.append("WATCH_ERROR producer not running: start it with `orch service install` "
+                           "(systemd unit orchagent-watch.service)")
+                self.warned = True
+        else:
+            self.warned = False
+        if self.path.exists():
+            st = self.path.stat()
+            size = st.st_size
+            if st.st_ino != self.ino:  # rotated: finish the old file, then start the new one at 0
+                if self.ino is not None:
+                    out += self._unread_rotated({"ino": self.ino, "pos": self.pos})
+                self.pos, self.ino = 0, st.st_ino
+                self._save()
+            elif size < self.pos:  # truncated in place
+                self.pos = 0
+                self._save()
+            if size > self.pos:
+                with open(self.path, "rb") as fh:
+                    fh.seek(self.pos)
+                    data = fh.read()
+                end = data.rfind(b"\n") + 1  # only whole lines
+                if end:
+                    out += [l for l in data[:end].decode("utf-8", "replace").splitlines() if l.strip()]
+                    self.pos += end
+                    self._save()
         return out
 
 
-def watch(cfg, interval=2.0):
-    """`orch watch`: the master's persistent monitor. One instance per state_dir."""
-    import fcntl
+def watchd(cfg, interval=2.0):
+    """`orch watchd`: the producer (systemd unit orchagent-watch.service). One per state_dir."""
+    lk = _lock(cfg, ".producer.lock")
+    if lk is None:
+        print("WATCHD_BUSY another orch watchd is already running for this state_dir", flush=True)
+        return 0
+    p = Producer(cfg)
+    print(f"orch watchd: writing {cfg.state_dir / STREAM}", flush=True)
+    while True:
+        try:
+            p.step()
+        except Exception as e:  # keep producing
+            print(f"watchd error: {e!r}", flush=True)
+        time.sleep(interval)
+
+
+def watch(cfg, resume=False, interval=1.0):
+    """`orch watch`: the master's follower. One per state_dir; it also writes the master heartbeat."""
     import os
     from . import sessions
-    cfg.state_dir.mkdir(parents=True, exist_ok=True)
-    lk = open(cfg.state_dir / ".watch.lock", "w")
-    try:
-        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    lk = _lock(cfg, ".watch.lock")
+    if lk is None:
         print("WATCH_BUSY another orch watch is already running for this machine; not starting a second one",
               flush=True)
         return 0
-    w = Watcher(cfg)
-    print(f"WATCHING orchAgent events (pid {os.getpid()})", flush=True)
+    f = Follower(cfg, resume=resume)
+    print(f"WATCHING orchAgent events (pid {os.getpid()}{', resumed' if resume else ''})", flush=True)
     while True:
         sessions.master_heartbeat(cfg)
         store.write(cfg.state_dir / "relay.json", {"heartbeat": store.now(), "pid": os.getpid()})
         try:
-            for line in w.poll():
+            for line in f.poll():
                 print(line, flush=True)
         except Exception as e:  # keep the stream alive
             print(f"WATCH_ERROR {e!r}", flush=True)
         time.sleep(interval)
+
+
+def check(cfg) -> bool:
+    """Is a follower (`orch watch`) running for this state_dir?"""
+    return held(cfg, ".watch.lock")

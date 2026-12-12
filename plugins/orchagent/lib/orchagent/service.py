@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent.parent
-UNITS = ("orchagent.service", "orchagent-dispatcher.service")
+UNITS = ("orchagent.service", "orchagent-dispatcher.service", "orchagent-watch.service")
 
 
 def unit_dir() -> Path:
@@ -76,7 +76,7 @@ def install(cfg):
     d.mkdir(parents=True, exist_ok=True)
     for u in UNITS:
         (d / u).write_text(render(cfg, u))
-    out = [systemctl("daemon-reload"), systemctl("enable", "--now", *UNITS)]
+    out = [systemctl("daemon-reload"), systemctl("enable", "--now", *UNITS), systemctl("restart", *UNITS)]
     return [str(d / u) for u in UNITS], out
 
 

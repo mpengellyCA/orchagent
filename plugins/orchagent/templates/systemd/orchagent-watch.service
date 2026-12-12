@@ -1,0 +1,14 @@
+[Unit]
+Description=orchAgent event producer (orch watchd): approvals, questions, reports, inbox and relay events
+
+[Service]
+Type=simple
+Environment=ORCH_CONFIG={config}
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH={path}
+ExecStart={python} {current}/bin/orch watchd
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -102,6 +102,7 @@ class I2MasterDeadTest(Base):
         dead.wait()
         with store.locked(self.cfg.state_dir / "master.json", {}) as d:
             d["pid"] = dead.pid
+            d["heartbeatEpoch"] = time.time() - (self.cfg.rearm_grace_seconds + 1)  # past the re-arm grace
         self.assertFalse(sessions.master_alive(self.cfg))
 
     def test_pre_tool_use_floor_master_offline(self):

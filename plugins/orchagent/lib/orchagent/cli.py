@@ -259,7 +259,18 @@ def cmd_snapshot(cfg, a):
 
 def cmd_watch(cfg, a):
     from . import events
-    return events.watch(cfg)
+    if a.check:
+        if events.check(cfg):
+            print("RUNNING orch watch is following the event stream for this machine")
+            return 0
+        print("NOT_RUNNING no orch watch is following the event stream")
+        return 1
+    return events.watch(cfg, resume=a.resume)
+
+
+def cmd_watchd(cfg, a):
+    from . import events
+    return events.watchd(cfg)
 
 
 def cmd_relay(cfg, a):
@@ -388,7 +399,10 @@ def parser():
     s.add_argument("--list", action="store_true")
     s.add_argument("--revoke", metavar="ID")
     sub.add_parser("pending", help="master: open queue items")
-    sub.add_parser("watch", help="master: the persistent event stream (runs as a plugin monitor)")
+    s = sub.add_parser("watch", help="master: follow the event stream (a plugin monitor, or the Monitor tool)")
+    s.add_argument("--resume", action="store_true", help="continue from the saved cursor (re-arming a monitor)")
+    s.add_argument("--check", action="store_true", help="exit 0 if a follower is running, else 1")
+    sub.add_parser("watchd", help="the event producer (run by systemd: orchagent-watch.service)")
     s = sub.add_parser("relay", help="master: desktop-relay requests and dashboard inbox threads")
     s.add_argument("action", choices=("show", "mark", "inbox", "reply"))
     s.add_argument("id")
@@ -413,7 +427,7 @@ def parser():
 
 COMMANDS = {"status": cmd_report, "waiting": cmd_report, "blocked": cmd_report, "done": cmd_report,
             "report": cmd_report, "ask": cmd_ask, "join": cmd_join, "leave": cmd_leave, "whoami": cmd_whoami,
-            "decide": cmd_decide, "answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending, "watch": cmd_watch,
+            "decide": cmd_decide, "answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending, "watch": cmd_watch, "watchd": cmd_watchd,
             "relay": cmd_relay, "launch": cmd_launch, "service": cmd_service,
             "snapshot": cmd_snapshot}
 

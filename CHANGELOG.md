@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1 (2026-12-11)
+
+- The event producer is now a systemd service, `orchagent-watch.service` (`orch watchd`), writing
+  `events.stream`. The master's `orch watch` follows the stream from a cursor. In the desktop app it runs under
+  the Monitor tool and is re-armed with `--resume`, losing and repeating nothing.
+- A re-arm gap of up to 20 s doesn't count as the master being offline (`gate.rearm_grace_seconds`).
+- `orch service install` restarts the units, so updates take effect.
+- SessionStart only repairs a dangling `state_dir/current` link, and only from an installed copy.
+
 ## 0.2.0 (unreleased)
 
 - First release as a standalone marketplace plugin: permission gate (short hold, then queue), `orch ask`,
