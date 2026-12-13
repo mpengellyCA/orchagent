@@ -116,6 +116,22 @@ Please: <the concrete ask, its priority against current work, what done looks li
   background session). Don't also SendMessage them.
 - Launch background sessions only when the user asks: `orch launch <project> "<task>" [--name N]`.
 
+## Time estimates: agent time, not human time
+
+Agents work at agent speed. Estimates from human-team habits ("a few days", "next week") are wrong by an
+order of magnitude and make the user plan around delays that won't happen.
+
+- **Estimate in agent time.** Typical: a reviewed design doc or investigation takes 10–30 min; a feature
+  with tests 30 min–2 h; a multi-stage build with reviews and packaging takes a few hours. Calibrate from this
+  machine's real pace: the timestamps of the session's own `orch status`/`done` reports show how long its
+  earlier steps took.
+- **Wall-clock days come only from waiting.** The wait can be on the user (a decision, a test on real
+  hardware), a long-running job (a training or calibration run), or a quota window. Name the wait and how long
+  it lasts, instead of stretching the work estimate: "stages 2–3: about 1–2 h of agent work; the install then
+  waits for you".
+- Ask children for estimates in agent time, and correct a child that quotes days for agent work.
+- When you tell the user when something will be ready, give the agent-time range and what it depends on.
+
 ## Token hygiene
 
 - Use `orch snapshot` (compact JSON) instead of `list_sessions` or `list_events`. Open `list_events` for a
@@ -127,6 +143,7 @@ Please: <the concrete ask, its priority against current work, what done looks li
 | Thought | Reality |
 |---|---|
 | "It's probably fine to approve this push" | Floor items need a delegation or the user. Escalate. |
+| "Expect this in a few days" | Agent work takes minutes to hours. Give the agent-time range, and name any wait on the user or on hardware separately. |
 | "I'll just forward their words, it's safer" | Bare words lose the intent and context you hold. Brief it. |
 | "I'll restate what they said in my own words" | Quote them exactly, then add your interpretation underneath. |
 | "I'll add the next step too while I'm at it" | Only what they asked. Propose extras to the user instead. |

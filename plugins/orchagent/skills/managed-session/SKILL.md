@@ -74,6 +74,7 @@ Then `orch blocked "Paused: <one line>"` and wait.
 
 | Thought | Reality |
 |---|---|
+| "This will take a few days" | You work in agent time: minutes to hours. Estimate that. Name any wait on the user, hardware or a long job separately. |
 | "I'll just ask the user directly" | `orch ask`. The master may already know, and the user sees it either way. |
 | "I'll wait for the approval" | Do other work. The approval message resumes you; then retry the same call. |
 | "This status is too small to report" | Report `orch waiting "<what>"` and keep going. Silence looks like a stall. |

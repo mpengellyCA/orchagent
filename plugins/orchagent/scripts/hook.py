@@ -5,6 +5,7 @@ Never breaks a session: any error is logged to state_dir/hook-errors.log and the
 Sessions under a workspace root report live state; managed sessions also get the protocol, their mailbox
 at turn boundaries, and the permission gate.
 """
+import re
 import json
 import os
 import sys
@@ -25,9 +26,17 @@ def protocol(cfg):
     return text.replace("{user_name}", cfg.user_name)
 
 
+HUMAN_TAGS = ("command-name", "command-message", "command-args")  # slash commands the human typed
+
+
 def is_orch_prompt(prompt):
+    """True for prompts no human typed: orchAgent mail, and what Claude Code injects as a prompt (background-task
+    completions, cross-session and agent messages, monitor events, reminders, webhook payloads…)."""
     p = (prompt or "").lstrip()
-    return p.startswith("[orchAgent]") or p.startswith("orchAgent mailbox")
+    if p.startswith(("[orchAgent]", "orchAgent mailbox", "Another Claude session sent a message")):
+        return True
+    m = re.match(r"<([a-zA-Z][\w-]*)[\s>]", p)
+    return bool(m) and m.group(1) not in HUMAN_TAGS
 
 
 def _answers_text(resp):

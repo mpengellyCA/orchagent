@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.4 (2026-12-12)
+
+- **Bug fix:** prompts that Claude Code injects are no longer treated as the human: background-task completions,
+  cross-session and agent messages, monitor events, reminders and webhook payloads. Before this, a
+  `<task-notification>` could mark a pending `orch ask` question "answered in session" and open the presence
+  window. Typed slash commands still count as the human.
+- Time estimates are in agent time. The master and the project sessions estimate minutes to hours from
+  measured pace, and name waits on the user, hardware or long jobs separately, instead of "a few days".
+
 ## 0.2.3 (2026-12-12)
 
 - **The master briefs messages instead of forwarding them bare.** It quotes the user's words exactly, then adds their

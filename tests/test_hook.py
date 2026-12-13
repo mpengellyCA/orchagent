@@ -102,6 +102,31 @@ class HookTest(unittest.TestCase):
         self.assertEqual(queue.get(self.cfg, q["id"])["status"], "pending")
         self.assertFalse(sessions.live_get(self.cfg, "s1").get("lastPromptAt"))
 
+    def test_injected_prompts_are_not_the_human(self):
+        """Claude Code injects background-task completions, cross-session messages, monitor events and the like as
+        prompts. They must not answer a pending question or count as the human being present."""
+        self.manage()
+        injected = [
+            "<task-notification>\n<task-id>b0oa476e5</task-id>\n<status>completed</status>\n</task-notification>",
+            '<cross-session-message from="x" from-name="y">hi</cross-session-message>',
+            '  <agent-message from="a1">report</agent-message>',
+            "<system-reminder>something</system-reminder>",
+            "<webhook-payload>{}</webhook-payload>",
+            "<monitor-event>APPROVAL p1</monitor-event>",
+            "Another Claude session sent a message:\n<agent-message from=\"a\">x</agent-message>",
+        ]
+        q = queue.create(self.cfg, "question", "s1", "demo-app", question="A or B?")
+        for p in injected:
+            self.hook("UserPromptSubmit", {"prompt": p})
+            self.assertEqual(queue.get(self.cfg, q["id"])["status"], "pending", p)
+            self.assertFalse(sessions.live_get(self.cfg, "s1").get("lastPromptAt"), p)
+
+    def test_typed_slash_command_is_the_human(self):
+        self.manage()
+        q = queue.create(self.cfg, "question", "s1", "demo-app", question="A or B?")
+        self.hook("UserPromptSubmit", {"prompt": "<command-name>/compact</command-name>"})
+        self.assertEqual(queue.get(self.cfg, q["id"])["status"], "answered_in_session")
+
     def test_user_prompt_delivers_mail(self):
         self.manage()
         mailbox.post(self.cfg, "s1", "note this")
