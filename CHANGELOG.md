@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.5 (2026-12-12)
+
+- **Managed sessions run in default mode.** Background launches (CLI and dashboard) now default to `default`, so
+  permission prompts reach the master. Auto mode's classifier ignores approval relayed from the master, which
+  left the user typing approvals by hand.
+- New `PermissionDenied` hook: when the classifier blocks a managed session, the master gets a `BLOCKED_AUTO`
+  line. It can switch a desktop session to default mode itself (`set_session_permission_mode`) and tells the user.
+- `orch snapshot` shows each session's `permissionMode` and desktop `desktopId`. `orch join` warns when the
+  session is in auto mode.
+- `orch send <key> [--interrupt] -`: the master messages a managed session. With `--interrupt` a busy
+  background session stops its current step and resumes with the message (course corrections only; never
+  mid git, install, build or deploy; the session itself is never stopped).
+- `/orchagent:join` acknowledges in one line before doing anything else.
+
 ## 0.2.4 (2026-12-12)
 
 - **Bug fix:** prompts that Claude Code injects are no longer treated as the human: background-task completions,

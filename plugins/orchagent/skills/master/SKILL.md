@@ -1,6 +1,6 @@
 ---
 name: master
-description: Use when the user makes this session the orchAgent master (runs /orchagent:master, says "you are the master"), or when this session receives orchAgent event lines (APPROVAL, ASK, BLOCKED, DONE, REPORT, NEEDS_INPUT, ANSWERED_IN_SESSION, INBOX, DELIVER, DIGEST).
+description: Use when the user makes this session the orchAgent master (runs /orchagent:master, says "you are the master"), or when this session receives orchAgent event lines (APPROVAL, ASK, BLOCKED, DONE, REPORT, NEEDS_INPUT, ANSWERED_IN_SESSION, INBOX, DELIVER, DIGEST, BLOCKED_AUTO).
 ---
 
 # The orchAgent master
@@ -38,6 +38,7 @@ questions, relay messages, and keep the user informed without noise. The user ma
 | `ASK q17 <project>: <question> [recommend X]` | Answer from what you know, quoting your source: `orch answer q17 "<answer> (per <source>)"`. Otherwise escalate. |
 | `ANSWERED_IN_SESSION q17` | The user answered in the child. Don't relay or re-ask. |
 | `BLOCKED` / `NEEDS_INPUT` | Look at the session (`orch snapshot`); unblock it with a decision, an answer or a message, or escalate. |
+| `BLOCKED_AUTO p42 <project> <tool>: <what> (<rule>)` | The child runs in auto mode and its classifier blocked the call. A relayed approval can't lift that: the classifier trusts only the user's own words. See "Permission modes". |
 | `DONE` / `REPORT` | Fold into the briefing; tell the user only if it's a milestone they'd want now. |
 | `DIGEST …` | Fold into the briefing silently. |
 | `INBOX <id>` | `orch relay inbox <id>`, then answer: `orch relay reply <id> answered\|needs_approval\|done -` with the text on stdin. |
@@ -79,6 +80,34 @@ quote it. If the answer is a judgment call the user would want to make, escalate
 
 If the user is offline, the item waits; the child keeps working on other things.
 
+## Permission modes
+
+Managed sessions run in **default** mode, so their prompts come to you (`APPROVAL`). In auto mode the
+classifier decides instead, and it refuses approval relayed from you, so the user ends up typing it.
+
+- `orch snapshot` shows each session's `permissionMode` and, for desktop sessions, `desktopId`.
+- A managed desktop session in `auto` (or `BLOCKED_AUTO` from one): switch it with the app's
+  `set_session_permission_mode` (`desktopId`, mode `default`), then tell the user in one line ("Switched
+  FireTV to default mode so I can approve its prompts"). The user allowed this. Never switch a session to
+  a *more* permissive mode (`bypassPermissions`, `dontAsk`, `auto`) yourself.
+- After switching, tell the child in one line to retry the blocked step; its next attempt reaches you as
+  `APPROVAL`. Judge it as usual: switching modes doesn't approve anything.
+- Background sessions launch in default mode. If you can't switch a session, escalate the blocked item.
+
+## Interrupting to redirect
+
+Messages land between turns, so a correction can wait behind a long turn. Interrupt only to redirect:
+
+- **When:** the user's course correction (wrong screen, wrong approach, stop that) and the child is mid-turn
+  on the work being corrected. Not for new tasks, FYIs or your own preferences; those wait for the turn end.
+- **Not mid** git operations, installs, builds or deploys, or a file write in progress: wait for that step.
+- **Stop the step, never the session.**
+  - Background: `orch send <key> --interrupt -` with the brief on stdin. It stops the current turn and
+    resumes the session with your message.
+  - Desktop: read the app's `stop_session` description first. Use it only if it interrupts the current
+    turn and leaves the session open; if it ends or archives the session, don't. Then send_message the brief.
+- Tell the user you interrupted, and why.
+
 ## Delegations
 
 When the user says "for <project>, decide X yourself", use the `orchagent:delegate` skill: record it with
@@ -110,8 +139,6 @@ Please: <the concrete ask, its priority against current work, what done looks li
   as recorded by `--sent`.
 - The same rules apply when the user asks you in chat to tell a session something. With send_message, or
   for background sessions `orch launch`/mailbox, the brief is the message.
-- Decision and answer notices reach children automatically (mailbox, desktop relay, or waking an idle
-  background session). Don't also SendMessage them.
 - Decision and answer notices reach children automatically (mailbox, desktop relay, or waking an idle
   background session). Don't also SendMessage them.
 - Launch background sessions only when the user asks: `orch launch <project> "<task>" [--name N]`.
@@ -150,6 +177,8 @@ order of magnitude and make the user plan around delays that won't happen.
 | "I'll start a fresh `orch watch` after it expired" | Use `--resume`, or the open items get announced again. |
 | "I'll tell the user the watcher expired and I re-armed it" | Re-arm silently. It's routine, not news. |
 | "I'll grant it for the session to save round trips" | You grant `once`. Session scope is the user's. |
+| "I'll approve it again, the classifier will see that" | Auto mode ignores relayed approval. Switch the session to default mode. |
+| "I'll stop the session so it reads my message" | Stop the step, never the session, and only for the user's course corrections. |
 | "Deny — no need to explain" | Every deny carries an alternative. |
 | "Let me pull list_sessions to see what's going on" | `orch snapshot`. |
 | "The user answered in the child, I'll relay it too" | `ANSWERED_IN_SESSION` means it's done. |

@@ -136,6 +136,10 @@ def cmd_join(cfg, a):
     title = f"{e.get('project') or Path(cwd).name}: {name}"
     print(f"orchAgent: session {sid[:8]} is now managed as '{name}'. Messages from {cfg.user_name} and the "
           f"master arrive at turn boundaries.\nTitle hint: rename this session to \"{title}\"")
+    mode = sessions.live_get(cfg, sid).get("permissionMode")
+    if mode in ("auto", "bypassPermissions", "dontAsk"):
+        print(f"Permission mode: {mode}. The master can't approve prompts in this mode (auto's classifier "
+              f"ignores relayed approval). Tell {cfg.user_name} in one line; the master will switch it to default.")
 
 
 def cmd_leave(cfg, a):
@@ -250,6 +254,8 @@ def snapshot(cfg):
             "branch": current_branch(cwd) if cwd else None,
             "ahead": int(ahead) if ahead and ahead.isdigit() else None,
             "dirty": None if status is None else bool(status),
+            "permissionMode": live.get("permissionMode"),
+            "desktopId": e.get("desktopId") or sessions.desktop_id_for(sid),
             "idleFor": int(time.time() - last) if last else None,
         })
     return out
@@ -292,6 +298,28 @@ def cmd_relay(cfg, a):
         if not text or text == "-":
             text = sys.stdin.read()
         print(relay.reply(cfg, a.id, status, text))
+
+
+def cmd_send(cfg, a):
+    """Master: message a managed session. Background sessions are woken (or, with --interrupt, stopped
+    mid-turn and resumed with the message). Desktop sessions get it in their mailbox; to interrupt one, the
+    master uses the app's stop_session, then send_message."""
+    from . import launcher
+    text = sys.stdin.read() if a.text == ["-"] or not a.text else " ".join(a.text)
+    text = text.strip()
+    if not text:
+        raise ValueError("empty message")
+    e = launcher.find(cfg, a.key) or next((x for x in sessions.active_entries(cfg)
+                                           if x.get("project") == a.key or x.get("name") == a.key), None)
+    if not e:
+        raise ValueError(f"no managed session {a.key}")
+    if e.get("kind") == "background":
+        out = launcher.message(cfg, e["key"], text, kind="message", sender="master", interrupt=a.interrupt)
+    else:
+        mailbox.post(cfg, e["sessionId"], text, sender="master")
+        out = {"delivery": "mailbox (next turn boundary)" + (
+            "; for a desktop session, interrupt with stop_session, then send_message" if a.interrupt else "")}
+    print(f"{e.get('name')}: {out.get('delivery')}")
 
 
 def cmd_launch(cfg, a):
@@ -411,11 +439,15 @@ def parser():
     s.add_argument("id")
     s.add_argument("rest", nargs="*", help="mark: delivered|failed|launched <detail>; reply: <status> -")
     s.add_argument("--sent", metavar="TEXT", help="mark: the briefed message actually sent ('-' reads stdin)")
+    s = sub.add_parser("send", help="master: message a managed session (briefed text; '-' reads stdin)")
+    s.add_argument("key", help="registry key, project or session name")
+    s.add_argument("text", nargs="*")
+    s.add_argument("--interrupt", action="store_true", help="stop its current step first (redirecting work)")
     s = sub.add_parser("launch", help="master: launch a managed background session")
     s.add_argument("project")
     s.add_argument("task", nargs="+")
     s.add_argument("--name")
-    s.add_argument("--permission", default="auto")
+    s.add_argument("--permission", default="default")
     s.add_argument("--model")
     sub.add_parser("snapshot", help="master: compact JSON state of every managed session")
     s = sub.add_parser("service", help="install, remove or check the dashboard's systemd user units")
@@ -432,7 +464,7 @@ def parser():
 COMMANDS = {"status": cmd_report, "waiting": cmd_report, "blocked": cmd_report, "done": cmd_report,
             "report": cmd_report, "ask": cmd_ask, "join": cmd_join, "leave": cmd_leave, "whoami": cmd_whoami,
             "decide": cmd_decide, "answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending, "watch": cmd_watch, "watchd": cmd_watchd,
-            "relay": cmd_relay, "launch": cmd_launch, "service": cmd_service,
+            "relay": cmd_relay, "launch": cmd_launch, "send": cmd_send, "service": cmd_service,
             "snapshot": cmd_snapshot}
 
 

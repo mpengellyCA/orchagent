@@ -128,11 +128,11 @@ def _start_bg(cfg, cwd, name, prompt, permission, model, rc, resume=None):
     return bg, sid
 
 
-def launch_bg(cfg, project, prompt, name=None, permission="auto", model=None, rc=True):
+def launch_bg(cfg, project, prompt, name=None, permission="default", model=None, rc=True):
     cwd = project_dir(cfg, project)
     if not is_trusted(cwd):
         raise NotTrusted(NOT_TRUSTED)
-    permission = permission if permission in PERMS else "auto"
+    permission = permission if permission in PERMS else "default"
     name = re.sub(r"[^\w .:-]", "", (name or f"{Path(project).name} task"))[:60] or "orchAgent task"
     key = os.urandom(5).hex()
     bg, sid = _start_bg(cfg, cwd, name, preamble(cfg) + prompt.strip(), permission, model, rc)
@@ -157,9 +157,10 @@ def agent_state(cfg, entry):
         or next((x for x in agents(cfg) if entry.get("id") and x.get("id") == entry.get("id")), None)
 
 
-def message(cfg, key, text, kind="message", sender="user"):
+def message(cfg, key, text, kind="message", sender="user", interrupt=False):
     """Mailbox delivery. A busy session gets it at the end of its turn. An idle background session is resumed
-    with the message, so it starts on it right away."""
+    with the message, so it starts on it right away. With interrupt=True a busy background session is stopped
+    and resumed with the message too (the master redirecting work in progress)."""
     e = find(cfg, key)
     if not e or not e.get("sessionId"):
         raise ValueError("unknown or not-yet-started session")
@@ -170,13 +171,13 @@ def message(cfg, key, text, kind="message", sender="user"):
         return {"delivery": "mailbox (next turn boundary)"}
     a = agent_state(cfg, e)
     state = sessions.live_get(cfg, e["sessionId"]).get("state") or (a or {}).get("status")
-    if state == "busy":
+    if state == "busy" and not interrupt:
         return {"delivery": "queued; delivered when its current turn ends"}
     if a and a.get("pid"):
         run(cfg, ["stop", a["id"]], timeout=30)
         time.sleep(1.5)
     mail = mailbox.take(cfg, e["sessionId"])
-    bg, sid = _start_bg(cfg, e["cwd"], e["name"], mailbox.format(cfg, mail), e.get("permission") or "auto",
+    bg, sid = _start_bg(cfg, e["cwd"], e["name"], mailbox.format(cfg, mail), e.get("permission") or "default",
                         e.get("model"), e.get("rc", True), resume=e["sessionId"])
     old_ids = set()
     with sessions.registry(cfg) as reg:
@@ -196,7 +197,7 @@ def message(cfg, key, text, kind="message", sender="user"):
         mailbox.move(cfg, old, sid)
     if e.get("rc", True):
         threading.Thread(target=_capture_rc_url, args=(cfg, bg, key), daemon=True).start()
-    return {"delivery": "session resumed with your message"}
+    return {"delivery": ("interrupted and " if state == "busy" else "") + "session resumed with your message"}
 
 
 def stop(cfg, key):

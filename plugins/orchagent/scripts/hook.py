@@ -73,7 +73,8 @@ def main():
     if not managed and not cfg.in_workspace(cwd):
         return
     base = {"cwd": cwd, "transcript": data.get("transcript_path"), "managed": bool(managed),
-            "managedName": (managed or {}).get("name"), "pid": os.getppid()}
+            "managedName": (managed or {}).get("name"), "pid": os.getppid(),
+            "permissionMode": data.get("permission_mode")}
 
     if event == "SessionStart":
         sessions.live_update(cfg, sid, **base, state="idle", startedAt=store.now(), source=data.get("source"),
@@ -122,6 +123,19 @@ def main():
             res = gate.permission_request(cfg, data)
             if res:
                 out(res)
+
+    elif event == "PermissionDenied":
+        # auto mode's classifier blocked a call. It trusts only the human's own words, so a relayed approval
+        # can't lift it: tell the master (it can switch the session to default mode, or ask the user).
+        if managed:
+            from orchagent import gate, policy
+            inp = data.get("tool_input") or {}
+            v = policy.evaluate(cfg, managed.get("project"), data.get("tool_name") or "", inp, cwd,
+                                gate._branch(cwd))
+            queue.create(cfg, "permission", sid, managed.get("project"), tool=data.get("tool_name"), input=inp,
+                         category=v.category, rule=v.rule, status="blocked_auto",
+                         reason=str(data.get("reason") or "")[:300])
+            sessions.live_update(cfg, sid, **base, needs="blocked by auto mode", needsAt=store.now())
 
     elif event == "PostToolUse":
         if managed:

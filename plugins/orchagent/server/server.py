@@ -201,12 +201,12 @@ class H(BaseHTTPRequestHandler):
                 with store.requests() as reqs:
                     r = {"id": uuid.uuid4().hex[:10], "ts": now(), "kind": "launch_desktop", "sessionId": None,
                          "title": (b.get("name") or project)[:60], "project": project, "text": prompt[:8000],
-                         "name": (b.get("name") or "")[:60], "permission": b.get("permission") or "auto",
+                         "name": (b.get("name") or "")[:60], "permission": b.get("permission") or "default",
                          "model": b.get("model") or None, "status": "queued"}
                     reqs.append(r)
                 return self.send(200, {"queued": r})
             try:
-                e = launcher.launch_bg(CFG, project, prompt, b.get("name"), b.get("permission") or "auto",
+                e = launcher.launch_bg(CFG, project, prompt, b.get("name"), b.get("permission") or "default",
                                        b.get("model") or None, b.get("rc", True) is not False)
             except Exception as ex:
                 return self.send(400, {"error": str(ex)})

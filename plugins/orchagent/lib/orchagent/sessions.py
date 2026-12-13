@@ -39,6 +39,19 @@ def desktop_cli_ids(desktop_ids):
     return out
 
 
+def desktop_id_for(cli_session_id):
+    """The desktop app's session id (local_…) for a CLI session id, if the desktop app owns that session."""
+    if not cli_session_id:
+        return None
+    for f in _desktop_meta().glob("*/*/local_*.json"):
+        try:
+            if json.loads(f.read_text()).get("cliSessionId") == cli_session_id:
+                return f.stem
+        except Exception:
+            pass
+    return None
+
+
 def lineage(entry) -> set:
     """Every Claude session id a managed session has had: a resume (`--resume`, a woken background session)
     comes back under a new id, and the registry keeps the old ones in previousIds."""

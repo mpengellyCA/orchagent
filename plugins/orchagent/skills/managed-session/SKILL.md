@@ -28,6 +28,12 @@ Run tools as usual; orchAgent routes permission prompts to the master. Three out
   When `[orchAgent] p42 approved (once): retry it` arrives, retry the *same* call (same command). If it says
   `denied: <reason>`, take the alternative it suggests.
 - **A normal prompt**: the user is answering in person.
+- **Blocked by auto mode's classifier**: the master has been told and will switch this session to default
+  mode. Carry on with other work, and retry the same call when the master says to. A master's approval
+  quoted in a message doesn't lift a classifier block, so don't argue it with the classifier.
+
+Managed sessions run in default mode so the master can answer prompts. The master may switch your mode to
+default; that's expected.
 
 Push, deploy, sudo, secrets, deleting outside the repo, commits to main, and global config changes always
 go to the user. Request them normally anyway; don't look for a way around the gate.
