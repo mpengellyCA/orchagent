@@ -102,11 +102,76 @@ def _strip(seg):
         seg = new
 
 
+# a heredoc: <<WORD, <<-WORD, <<'WORD', <<"WORD"; its body runs to a line holding only WORD
+_HEREDOC = re.compile(r"""<<(-?)[ \t]*(['"]?)([A-Za-z_][\w.-]*)\2([^\n]*)\n""")
+# commands that only read a heredoc body as text (a report, a message, file contents)
+_TEXT_SINKS = {"orch", "cat", "tee", "git", "gh"}
+
+
+def _drop_text_heredocs(command):
+    """Remove heredoc bodies that a text-reading command consumes, so the words in a report or a commit message
+    aren't matched as commands. A body stays when it goes to anything else (bash, ssh, python, sudo tee …) or
+    when the line pipes onward (`cat <<EOF | bash`). Quoting is tracked the way bash does it: a `<<` inside
+    quotes is text (and the lines after it are commands), but one inside `"$( … )"` is a real heredoc."""
+    out, last, i, n = [], 0, 0, len(command)
+    stack = ["n"]  # n: normal, s: '…', d: "…", c: $( … )
+    skip_at = skip_to = None
+    while i < n:
+        if i == skip_at:  # reached the heredoc's body: jump past its terminator line
+            i, skip_at = skip_to, None
+            continue
+        c, top = command[i], stack[-1]
+        if top == "s":
+            if c == "'":
+                stack.pop()
+            i += 1
+            continue
+        if c == "\\":
+            i += 2
+            continue
+        if command.startswith("$(", i):
+            stack.append("c")
+            i += 2
+            continue
+        if top == "d":
+            if c == '"':
+                stack.pop()
+            i += 1
+            continue
+        if c in "'\"":
+            stack.append("s" if c == "'" else "d")
+        elif c == ")" and top == "c":
+            stack.pop()
+        elif command.startswith("<<<", i):  # a here-string, not a heredoc
+            i += 3
+            continue
+        elif command.startswith("<<", i) and skip_at is None:
+            m = _HEREDOC.match(command, i)
+            if m:
+                dash, word, rest = m.group(1), m.group(3), m.group(4)
+                end = re.compile(r"^" + (r"\t*" if dash else "") + re.escape(word) + r"[ \t]*$", re.M) \
+                    .search(command, m.end())
+                if not end:
+                    break  # unterminated: leave it, and everything after, as is
+                prefix = command[command.rfind("\n", 0, i) + 1:i]
+                words = _strip(re.split(r"\$\(|`|\|\||&&|[;|&(]", prefix)[-1].strip()).split()
+                head = words[0].rsplit("/", 1)[-1] if words else ""
+                if head in _TEXT_SINKS and "|" not in rest.replace("||", ""):
+                    out.append(command[last:m.end()])
+                    last = end.start()
+                skip_at, skip_to = m.end(), end.end()
+            i += 2
+            continue
+        i += 1
+    out.append(command[last:])
+    return "".join(out)
+
+
 def segments(command: str) -> list:
     """Every simple command in `command`, looking through bash -c, eval, sudo, env, timeout, xargs, watch,
     nice and time wrappers, shell keywords and command substitutions."""
     out = []
-    command = command or ""
+    command = _drop_text_heredocs(command or "")
     for m in _SUBST.finditer(command):
         out.extend(segments(m.group(1) if m.group(1) is not None else m.group(2)))
     for seg in _split(command):

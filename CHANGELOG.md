@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.7 (2026-12-18)
+
+- **Bug fix:** heredoc text is no longer matched as commands. An `orch report - <<'EOF'` whose text said
+  "Install: sudo pacman -U …" was held as floor:sudo; commit messages written with `-F - <<EOF` or
+  `-m "$(cat <<'EOF' …)"` had the same problem. Bodies read as text by `orch`, `cat`, `tee`, `git` or `gh` are
+  skipped; bodies fed to a shell or another interpreter (`bash <<EOF`, `cat <<EOF | bash`, `ssh host <<EOF`,
+  `sudo tee …`) are still checked. Quoting is tracked like bash: a quoted `<<X` is text, so the lines after it
+  are still checked as commands.
+
 ## 0.2.6 (2026-12-18)
 
 - **Oversight lines.** The watcher now tells the master when work stops or needs a look, instead of folding it
