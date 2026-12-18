@@ -96,7 +96,8 @@ def main():
         # a `claude -p` prompt or an orchAgent message isn't a human at the keyboard (no presence window)
         human = not is_orch_prompt(prompt) and not sessions.headless_claude_ancestor()
         sessions.live_update(cfg, sid, **base, state="busy", turnStartedAt=store.now(), lastPrompt=prompt[:300],
-                             tool="", needs="", lastPromptAt=store.now() if human else None)
+                             tool="", needs="", lastPromptAt=store.now() if human else None,
+                             turnBy="human" if human else "orch", turnTools=0, recentTools=[])
         if managed:
             if human:
                 queue.mark_answered_in_session(cfg, sid, prompt)
@@ -111,6 +112,7 @@ def main():
         hint = inp.get("description") or inp.get("command") or inp.get("file_path") or inp.get("pattern") or ""
         sessions.live_update(cfg, sid, **base, state="busy", tool=f"{data.get('tool_name')}: {str(hint)[:120]}",
                              toolAt=store.now(), needs="")
+        sessions.note_tool(cfg, sid, f"{data.get('tool_name')}: {str(hint)[:80]}")
         if managed:
             from orchagent import gate
             res = gate.pre_tool_use(cfg, data)

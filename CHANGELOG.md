@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.6 (2026-12-18)
+
+- **Oversight lines.** The watcher now tells the master when work stops or needs a look, instead of folding it
+  into digests:
+  - `IDLE`: a managed session's turn ended with work left (no done/blocked report, no open question). For a
+    background session that means its process exited. Desktop turns the user drove don't count.
+  - `STALLED`: still idle after 10 min, repeated every 30 min. Announced on a fresh start too.
+  - `CHECKIN`: every 20 min of a working session's turn, with turn length, tool calls, last update, the current
+    call and repeated calls, so the master can spot loops, hangs and drift. Not while it waits on an approval.
+- `orch expect <key> <minutes> "<what>"`: the master sets when it wants to look again and what should be done by
+  then. A due expectation gives a `CHECKIN`; for an idle session it snoozes `STALLED` until then.
+- `orch retire <key> "<why>"`: stop overseeing a finished or superseded session (it is never stopped).
+- The master skill opens with its responsibility: every session is working, waiting on a named item, or done;
+  quiet is not fine. Background sessions are told that ending a turn is stopping.
+- Config (`[gate]`): `stall_minutes`, `stall_repeat_minutes`, `checkin_minutes`.
+
 ## 0.2.5 (2026-12-12)
 
 - **Managed sessions run in default mode.** Background launches (CLI and dashboard) now default to `default`, so

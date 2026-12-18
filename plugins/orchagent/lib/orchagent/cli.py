@@ -300,6 +300,47 @@ def cmd_relay(cfg, a):
         print(relay.reply(cfg, a.id, status, text))
 
 
+def _managed(cfg, key):
+    """A managed session by registry key, session id, project or name."""
+    from . import launcher
+    e = launcher.find(cfg, key) or next((x for x in sessions.active_entries(cfg)
+                                         if key in (x.get("project"), x.get("name"), x.get("sessionId"))), None)
+    if not e:
+        raise ValueError(f"no managed session {key}")
+    return e
+
+
+def cmd_expect(cfg, a):
+    """Master: say what a session should have done by when. If it falls due without a done report, the
+    watcher sends a CHECKIN so you look again."""
+    e = _managed(cfg, a.key)
+    if a.clear:
+        sessions.live_update(cfg, e["sessionId"], expect={})
+        print(f"{e.get('name')}: expectation cleared (default check-ins every {cfg.checkin_minutes} min while working)")
+        return
+    what = " ".join(a.what).strip()
+    if not what or a.minutes is None:
+        raise ValueError("usage: orch expect <key> <minutes> <what should be true by then>")
+    sessions.set_expect(cfg, e["sessionId"], what, time.time() + a.minutes * 60)
+    print(f'{e.get("name")}: check in {a.minutes} min from now unless done: "{what}"')
+
+
+def cmd_retire(cfg, a):
+    """Master: stop overseeing a session whose work is finished or was taken over by another session. It only
+    updates the registry; the session itself is never stopped, and it can join again."""
+    e = _managed(cfg, a.key)
+    reason = " ".join(a.reason).strip()
+    if not reason:
+        raise ValueError('usage: orch retire <key> "<why: finished / superseded by X>"')
+    with sessions.registry(cfg) as reg:
+        for x in reg:
+            if x.get("sessionId") == e["sessionId"]:
+                x["status"] = "retired"
+                x.setdefault("history", []).append({"ts": store.now(), "event": "retired", "reason": reason})
+    sessions.live_update(cfg, e["sessionId"], managed=False)
+    print(f"{e.get('name')}: retired ({reason}); no more oversight lines for it")
+
+
 def cmd_send(cfg, a):
     """Master: message a managed session. Background sessions are woken (or, with --interrupt, stopped
     mid-turn and resumed with the message). Desktop sessions get it in their mailbox; to interrupt one, the
@@ -309,10 +350,7 @@ def cmd_send(cfg, a):
     text = text.strip()
     if not text:
         raise ValueError("empty message")
-    e = launcher.find(cfg, a.key) or next((x for x in sessions.active_entries(cfg)
-                                           if x.get("project") == a.key or x.get("name") == a.key), None)
-    if not e:
-        raise ValueError(f"no managed session {a.key}")
+    e = _managed(cfg, a.key)
     if e.get("kind") == "background":
         out = launcher.message(cfg, e["key"], text, kind="message", sender="master", interrupt=a.interrupt)
     else:
@@ -439,6 +477,14 @@ def parser():
     s.add_argument("id")
     s.add_argument("rest", nargs="*", help="mark: delivered|failed|launched <detail>; reply: <status> -")
     s.add_argument("--sent", metavar="TEXT", help="mark: the briefed message actually sent ('-' reads stdin)")
+    s = sub.add_parser("expect", help="master: when to check in on a session, and what should be done by then")
+    s.add_argument("key", help="registry key, project or session name")
+    s.add_argument("minutes", type=int, nargs="?")
+    s.add_argument("what", nargs="*")
+    s.add_argument("--clear", action="store_true")
+    s = sub.add_parser("retire", help="master: stop overseeing a finished or superseded session (never stops it)")
+    s.add_argument("key")
+    s.add_argument("reason", nargs="*")
     s = sub.add_parser("send", help="master: message a managed session (briefed text; '-' reads stdin)")
     s.add_argument("key", help="registry key, project or session name")
     s.add_argument("text", nargs="*")
@@ -464,7 +510,7 @@ def parser():
 COMMANDS = {"status": cmd_report, "waiting": cmd_report, "blocked": cmd_report, "done": cmd_report,
             "report": cmd_report, "ask": cmd_ask, "join": cmd_join, "leave": cmd_leave, "whoami": cmd_whoami,
             "decide": cmd_decide, "answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending, "watch": cmd_watch, "watchd": cmd_watchd,
-            "relay": cmd_relay, "launch": cmd_launch, "send": cmd_send, "service": cmd_service,
+            "relay": cmd_relay, "launch": cmd_launch, "send": cmd_send, "expect": cmd_expect, "retire": cmd_retire, "service": cmd_service,
             "snapshot": cmd_snapshot}
 
 

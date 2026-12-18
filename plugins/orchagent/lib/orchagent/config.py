@@ -35,6 +35,9 @@ class Config:
     presence_seconds: int = 300
     master_stale_seconds: int = 120
     rearm_grace_seconds: int = 20
+    stall_minutes: int = 10
+    stall_repeat_minutes: int = 30
+    checkin_minutes: int = 20
     judge_model: str = "haiku"
     push: bool = True
     path: Path | None = None
@@ -95,6 +98,9 @@ def load(path: Path | None = None) -> Config:
             presence_seconds=_int(gate.get("presence_seconds", 300), "gate.presence_seconds"),
             master_stale_seconds=_int(gate.get("master_stale_seconds", 120), "gate.master_stale_seconds"),
             rearm_grace_seconds=_int(gate.get("rearm_grace_seconds", 20), "gate.rearm_grace_seconds"),
+            stall_minutes=_int(gate.get("stall_minutes", 10), "gate.stall_minutes"),
+            stall_repeat_minutes=_int(gate.get("stall_repeat_minutes", 30), "gate.stall_repeat_minutes"),
+            checkin_minutes=_int(gate.get("checkin_minutes", 20), "gate.checkin_minutes"),
             judge_model=str(gate.get("judge_model") or "haiku"),
             push=bool(notify.get("push", True)),
             path=path,
@@ -117,7 +123,7 @@ def _toml_value(v):
 
 TOP = ("user_name", "workspace_roots", "state_dir", "policy_dir", "port", "claude_bin")
 GATE = ("hold_seconds", "interactive_hold_seconds", "presence_seconds", "master_stale_seconds", "rearm_grace_seconds",
-        "judge_model")
+        "stall_minutes", "stall_repeat_minutes", "checkin_minutes", "judge_model")
 NOTIFY = ("push",)
 
 

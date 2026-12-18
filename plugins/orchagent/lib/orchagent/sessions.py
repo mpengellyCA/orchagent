@@ -143,6 +143,24 @@ def live_update(cfg, session_id, **fields):
         return dict(d)
 
 
+def note_tool(cfg, session_id, call, keep=10):
+    """Count this turn's tool calls and keep the last few, so a check-in can show a loop."""
+    if not session_id:
+        return
+    with store.locked(_live_path(cfg, session_id), {}) as d:
+        d["turnTools"] = int(d.get("turnTools") or 0) + 1
+        d["recentTools"] = ((d.get("recentTools") or []) + [call])[-keep:]
+
+
+def set_expect(cfg, session_id, what, by_epoch, now=None):
+    """The master's expectation for a session ("phase 5 committed" by a time). When it falls due without a
+    done report, the watcher sends a CHECKIN."""
+    now = time.time() if now is None else now
+    exp = {"what": what, "by": by_epoch, "setAt": now}
+    live_update(cfg, session_id, expect=exp)
+    return exp
+
+
 def live_get(cfg, session_id) -> dict:
     if not session_id:
         return {}

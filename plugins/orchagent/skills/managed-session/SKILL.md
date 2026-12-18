@@ -48,6 +48,11 @@ After an `ask` or a queued request, keep working. In order of preference:
 
 End the turn only when nothing useful remains. The answer resumes you.
 
+**Ending your turn is stopping.** A background session's process exits when its turn ends; nothing runs until
+someone resumes it. So never end a turn with "Next: phase 5". Either keep going with phase 5, or end with one
+of: `orch done` (finished), `orch blocked` (can't go on), or an open `orch ask` with nothing else to do. The
+master is alerted when a session stops any other way, but it costs time.
+
 ## Report as you work
 
 | When | Command |

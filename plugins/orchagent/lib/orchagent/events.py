@@ -1,7 +1,10 @@
 """The master's event stream: one line per actionable event, deduplicated, with digests.
 
-Lines start with their type: APPROVAL, ASK, ANSWERED_IN_SESSION, BLOCKED, DONE, REPORT, NEEDS_INPUT, INBOX,
-DELIVER, DIGEST. Non-urgent status/waiting reports and turn ends are folded into DIGEST lines every 10 min.
+Lines start with their type: APPROVAL, ASK, ANSWERED_IN_SESSION, BLOCKED, BLOCKED_AUTO, DONE, REPORT,
+NEEDS_INPUT, IDLE, STALLED, CHECKIN, INBOX, DELIVER, DIGEST. Non-urgent status reports are folded into DIGEST
+lines every 10 min. Oversight lines are never folded: IDLE when a managed session's turn ends with work left
+(no done/blocked report, no open question), STALLED while it stays that way, CHECKIN at regular intervals while
+it works or when the master's `orch expect` falls due.
 
 Two processes:
 - the producer, `orch watchd` (systemd unit orchagent-watch.service), polls the state, sweeps dead gates and
@@ -10,6 +13,8 @@ Two processes:
   tool in the desktop app, which expires every 30 min). It prints new stream lines from a saved cursor and writes
   the master heartbeat. `--resume` continues from the cursor, so re-arming neither loses nor repeats a line.
 """
+import collections
+import datetime
 import json
 import time
 
@@ -25,6 +30,18 @@ def append(cfg, type, **fields):
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     with open(cfg.state_dir / "events.log", "a") as fh:
         fh.write(json.dumps({"ts": store.now(), "type": type, **fields}, ensure_ascii=False) + "\n")
+
+
+def _epoch(ts):
+    try:
+        return datetime.datetime.fromisoformat(ts).timestamp() if ts else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _mins(seconds):
+    m = int(seconds // 60)
+    return f"{m // 60}h{m % 60:02d}m" if m >= 60 else f"{m}m"
 
 
 def _one(text, n=SUMMARY):
@@ -130,6 +147,71 @@ class Watcher:
                 self.turn_end[sid] = ended
             elif sid not in self.turn_end:
                 self.turn_end[sid] = ""
+            self._oversee(e, sid, live, label)
+
+    # ------------------------------------------------------------ oversight: stopped, stalled, check-ins
+    def _oversee(self, e, sid, live, label):
+        out = self._out
+        now = self.clock()
+        cfg = self.cfg
+        started = _epoch(live.get("turnStartedAt"))
+        ended = _epoch(live.get("turnEndedAt"))
+        reports = live.get("reports") or []
+        last = reports[-1] if reports else None
+        last_txt = f'"{_one(last.get("text"), 90)}"' if last else "no update"
+        # settled only if the turn's LAST report finished or blocked it: a milestone `done` mid-turn followed
+        # by more work and "next: phase 5" is a session that stopped with work left
+        turn_reports = [r for r in reports if r.get("kind") in ("status", "waiting", "done", "blocked", "report")
+                        and (_epoch(r.get("ts")) or 0) >= (started or 0)]
+        settled = bool(turn_reports) and turn_reports[-1].get("kind") in ("done", "blocked")
+        waiting = sid in self._waiting
+        state = live.get("state")
+        if state in ("idle", "ended") and ended and (started is None or ended >= started):
+            # a desktop session's turn that the user started (or one from before turnBy existed) is theirs
+            human = e.get("kind") != "background" and live.get("turnBy") != "orch"
+            if settled or waiting or human:
+                return
+            ts = live.get("turnEndedAt")
+            gone = now - ended
+            self._emit(out, ("idle", sid, ts), f"IDLE {label}: turn ended with work left (no done/blocked, "
+                                               f"no open question); last: {last_txt}")
+            exp = live.get("expect") or {}
+            snooze = exp.get("by") if (exp.get("setAt") or 0) >= ended - 1 else None  # set after this stop
+            if snooze and now < snooze:
+                return
+            base = max(ended + cfg.stall_minutes * 60, snooze or 0)
+            if now >= base:
+                n = int((now - base) // max(60, cfg.stall_repeat_minutes * 60))
+                why = f' (you expected "{_one(exp.get("what"), 60)}")' if snooze else ""
+                key = ("stall", sid, ts, n)
+                if key not in self.seen:  # also on a fresh start: a stalled session is news
+                    self.seen.add(key)
+                    out.append(f"STALLED {label}: idle {_mins(gone)} with work left{why}; last: {last_txt}")
+            return
+        if state not in ("busy", "needs_input") or started is None or waiting:
+            return
+        exp = live.get("expect") or {}
+        due = None
+        if exp.get("by") and now >= exp["by"]:
+            met = any(r.get("kind") == "done" and (_epoch(r.get("ts")) or 0) >= exp.get("setAt", 0) for r in reports)
+            if not met:
+                due = f'expected "{_one(exp.get("what"), 80)}" by now (set {_mins(now - exp.get("setAt", now))} ago)'
+        busy = now - started
+        every = max(60, cfg.checkin_minutes * 60)
+        key = ("exp", sid, exp.get("setAt")) if due else ("chk", sid, live.get("turnStartedAt"), int(busy // every))
+        if not due and busy < every:
+            return
+        bits = [f"{_mins(busy)} into turn", f"{int(live.get('turnTools') or 0)} tool calls",
+                f"last update {_mins(now - (_epoch(last.get('ts')) or now))} ago: {last_txt}" if last else "no update yet"]
+        if live.get("tool"):
+            t_at = _epoch(live.get("toolAt"))
+            bits.append(f"now {_one(live['tool'], 60)}" + (f" ({_mins(now - t_at)})" if t_at else ""))
+        common = collections.Counter(live.get("recentTools") or []).most_common(1)
+        if common and common[0][1] >= 4:
+            bits.append(f'repeating "{_one(common[0][0], 50)}" x{common[0][1]} of last {len(live["recentTools"])}')
+        if due:
+            bits.insert(0, due)
+        self._emit(out, key, f"CHECKIN {label}: " + "; ".join(bits))
 
     # ------------------------------------------------------------ dashboard inbox and relay requests
     def _inbox(self, out):
@@ -166,6 +248,8 @@ class Watcher:
         except Exception:
             pass
         self._queue(out)
+        self._out = out
+        self._waiting = {it.get("sessionId") for it in queue.list(self.cfg) if it.get("status") in queue.OPEN}
         self._sessions(out)
         self._inbox(out)
         self._digest(out)
