@@ -66,6 +66,11 @@ class FullReviewPolicyTest(unittest.TestCase):
             (self.repo / "creds").symlink_to(fake / ".aws" / "credentials")
             self.assertEqual(self.rule("cat creds"), "floor:secrets")
             self.assertEqual(self.rule("cat cr?ds"), "floor:secrets")
+            (self.repo / "a$b").symlink_to(fake / ".aws" / "credentials")
+            (self.repo / "c*d").symlink_to(fake / ".aws" / "credentials")
+            self.assertEqual(self.rule("cat 'a$b'"), "floor:secrets")
+            self.assertEqual(self.rule("cat 'c*d'"), "floor:secrets")
+            self.assertEqual(self.rule("cat c?d"), "floor:secrets")
 
 
 class FullReviewGateTest(unittest.TestCase):

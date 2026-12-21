@@ -1264,7 +1264,16 @@ def _expand(w, cwd):
     return _expand1(w, cwd)
 
 
+def _literal(p):
+    """An existing path as the floors should see it: as written (normalised) and, if it differs, where it leads."""
+    p = os.path.normpath(p)
+    real = os.path.realpath(p) if len(p) < 4096 else p
+    return p if real == p else p + " " + real
+
+
 def _expand1(w, cwd):
+    if len(w) < 4096 and (os.path.isabs(w) or cwd) and os.path.lexists(os.path.join(cwd or "/", w)):
+        return _literal(os.path.join(cwd or "/", w))  # a file by this exact name, whatever characters it holds
     m = re.match(r"(-[\w-]*=|@)(.+)", w)
     if m:  # --to-file=../x, --file=~/y, @file: the value is a path too
         return w + " " + _expand1(m.group(2), cwd)
@@ -1292,13 +1301,9 @@ def _expand1(w, cwd):
             hits = list(itertools.islice(glob.iglob(pat), 50)) if pat else []
         except (OSError, RecursionError, ValueError):
             hits = []
-        return " ".join(_expand1(h, cwd) if os.path.isabs(h) else h for h in hits) if hits else w
+        return " ".join(_literal(h) for h in hits) if hits else w  # hits are literal paths, not patterns
     if os.path.isabs(w) or (cwd and ("/" in w or w.startswith("."))):
-        p = os.path.normpath(os.path.join(cwd or "/", w))
-        real = os.path.realpath(p) if len(p) < 4096 else p
-        return p if real == p else p + " " + real  # a symlink to a secret directory resolves too
-    if cwd and len(w) < 256 and os.path.islink(os.path.join(cwd, w)):
-        return w + " " + os.path.realpath(os.path.join(cwd, w))  # `cat creds`, creds -> ~/.aws/credentials
+        return _literal(os.path.join(cwd or "/", w))  # a symlink to a secret directory resolves too
     return w
 
 
