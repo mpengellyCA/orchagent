@@ -105,6 +105,21 @@ def _update(cfg, item_id, fn):
         return dict(item)
 
 
+def update_open(cfg, item_id, fields) -> bool:
+    """Update an item only while it is still open (atomically): False once it has been decided or closed."""
+    done = []
+
+    def apply(item):
+        if item.get("status") in OPEN:
+            item.update(fields)
+            done.append(True)
+    try:
+        _update(cfg, item_id, apply)
+    except KeyError:
+        return False
+    return bool(done)
+
+
 def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
     if behavior not in ("allow", "deny"):
         raise ValueError("behavior must be allow or deny")
@@ -139,6 +154,10 @@ def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
         item["status"] = "decided"
         item.pop("consumed", None)
         item["decision"] = {"behavior": behavior, "scope": scope, "by": by, "reason": reason, "at": store.now()}
+        if "reviewHashes" in item:  # what was decided on: a later refresh of the item can't widen it
+            item["decision"]["reviewHashes"] = dict(item.get("reviewHashes") or {})
+            item["decision"]["reviewRepo"] = item.get("reviewRepo")
+            item["decision"]["reviewAt"] = item.get("reviewAt")
 
     item = _update(cfg, item_id, apply)
     _log(cfg, "decided", id=item_id, behavior=behavior, scope=scope, by=by, reason=reason,

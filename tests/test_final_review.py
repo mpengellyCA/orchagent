@@ -212,6 +212,21 @@ class QueuedFromPreToolUseTest(_review_tests.ReviewTest):
             self.assertEqual(self.ptu("pytest"), "ask")
 
 
+class DecisionScopeTest(unittest.TestCase):
+    """An approval covers the code the decision was made on, even if the item's fields change after it."""
+
+    def test_a_refresh_after_the_decision_does_not_widen_it(self):
+        with TempConfig() as t:
+            it = queue.create(t.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "pytest"},
+                              category="judge", rule=review.RULE, reviewHashes={"a.py": "h1"}, reviewRepo="/r")
+            queue.decide(t.cfg, it["id"], "allow", "once", "master", "looked at a.py")
+            self.assertFalse(queue.update_open(t.cfg, it["id"], {"reviewHashes": {"a.py": "h2"}}))
+            queue._update(t.cfg, it["id"], lambda x: x.update(reviewHashes={"a.py": "h2"}))  # a racing writer
+            item = queue.get(t.cfg, it["id"])
+            self.assertFalse(review.covers(item, {"common": "/r", "hashes": {"a.py": "h2"}}))
+            self.assertTrue(review.covers(item, {"common": "/r", "hashes": {"a.py": "h1"}}))
+
+
 class AdoptionTest(unittest.TestCase):
     """9: a launch is claimed only by a session that started after it, once."""
 

@@ -657,16 +657,25 @@ def finished(cfg, sid, entry, fp):
         sessions.live_update(cfg, sid, runner={})
 
 
+def _decided(item):
+    """The fingerprints the decision was made on (copied into it at decide time; the item's own fields may
+    have been refreshed since). Nothing for an item decided without them."""
+    d = item.get("decision") or {}
+    if "reviewHashes" in d:
+        return d.get("reviewHashes") or {}, d.get("reviewRepo"), d.get("reviewAt")
+    return {}, None, None
+
+
 def accept(cfg, item):
     """The master or the user approved a run for these files' contents: remember them as reviewed."""
-    hashes = {k: v for k, v in (item.get("reviewHashes") or {}).items() if v and not k.startswith("@")}
-    if any(v is None for v in (item.get("reviewHashes") or {}).values()):
+    approved, common, at = _decided(item)
+    hashes = {k: v for k, v in approved.items() if v and not k.startswith("@")}
+    if any(v is None for v in approved.values()):
         hashes = {}  # something couldn't be fingerprinted (too large): nothing is remembered as reviewed
-    common = item.get("reviewRepo")
     entry = sessions.managed_entry(cfg, item.get("sessionId"))
-    if common and entry and (hashes or item.get("reviewAt")):
+    if common and entry and (hashes or at):
         # files outside git's view that changed before the check were part of what was approved
-        _save(cfg, entry, common, ok=hashes, seen=item.get("reviewAt"))
+        _save(cfg, entry, common, ok=hashes, seen=at)
 
 
 def covers(item, rv):
@@ -674,9 +683,8 @@ def covers(item, rv):
     Only if every file flagged now was approved with exactly this content."""
     if rv is None:
         return True
-    approved = item.get("reviewHashes") or {}
-    return item.get("reviewRepo") == rv["common"] and all(v is not None and approved.get(k) == v
-                                                           for k, v in rv["hashes"].items())
+    approved, common, _ = _decided(item)
+    return common == rv["common"] and all(v is not None and approved.get(k) == v for k, v in rv["hashes"].items())
 
 
 def summary(rv):

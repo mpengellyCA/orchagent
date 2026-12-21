@@ -204,11 +204,12 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
             return None
 
     # 4. queue it (one open item per fingerprint)
-    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry)) or queue.create(
-        cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch, fingerprint=fp,
-        category=v.category, rule=v.rule, **extra)
-    if extra and item.get("reviewHashes") != extra["reviewHashes"]:
-        queue._update(cfg, item["id"], lambda it: it.update(extra))  # the code changed since it was queued
+    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry))
+    if item and extra and item.get("reviewHashes") != extra["reviewHashes"] and \
+            not queue.update_open(cfg, item["id"], extra):  # the code changed since it was queued
+        item = None  # decided meanwhile: that decision was on the code as it was; this is a new request
+    item = item or queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch,
+                                fingerprint=fp, category=v.category, rule=v.rule, **extra)
 
     if v.category == "floor":  # needs the user: never held
         if item.get("status") != "escalated":
@@ -401,11 +402,12 @@ def pre_tool_use(cfg, event):
         # PermissionRequest (seen in auto mode, 2026-12-21), so asking would leave a background session
         # waiting on a prompt nobody sees and the master never told
         extra = _review_extra(rv, v)
-        item = queue.find_open(cfg, sid, fp, sessions.lineage(entry)) or queue.create(
-            cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch, fingerprint=fp,
-            category="judge", rule=review.RULE, **extra)
-        if item.get("reviewHashes") != extra["reviewHashes"]:
-            queue._update(cfg, item["id"], lambda it: it.update(extra))  # the code changed since it was queued
+        item = queue.find_open(cfg, sid, fp, sessions.lineage(entry))
+        if item and item.get("reviewHashes") != extra["reviewHashes"] and \
+                not queue.update_open(cfg, item["id"], extra):  # the code changed since it was queued
+            item = None  # decided meanwhile: that decision was on the code as it was; this is a new request
+        item = item or queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd,
+                                    branch=branch, fingerprint=fp, category="judge", rule=review.RULE, **extra)
         if sessions.master_alive(cfg):
             return _ptu_out("deny", queued_message(item, cfg))
         if is_interactive(entry):
