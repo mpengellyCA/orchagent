@@ -60,7 +60,7 @@
     Never into files that run commands later: `.husky/`, `.githooks/`, `.envrc`, `.mcp.json`,
     `.pre-commit-config.yaml`, `.vscode/`, `.idea/`. `>&file` and `<>file` count as writes.
     `echo x > /etc/hosts` or `cat a > ../other/a` goes to the master.
-  - `gh` stays on its host: no `--hostname`, full URL or `-R HOST/OWNER/REPO`.
+  - `gh` stays on its host: no `--hostname`, URL (with or without a scheme) or `-R HOST/OWNER/REPO`.
   - `allow:git-local` only covers the session's repo (`local_only = true`): a `git -C` elsewhere, or a worktree
     outside the repo, `/tmp` and a new sibling directory (`../app-review`), goes to the master.
 - **Floors see through spelling.** Deny and floor rules also match the unquoted words and the words as the
@@ -79,10 +79,15 @@
   stay linear. At most 24 globs are expanded per command and none under `/proc`, `/sys` or `/dev`; past that,
   or if checking takes over 4 s, the command goes to the master instead of being allowed.
 - `.env.example`, `.env.sample`, `.env.template` and `.env.dist` aren't secrets. Every other `.env*` still is.
+- **Heredoc and `case` fixes** (the heredoc ones also affect 0.2.7): a `<<` inside a comment is no heredoc, so
+  the lines after it are checked as commands; an unquoted heredoc's `$( )` and backticks run in bash, so they
+  are checked (quotes and `#` in the body are text); a `case` branch's command is checked, and `case x in …)
+  cmd … in` is no longer mistaken for a bare case header.
 - **New floor `runs-later`** for file tools: edits to files that make something run later (`.git/`, `.husky/`,
   `.githooks/`, `.envrc`, `.mcp.json`, `.pre-commit-config.yaml`, `.vscode/`, `.idea/`, and a project's or
   worktree's `.claude/settings*.json`, hooks, commands, agents and skills). It holds in every mode, so
-  acceptEdits can't write these without the user.
+  acceptEdits can't write these without the user. File-tool floors also match the normalised, resolved
+  (symlinks) and lowercased path.
 - **The shipped policy is layered under yours.** Before, `orch setup` copied the template to
   `<policy_dir>/policy.toml` and only that copy was read, so upgrades never brought new rules. Now the shipped
   rules always load, and your file holds only your changes: same name and tool replaces, a new name adds,

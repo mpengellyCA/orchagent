@@ -334,6 +334,10 @@ def _assignments_only(seg):
 
 _KEYWORDS = re.compile(r"^(?:\(+\s*|(?:\{|!|then|do|else|elif|if|while|until|time|nohup|exec|command|builtin|"
                        r"coproc(?:\s+[A-Za-z_]\w*(?=\s*[{(]))?)(?:\s+|$))")
+_CASE_WORD = r"""(?:"[^"]*"|'[^']*'|[^\s;|&()'"]+)"""
+_CASE_HEAD = re.compile(r"^case\s+" + _CASE_WORD + r"\s+in\s+(?=\S)")
+# a case branch's pattern, only when a command follows it (`(reboot)` stays a subshell)
+_CASE_PAT = re.compile(r"^" + _CASE_WORD + r"(?:\s*\|\s*" + _CASE_WORD + r")*\s*\)\s+(?=\S)")
 # a function definition: `name () {`, `function name {`. Its body is checked like any command; a command that
 # defines a function is never allowed (a later `cat` could be that function)
 _FUNC = re.compile(r"^(?:function\s+[^\s(){};|&]+(?:\s*\(\s*\))?|[^\s(){};|&=\"']+\s*\(\s*\))\s*")
@@ -344,7 +348,7 @@ _WRAPPERS = [
     re.compile(r"^timeout(\s+(-[sk]\s*\S+|--[\w-]+(=\S+)?|-v))*\s+\S+\s+"),
     re.compile(r"^stdbuf(\s+-\S+)*\s+"),
     re.compile(r"^(?:unbuffer|chronic)\s+"),
-    re.compile(r"^flock(?:\s+-[sxeunoFv]*[wE](?:\s+|=)?\S+|\s+--(?:wait|timeout|conflict-exit-code)(?:\s+|=)\S+|\s+-[sxeunoFv]+|\s+--(?:shared|exclusive|unlock|nonblock|nb|close|no-fork|verbose))*+\s+(?!-)\S+\s+(?!-c\b|--command\b)"),
+    re.compile(r"^flock(?:\s+-[sxeunoFv]*[wE](?:\s+|=)?\S+|\s+--(?:wait|timeout|conflict-exit-code)(?:\s+|=)\S+|\s+-[sxeunoFv]+|\s+--(?:shared|exclusive|unlock|nonblock|nb|close|no-fork|verbose))*+\s+(?!-)\S+\s+(?!-)"),  # an option after the lock file (-c, --comm…): see _segments
 ]
 _XARGS = re.compile(r"^xargs(\s+(-[0rtpx]+|-[nIPLdEsa]\s*\S+|--[\w-]+(=\S+)?))*\s+")
 _WATCH = re.compile(r"^watch(\s+(-[ndgq]\s*\S+|-\w+|--[\w-]+(=\S+)?))*\s+")
@@ -368,7 +372,7 @@ _SUDO = re.compile(r"^(sudo|doas|run0)(\s+-\S+(\s+\S+)?)*?\s+(?=[^-\s])")
 # shell syntax that runs nothing by itself: a loop or case header (its words are data), a block's closing word
 # with only redirections after it
 _REDIR = r"\d*(?:>>?|<|&>>?|>\|)\s*(?:&[\d-]|[^\s;|&<>]+)"
-_SYNTAX = re.compile(r"^(?:(?:for|select)\s+[A-Za-z_]\w*(?:\s+in(?:\s.*)?)?|case\s.+\sin|(?:done|fi|esac|\}|\))"
+_SYNTAX = re.compile(r"^(?:(?:for|select)\s+[A-Za-z_]\w*(?:\s+in(?:\s.*)?)?|case\s+" + _CASE_WORD + r"\s+in|(?:done|fi|esac|\}|\))"
                      r"(?:\s*" + _REDIR + r")*)\s*$", re.S)
 
 
@@ -414,6 +418,8 @@ def _strip(seg, notes=None):
         else:
             new = _first_word(seg, notes)
             new = _KEYWORDS.sub("", new, count=1)
+            new = _CASE_HEAD.sub("", new, count=1)  # case WORD in PATTERN) cmd: the command is what runs
+            new = _CASE_PAT.sub("", new, count=1)
             f = _FUNC.match(new)
             if f and not _assignments_only(new):
                 if notes is not None:
@@ -436,6 +442,7 @@ def is_syntax(seg):
 
 # a heredoc: <<WORD, <<-WORD, <<'WORD', <<"WORD"; its body runs to a line holding only WORD
 _HEREDOC = re.compile(r"""<<(-?)[ \t]*(['"]?)([A-Za-z_][\w.-]*)\2([^\n]*)\n""")
+_BLANK_BODY = str.maketrans({"'": " ", '"': " ", "#": " "})
 # commands that only read a heredoc body as text (a report, a message, file contents)
 _TEXT_SINKS = {"orch", "cat", "tee", "git", "gh"}
 
@@ -474,6 +481,10 @@ def _drop_text_heredocs(command):
             stack.append("s" if c == "'" else "d")
         elif c == ")" and top == "c":
             stack.pop()
+        elif c == "#" and (i == 0 or command[i - 1] in " \t\n;|&("):
+            j = command.find("\n", i)  # a comment: a `<<` in it is no heredoc
+            i = n if j < 0 else j
+            continue
         elif command.startswith("<<<", i):  # a here-string, not a heredoc
             i += 3
             continue
@@ -490,6 +501,12 @@ def _drop_text_heredocs(command):
                 head = words[0].rsplit("/", 1)[-1] if words else ""
                 if head in _TEXT_SINKS and "|" not in rest.replace("||", ""):
                     out.append(command[last:m.end()])
+                    body = command[m.end():end.start()]
+                    if not m.group(2) and re.search(r"\$\(|`|\$\[", body):
+                        # unquoted delimiter: bash runs the body's $( ) and ` ` (quotes in it are just text).
+                        # Keep each line as `: line`, quotes and # blanked, so the substitutions are checked
+                        out.append("".join(": " + ln.translate(_BLANK_BODY) + "\n"
+                                           for ln in body.split("\n") if ln.strip()))
                     last = end.end()  # the body and its terminator line are text, not commands
                 skip_at, skip_to = m.end(), end.end()
             i += 2
@@ -592,7 +609,12 @@ def _segments(command, depth, notes):
             notes["ok"] = False
             w = _words(seg) or seg.split()
             out.append(seg)
-            out.extend(" ".join(w[k:]) for k in range(1, min(len(w), 12)))
+            out.extend(" ".join(w[k:]) for k in range(1, min(len(w), 400)))
+            for x in w[1:400]:  # -c'script' / --command=script: the attached script runs too
+                script = x[2:] if x.startswith("-c") and len(x) > 2 else x.split("=", 1)[1] \
+                    if x.startswith("--com") and "=" in x else None
+                if script:
+                    out.extend(_segments(script, depth + 1, notes))
             continue
         if _ORCH_REPORT.match(seg):
             seg = _blank_quoted(seg)  # a status message is prose; its substitutions were checked above
@@ -1055,8 +1077,8 @@ def _make_ok(args):
 def _gh_ok(args):
     if _short_hit(args, "w") or _long_hit(args, ("web",)):
         return False  # opens a browser: a program from the environment
-    if _long_hit(args, ("hostname",)) or any("://" in w for w in args):
-        return False  # another host: whatever is in the request goes there
+    if _long_hit(args, ("hostname",)) or any("://" in w or re.match(r"[\w-]+(\.[\w-]+)+(:\d+)?/", w) for w in args):
+        return False  # another host (a URL, or host.name/… without a scheme): the request goes there
     for k, w in enumerate(args):
         repo = args[k + 1] if w in ("-R", "--repo") and k + 1 < len(args) else w[2:] if w.startswith("-R") and \
             len(w) > 2 else w.split("=", 1)[1] if w.startswith("--repo=") else None
@@ -1620,6 +1642,10 @@ def _classify(rs, tool, subject, cwd, branch, top=None, parsed=True, vs=None):
     words = _words(subject) if bash else None
     subjects = [subject]
     vs = vs or {}
+    if not bash and subject.startswith("/"):
+        # symlinks, `..` and case-insensitive file systems: floors see the path every way it could resolve
+        real = os.path.realpath(subject)
+        subjects += [os.path.normpath(subject), real, subject.lower(), real.lower()]
     if words:
         subjects.append(" ".join(words))
         exp = [words[0]] + [_expand(_subst_vars(w, vs), cwd) for w in words[1:12]] + words[12:]
@@ -1641,6 +1667,8 @@ def _classify(rs, tool, subject, cwd, branch, top=None, parsed=True, vs=None):
                 break
             git_local = cmd != "git" or _git_local(words, cwd, top)
             subjects = [" ".join(words)]
+        elif cat == "allow":
+            subjects = [subject]  # file tools: an allow matches the path as given
         for r in rs:
             if r["category"] != cat or not r["tool"].match(tool) or not _branch_ok(r, branch):
                 continue
