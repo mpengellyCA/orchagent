@@ -150,7 +150,8 @@
   It's a static check: it raises the bar, it can't prove code safe. Known gaps: obfuscation the patterns don't
   know, and files written by another call while an allowed run is still going.
 - **The gate holds when it runs out of time.** A check that doesn't finish (too slow, a parser error, too many
-  globs) is asked rather than let through, and a watchdog does the same if the hook nears Claude Code's 10 s
+  globs) is never let through: an interactive session asks the person at it, and a background session's call is
+  refused with a retry hint. A watchdog does the same if the hook nears Claude Code's 10 s
   limit (a stalled git call or a held lock used to let a floor command run unchecked). The gate answers before it
   writes live state. Git calls share the check's 4 s budget, and the offline judge gets only what's left of the
   permission hook's 90 s. `orch setup` writes the config atomically.
@@ -158,6 +159,13 @@
   and the session's first hook call claims the entry. Before, it ran ungated until `claude agents` reported its id,
   or for good if that never happened. A session is woken by one process at a time, and `orch` finds a background
   session through the process tree.
+- **Flagged runs are queued for the master by PreToolUse itself.** Tested in a real background session in auto
+  mode: Claude Code answers a PreToolUse `ask` with its own confirmation dialog and raises no PermissionRequest
+  (`claude -p` refuses it outright). So asking left a background session waiting on a prompt nobody sees, and
+  the master was never told. A run of flagged code is now filed in the queue and refused, as a floor request is.
+  The master decides, and the session's retry goes through if the approval covers the code as it is then. With
+  the master offline, an interactive session asks the person at it; a background session's request waits for
+  you on the dashboard.
 - **Fixes from the final review of 0.2.8:**
   - **A new file named after a `cd` meets the floors.** `cd ~/.local/share/orchagent && echo x > delegations.json`
     was allowed, because a bare name was only resolved when the file already existed. Bare names are now read

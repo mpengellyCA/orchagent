@@ -38,10 +38,19 @@ def _on_alarm(signum, frame):
         # the floor check didn't finish: a managed session's call is asked, not let through (an ask raises a
         # PermissionRequest, which routes it to the master)
         if _state["managed"]:
-            out({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
-                                        "permissionDecisionReason": "orchAgent couldn't check this call in time"}})
+            out(_unchecked("orchAgent couldn't check this call in time"))
         os._exit(0)
     raise HookTimeout()  # PermissionRequest: unwind the hold (its cleanup runs); printing nothing shows the dialog
+
+
+def _unchecked(why):
+    """PreToolUse output for a call the gate couldn't check. An ask shows Claude Code's own dialog (no
+    PermissionRequest follows): right where someone sits at the session, a stall in a background one."""
+    if _state.get("background"):
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                       "permissionDecisionReason": why + ". Nothing ran; retry it in a moment."}}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                   "permissionDecisionReason": why}}
 
 
 def _arm(event):
@@ -246,9 +255,8 @@ if __name__ == "__main__":
         if not isinstance(e, SystemExit):
             _log_error(e)
             if _state["event"] == "PreToolUse" and _state["managed"]:
-                # the gate failed: a managed session's call is asked (and routed), not let through unchecked
-                out({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
-                                            "permissionDecisionReason": "orchAgent couldn't check this call"}})
+                # the gate failed: a managed session's call is not let through unchecked
+                out(_unchecked("orchAgent couldn't check this call"))
             elif _state["event"] == "PermissionRequest" and _state.get("background"):
                 # nobody sits at a background session to answer the dialog that printing nothing would show
                 out({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {

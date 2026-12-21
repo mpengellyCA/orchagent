@@ -116,6 +116,20 @@ def _decision_out(cfg, item, claimed=False):
                            "Try an alternative approach.")
 
 
+def _review_extra(rv, v):
+    """The queue item fields for a run whose changed code was flagged."""
+    return {"review": rv["report"], "reviewSummary": review.summary(rv), "reviewHashes": rv["hashes"],
+            "reviewRepo": rv["common"], "reviewAt": rv["at"],
+            "runnerRule": next(iter(sorted(review.RUNNER_RULES & ({v.rule} | set(v.allows)))), v.rule)}
+
+
+REVIEW_OFFLINE = ("orchAgent: this runs code the session changed that needs review ({summary}), and the master is "
+                  "offline. It is queued as request {id} for {user} on the dashboard. Don't work around it; continue "
+                  "with other work and retry this exact call later.")
+UNCHECKED_BG = ("orchAgent couldn't check this call ({why}). Nothing ran. Retry it in a moment; if it keeps "
+                "happening, split it into simpler commands.")
+
+
 def _claim_decision(cfg, sid, entry, fp, accept=None, by=None, call=None):
     """The decision this retry may use, claimed atomically so a `once` grant serves exactly one call. Grants
     filed under the session's earlier ids count: a woken background session comes back under a new id."""
@@ -173,9 +187,7 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
             not review.just_checked(cfg, sid, fp, event.get("tool_use_id")):
         rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch)
         if rv:  # it would run code the session changed that didn't pass the guards: the master decides
-            extra = {"review": rv["report"], "reviewSummary": review.summary(rv), "reviewHashes": rv["hashes"],
-                     "reviewRepo": rv["common"], "reviewAt": rv["at"],
-                     "runnerRule": next(iter(sorted(review.RUNNER_RULES & ({v.rule} | set(v.allows)))), v.rule)}
+            extra = _review_extra(rv, v)
             v = policy.Verdict("judge", review.RULE)
     if v.category == "allow":
         queue._log(cfg, "policy_allow", sessionId=sid, project=project, tool=tool, rule=v.rule, by="policy")
@@ -361,9 +373,11 @@ def pre_tool_use(cfg, event):
     v = policy.evaluate(cfg, project, tool, inp, cwd, branch)
     fp = queue.fingerprint(tool, inp)
     if v.rule in UNFINISHED:
-        # the floor check didn't finish: don't let it through unchecked, have it asked (PermissionRequest
-        # then routes it to the master)
-        return _ptu_out("ask", f"orchAgent couldn't check this call ({v.rule}); it goes to review")
+        # the floor check didn't finish: never let it through unchecked. Claude Code answers a PreToolUse ask
+        # with its own dialog (no PermissionRequest follows), which only helps where someone sits at it
+        if is_interactive(entry):
+            return _ptu_out("ask", f"orchAgent couldn't check this call ({v.rule})")
+        return _ptu_out("deny", UNCHECKED_BG.format(why=v.rule))
     if review.runs_code(v):
         rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch)
         if not rv:
@@ -383,10 +397,23 @@ def pre_tool_use(cfg, event):
                     review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
                 return _ptu_out("allow", f"orchAgent: request {hit['id']} approved by {d.get('by')}")
             return _ptu_out("deny", f"orchAgent: request {hit['id']} was denied: {d.get('reason') or ''}")
-        # an ask makes Claude Code raise a PermissionRequest (in every mode), where the gate queues it for the
-        # master with what was flagged
-        return _ptu_out("ask", f"orchAgent: this runs code the session changed that needs review "
-                               f"({review.summary(rv)})")
+        # queued here, as a floor request is: Claude Code answers a PreToolUse ask with its own dialog and no
+        # PermissionRequest (seen in auto mode, 2026-12-21), so asking would leave a background session
+        # waiting on a prompt nobody sees and the master never told
+        extra = _review_extra(rv, v)
+        item = queue.find_open(cfg, sid, fp, sessions.lineage(entry)) or queue.create(
+            cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch, fingerprint=fp,
+            category="judge", rule=review.RULE, **extra)
+        if item.get("reviewHashes") != extra["reviewHashes"]:
+            queue._update(cfg, item["id"], lambda it: it.update(extra))  # the code changed since it was queued
+        if sessions.master_alive(cfg):
+            return _ptu_out("deny", queued_message(item, cfg))
+        if is_interactive(entry):
+            queue.mark_prompted(cfg, item["id"], "master offline: asked in the session")
+            return _ptu_out("ask", f"orchAgent: this runs code the session changed that needs review "
+                                   f"({review.summary(rv)})")
+        return _ptu_out("deny", REVIEW_OFFLINE.format(summary=review.summary(rv), id=item["id"],
+                                                      user=cfg.user_name))
     if v.category != "floor":
         return None
     # only an approval given for a floor request unlocks a floor call: not a master/judge approval, and not a

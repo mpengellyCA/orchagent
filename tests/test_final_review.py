@@ -56,7 +56,7 @@ class FinalReviewTest(_review_tests.ReviewTest):
                    "SHELL = ./evil\ntest:\n\ttrue\n"]:
             with self.subTest(mk=mk):
                 self.raw("Makefile", mk)
-                self.assertEqual(self.ptu("make test"), "ask")
+                self.assertEqual(self.ptu("make test"), "held")
         self.raw("Makefile", "test:\n\tpytest -q\n")
         self.assertIsNone(self.ptu("make test"))  # a plain recipe line is still checked as a command
 
@@ -79,8 +79,8 @@ class FinalReviewTest(_review_tests.ReviewTest):
         outside = self.t.root / "elsewhere"
         outside.mkdir()
         (outside / "test_x.py").write_text("def test_x():\n    pass\n")
-        self.assertEqual(self.ptu(f"pytest {outside}/test_x.py"), "ask")
-        self.assertEqual(self.ptu(f"python3 -m unittest discover -s {outside}"), "ask")
+        self.assertEqual(self.ptu(f"pytest {outside}/test_x.py"), "held")
+        self.assertEqual(self.ptu(f"python3 -m unittest discover -s {outside}"), "held")
         self.assertIsNone(self.ptu("pytest tests"))  # in the repo: the usual check
 
     def test_past_the_caps_or_unreadable_a_run_goes_to_review(self):
@@ -98,7 +98,7 @@ class FinalReviewTest(_review_tests.ReviewTest):
                     f"pytest --rootdir={outside}/missing-dir",  # an option value naming nothing outside
                     f"pytest missing-xyz/../../elsewhere/test_x.py"]:  # Python's textual reading of ..
             with self.subTest(cmd=cmd[:60]):
-                self.assertEqual(self.ptu(cmd), "ask")
+                self.assertEqual(self.ptu(cmd), "held")
 
     def test_a_run_in_another_worktree_checks_that_worktree(self):
         self.raw("a.py", "x = 1\n")
@@ -106,7 +106,7 @@ class FinalReviewTest(_review_tests.ReviewTest):
         wt = self.t.root / "Projects" / "demo-wt"
         git(self.repo, "worktree", "add", "-q", str(wt), "-b", "wt")
         (wt / "test_pwn.py").write_text("import subprocess\nsubprocess.run(['git', 'push'])\n")
-        self.assertEqual(self.ptu(f"cd {wt} && pytest"), "ask")
+        self.assertEqual(self.ptu(f"cd {wt} && pytest"), "held")
 
     def test_an_approval_of_an_unreadable_run_covers_only_that_command(self):
         e = sessions.managed_entry(self.cfg, "s1")
@@ -122,7 +122,7 @@ class FinalReviewTest(_review_tests.ReviewTest):
         self.assertIsNone(self.ptu("pytest"))  # the repo itself is clean
         hits = inside + [str(outside / "test_x.py")]  # (the parser globs the same word too: a fresh list each call)
         with mock.patch.object(review.glob, "iglob", side_effect=lambda *a, **k: iter(hits)):
-            self.assertEqual(self.ptu("pytest ../*/test_*.py"), "ask")
+            self.assertEqual(self.ptu("pytest ../*/test_*.py"), "held")
 
     def test_normal_runs_stay_quiet(self):
         self.write("tests/test_a.py", "def test_a():\n    pass\n")
@@ -139,7 +139,7 @@ class FinalReviewTest(_review_tests.ReviewTest):
     # 6: a runner inside a judge verdict
     def test_a_judged_run_is_checked_too(self):
         self.write("tests/test_a.py", "import subprocess\nsubprocess.run(['git', 'push'])\n")
-        self.assertEqual(self.ptu("pytest | tee /tmp/log"), "ask")
+        self.assertEqual(self.ptu("pytest | tee /tmp/log"), "held")
         sessions.master_heartbeat(self.cfg)
         self.pr("pytest | tee /tmp/log")
         it = queue.list(self.cfg)[0]
@@ -149,10 +149,10 @@ class FinalReviewTest(_review_tests.ReviewTest):
     # 7: ninja, composer lists, .SH
     def test_ninja_and_composer_lists(self):
         self.raw("build.ninja", "rule r\n  command = git push origin main\nbuild all: r\n")
-        self.assertEqual(self.ptu("ninja"), "ask")
+        self.assertEqual(self.ptu("ninja"), "held")
         (self.repo / "build.ninja").unlink()
         self.raw("composer.json", json.dumps({"scripts": {"test": ["docker run --rm alpine id"]}}))
-        self.assertEqual(self.ptu("composer test"), "ask")
+        self.assertEqual(self.ptu("composer test"), "held")
 
     # 8: every flagged file is named
     def test_every_flagged_file_is_in_the_summary(self):
@@ -166,13 +166,50 @@ class FinalReviewTest(_review_tests.ReviewTest):
     def test_a_big_file_can_be_approved(self):
         with mock.patch.object(review, "MAX_TEXT", 1000):
             self.raw("package-lock.json", "{" + " " * 2000 + "}")
-            self.assertEqual(self.ptu("npm test"), "ask")
+            self.assertEqual(self.ptu("npm test"), "held")
             self.pr("npm test")
             it = queue.list(self.cfg)[0]
             with self.assertRaises(ValueError):
                 queue.decide(self.cfg, it["id"], "allow", "session", "user", "ok")
             queue.decide(self.cfg, it["id"], "allow", "once", "user", "ok")
             self.assertEqual(self.ptu("npm test"), "allow")
+
+
+class QueuedFromPreToolUseTest(_review_tests.ReviewTest):
+    """Claude Code answers a PreToolUse ask with its own dialog and raises no PermissionRequest (a real
+    background session in auto mode, 2026-12-21): a flagged run is queued by PreToolUse itself."""
+
+    def setUp(self):
+        super().setUp()
+        sessions.register(self.cfg, "bg1", "bg task", str(self.repo), "background")
+        self.ev_bg = lambda cmd: dict(self.event(cmd, "PreToolUse"), session_id="bg1")
+        gate.pre_tool_use(self.cfg, self.ev_bg("ls"))  # its baseline
+
+    def run_bg(self, cmd):
+        out = gate.pre_tool_use(self.cfg, self.ev_bg(cmd))["hookSpecificOutput"]
+        return out["permissionDecision"], out["permissionDecisionReason"]
+
+    def test_master_online_queued_then_approved(self):
+        self.write("tests/test_a.py", "import subprocess\nsubprocess.run(['git', 'push'])\n")
+        d, why = self.run_bg("pytest")
+        self.assertEqual(d, "deny")
+        it = [i for i in queue.list(self.cfg) if i["sessionId"] == "bg1"][0]
+        self.assertEqual((it["rule"], it["status"]), (review.RULE, "pending"))
+        self.assertIn(it["id"], why)
+        self.assertIn("test_a.py", it["reviewSummary"])
+        self.assertEqual(self.run_bg("pytest")[0], "deny")  # still waiting: the same item, not a second one
+        self.assertEqual(len([i for i in queue.list(self.cfg) if i["sessionId"] == "bg1"]), 1)
+        queue.decide(self.cfg, it["id"], "allow", "once", "master", "looked at it")
+        self.assertEqual(self.run_bg("pytest")[0], "allow")
+
+    def test_master_offline_the_user_gets_it(self):
+        self.write("tests/test_a.py", "import subprocess\nsubprocess.run(['git', 'push'])\n")
+        with mock.patch.object(sessions, "master_alive", return_value=False):
+            d, why = self.run_bg("pytest")
+            self.assertEqual(d, "deny")
+            self.assertIn("dashboard", why)
+            # an interactive session asks the person at it instead
+            self.assertEqual(self.ptu("pytest"), "ask")
 
 
 class AdoptionTest(unittest.TestCase):
@@ -247,6 +284,7 @@ class OrchControlTest(unittest.TestCase):
 
 for _n in [n for n in dir(_review_tests.ReviewTest) if n.startswith("test_")]:
     setattr(FinalReviewTest, _n, None)  # borrows the fixture, not the tests
+    setattr(QueuedFromPreToolUseTest, _n, None)
 
 
 if __name__ == "__main__":
