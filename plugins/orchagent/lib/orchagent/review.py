@@ -483,6 +483,7 @@ def check(cfg, entry, cwd, project=None, branch=None):
 RUN_CODE = re.compile(r"\.(py|pyx|js|mjs|cjs|jsx|ts|tsx|mts|cts|rb|php|go|rs|java|kt|scala|sh|bash|zsh|pl|"
                       r"lua|ex|exs|jl|dart|swift|c|cc|cpp)$", re.I)
 MAX_OUTSIDE_FILES = 2000
+MAX_RUN_SEGMENTS, MAX_RUN_WORDS, MAX_RUN_REPOS, MAX_RUN_OUTSIDE = 32, 64, 3, 10
 
 
 def _digest_tree(path):
@@ -510,21 +511,36 @@ def run_targets(cfg, cwd, command, project=None, branch=None):
     `git -C`) and the code files or folders its arguments name."""
     here = _repo(cwd) if cwd and os.path.isdir(cwd) else None
     repos, outside, unknown = {}, set(), []
-    for seg, d in policy.segment_dirs(command, cwd)[:32]:
+    segs = policy.segment_dirs(command, cwd)
+    if len(segs) > MAX_RUN_SEGMENTS:  # past the caps nothing is skipped: the run goes to review
+        return [], [], [f"{len(segs)} commands in one call (too many to check where each runs)"]
+    for seg, d in segs:
         v = policy.evaluate(cfg, project, "Bash", {"command": seg}, d or cwd, branch)
         if not RUNNER_RULES & ({v.rule} | set(v.allows)):
             continue
         if d is None:
             unknown.append(seg)
             continue
+        words = policy._words(seg) or []
+        if len(words) > MAX_RUN_WORDS:
+            unknown.append(f"{seg[:120]} … ({len(words)} arguments)")
+            continue
         places = [d]
-        for w in (policy._words(seg) or [])[1:64]:
-            w = w.split("=", 1)[1] if w.startswith("-") and "=" in w else w
-            if not w or w.startswith("-"):
-                continue
-            pth = os.path.realpath(os.path.join(d, os.path.expanduser(w)))
-            if os.path.isdir(pth) or (os.path.isfile(pth) and RUN_CODE.search(pth)):
-                places.append(pth)
+        for w in words[1:]:
+            if "$" in w or "`" in w:
+                unknown.append(f"{seg[:120]} (an argument the shell expands: {w[:40]})")
+                break
+            cands = [w]
+            if w.startswith("--"):
+                cands = [w.split("=", 1)[1]] if "=" in w else []
+            elif w.startswith("-"):
+                cands = [w.split("=", 1)[1]] if "=" in w else ([w[2:]] if len(w) > 2 else [])  # -s/tmp
+            for c in cands:
+                if not c:
+                    continue
+                pth = os.path.realpath(os.path.join(d, os.path.expanduser(c)))
+                if os.path.isdir(pth) or (os.path.isfile(pth) and RUN_CODE.search(pth)):
+                    places.append(pth)
         for pl in places:
             base = pl if os.path.isdir(pl) else os.path.dirname(pl)
             r = _repo(base)
@@ -532,7 +548,11 @@ def run_targets(cfg, cwd, command, project=None, branch=None):
                 outside.add(pl)
             elif not here or r[1] != here[1]:
                 repos[r[1]] = base
-    return list(repos.values())[:3], sorted(outside)[:10], unknown
+    if len(repos) > MAX_RUN_REPOS:
+        unknown.append(f"runs in {len(repos)} other repos (more than {MAX_RUN_REPOS} to check)")
+    if len(outside) > MAX_RUN_OUTSIDE:
+        unknown.append(f"runs code in {len(outside)} places outside any repo")
+    return list(repos.values())[:MAX_RUN_REPOS], sorted(outside)[:MAX_RUN_OUTSIDE], unknown
 
 
 def check_run(cfg, entry, cwd, command, project=None, branch=None):

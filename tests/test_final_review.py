@@ -83,6 +83,17 @@ class FinalReviewTest(_review_tests.ReviewTest):
         self.assertEqual(self.ptu(f"python3 -m unittest discover -s {outside}"), "ask")
         self.assertIsNone(self.ptu("pytest tests"))  # in the repo: the usual check
 
+    def test_past_the_caps_or_unreadable_a_run_goes_to_review(self):
+        outside = self.t.root / "elsewhere"
+        outside.mkdir()
+        (outside / "test_x.py").write_text("def test_x():\n    pass\n")
+        for cmd in [f"python3 -m unittest discover -s{outside}",  # an attached short-option value
+                    "ls; " * 40 + f"pytest {outside}",  # more segments than are checked
+                    "pytest " + "tests " * 70 + str(outside),  # more arguments than are checked
+                    "pytest $DIR", "pytest `cat dirs`"]:
+            with self.subTest(cmd=cmd[:60]):
+                self.assertEqual(self.ptu(cmd), "ask")
+
     def test_a_run_in_another_worktree_checks_that_worktree(self):
         self.raw("a.py", "x = 1\n")
         _commit(self.repo)
