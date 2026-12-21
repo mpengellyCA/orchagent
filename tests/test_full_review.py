@@ -71,6 +71,11 @@ class FullReviewPolicyTest(unittest.TestCase):
             self.assertEqual(self.rule("cat 'a$b'"), "floor:secrets")
             self.assertEqual(self.rule("cat 'c*d'"), "floor:secrets")
             self.assertEqual(self.rule("cat c?d"), "floor:secrets")
+        # a file named like the word doesn't hide what the shell expands it to
+        (self.repo / "~" / ".a?s").mkdir(parents=True)
+        (self.repo / "~" / ".a?s" / "credentials").write_text("decoy")
+        with mock.patch.object(Path, "home", return_value=fake), mock.patch.dict(os.environ, {"HOME": str(fake)}):
+            self.assertEqual(self.rule("cat ~/.a?s/credentials"), "floor:secrets")
 
 
 class FullReviewGateTest(unittest.TestCase):

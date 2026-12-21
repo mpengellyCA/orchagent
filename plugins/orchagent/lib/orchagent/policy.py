@@ -1272,8 +1272,17 @@ def _literal(p):
 
 
 def _expand1(w, cwd):
+    """The word as the shell will expand it and, when a file by this exact name exists (`cat 'a$b'`), that file
+    too: the floors see every reading, never one in place of another."""
+    out = _expand1_shell(w, cwd)
     if len(w) < 4096 and (os.path.isabs(w) or cwd) and os.path.lexists(os.path.join(cwd or "/", w)):
-        return _literal(os.path.join(cwd or "/", w))  # a file by this exact name, whatever characters it holds
+        lit = _literal(os.path.join(cwd or "/", w))
+        if lit not in out.split(" "):
+            out += " " + lit
+    return out
+
+
+def _expand1_shell(w, cwd):
     m = re.match(r"(-[\w-]*=|@)(.+)", w)
     if m:  # --to-file=../x, --file=~/y, @file: the value is a path too
         return w + " " + _expand1(m.group(2), cwd)
