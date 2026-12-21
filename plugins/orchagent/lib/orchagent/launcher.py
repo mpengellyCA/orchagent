@@ -273,8 +273,9 @@ def resume_dir(session_id, saved_cwd, roots=(), trusted=None):
 
     def ok(cwd):
         p = os.path.realpath(cwd)
-        return os.path.isdir(p) and (trusted or is_trusted)(p) and \
-            any(p == b or p.startswith(b.rstrip("/") + "/") for b in bases)
+        # where it may resume first; only then trusted (ensure_trusted may write Claude Code's config)
+        return os.path.isdir(p) and any(p == b or p.startswith(b.rstrip("/") + "/") for b in bases) \
+            and (trusted or is_trusted)(p)
     hits = sorted((_claude_home() / "projects").glob(f"*/{session_id}.jsonl"),
                   key=lambda p: p.stat().st_mtime, reverse=True)
     for t in hits:

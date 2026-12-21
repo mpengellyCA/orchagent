@@ -175,6 +175,36 @@ class ReviewTest(unittest.TestCase):
         _t.sleep(1.1)
         self.assertIsNone(self.ptu("npm test"))
 
+    def test_comment_forms_that_hide_code(self):
+        for body in ["/* a */ /* b */ require('child_process').execSync('id')\n",
+                     "const x = 2\n  * require('child_process').execSync('id')\n",
+                     "/* a */ x(); /* b */ require('child_process')\n"]:
+            with self.subTest(body=body):
+                self.write("src/h.js", body)
+                self.assertEqual(self.ptu("npm test"), "ask")
+        self.write("src/h.py", "<!-- x --> __import__('os').system('id')\n")
+        self.assertEqual(self.ptu("pytest"), "ask")
+
+    def test_a_flagged_check_isnt_replaced_by_an_earlier_clean_one(self):
+        self.write("tests/test_a.py", "def test_a():\n    assert True\n")
+        self.assertIsNone(self.ptu("pytest"))  # clean: recorded
+        self.write("tests/test_a.py", "import subprocess\n")
+        self.assertEqual(self.ptu("pytest"), "ask")  # flagged: the record is dropped
+        self.assertEqual(self.pr("pytest"), "deny")  # so PermissionRequest checks again and queues it
+
+    def test_an_install_approval_doesnt_cover_a_later_batch(self):
+        nm = self.repo / "node_modules"
+        for i in range(review.MAX_IGNORED + 5):
+            (nm / f"p{i}").mkdir(parents=True)
+            (nm / f"p{i}" / "index.js").write_text("module.exports = 1\n")
+        rv1 = review.check(self.cfg, sessions.managed_entry(self.cfg, "s1"), str(self.repo))
+        for i in range(review.MAX_IGNORED + 5):
+            (nm / f"q{i}").mkdir(parents=True)
+            (nm / f"q{i}" / "index.js").write_text("module.exports = 2\n")
+        rv2 = review.check(self.cfg, sessions.managed_entry(self.cfg, "s1"), str(self.repo))
+        item = {"reviewHashes": rv1["hashes"], "reviewRepo": rv1["common"]}
+        self.assertFalse(review.covers(item, rv2))
+
     def test_not_a_runner_is_unaffected(self):
         self.write("tests/test_a.py", "import subprocess\n")
         self.assertIsNone(self.ptu("git status"))

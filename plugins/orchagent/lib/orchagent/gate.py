@@ -165,7 +165,8 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
     if v.category == "deny":
         return _pr_out("deny", f"orchAgent policy never allows this ({v.rule}). Find another way.")
     extra = {}
-    if v.category == "allow" and v.rule in review.RUNNER_RULES and not review.just_checked(cfg, sid, fp):
+    if v.category == "allow" and v.rule in review.RUNNER_RULES and \
+            not review.just_checked(cfg, sid, fp, event.get("tool_use_id")):
         rv = review.check(cfg, entry, cwd, project, branch)
         if rv:  # it would run code the session changed that didn't pass the guards: the master decides
             extra = {"review": rv["report"], "reviewSummary": review.summary(rv), "reviewHashes": rv["hashes"],
@@ -311,8 +312,9 @@ def pre_tool_use(cfg, event):
     if v.category == "allow" and v.rule in review.RUNNER_RULES:
         rv = review.check(cfg, entry, cwd, project, branch)
         if not rv:
-            review.started(cfg, sid, cwd, fp)
+            review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
             return None
+        review.forget_run(cfg, sid)  # an earlier clean check must not stand in for this one
         # only an approval of exactly this code (the files may have changed after it was given)
         hit = _claim_decision(cfg, sid, entry, fp,
                               accept=lambda h: h.get("rule") == review.RULE and review.covers(h, rv))
@@ -320,7 +322,7 @@ def pre_tool_use(cfg, event):
             d = hit["decision"]
             if d["behavior"] == "allow":
                 review.accept(cfg, hit)
-                review.started(cfg, sid, cwd, fp)
+                review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
                 return _ptu_out("allow", f"orchAgent: request {hit['id']} approved by {d.get('by')}")
             return _ptu_out("deny", f"orchAgent: request {hit['id']} was denied: {d.get('reason') or ''}")
         # an ask makes Claude Code raise a PermissionRequest (in every mode), where the gate queues it for the

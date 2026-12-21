@@ -88,6 +88,14 @@ class ResumeDirTest(unittest.TestCase):
             out, start, _ = self.wake()
         start.assert_not_called()
 
+    def test_trust_is_asked_only_for_a_folder_that_qualifies(self):
+        outside = self.t.root / "elsewhere"
+        outside.mkdir()
+        self.transcript(outside)
+        asked = []
+        launcher.resume_dir("s-1", self.repo, [], trusted=lambda p: asked.append(p) or True)
+        self.assertNotIn(os.path.realpath(outside), asked)
+
     def test_odd_session_ids_are_not_globbed(self):
         self.assertIsNone(launcher.resume_dir("../*", self.repo))
         self.assertIsNone(launcher.resume_dir("", self.repo))

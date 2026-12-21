@@ -85,21 +85,33 @@ _HASH_LANGS = re.compile(r"\.(py|pyi|sh|bash|zsh|rb|pl|pm|ya?ml|toml|cfg|ini|php
                          r"(^|/)(Makefile|GNUmakefile|makefile|Justfile|justfile|Dockerfile|Gemfile|Rakefile)$", re.I)
 
 
+_MARKUP = re.compile(r"\.(html?|xml|xhtml|svg|md|markdown|vue|svelte|xsl|plist)$|phpunit\.xml", re.I)
+
+
+def _strip_leading(t, open_, close):
+    """Remove comments that open the line, one at a time from the left: `/* a */ code()` keeps `code()`."""
+    while t.startswith(open_):
+        end = t.find(close, len(open_))
+        if end < 0:
+            return ""  # the comment runs past this line
+        t = t[end + len(close):].lstrip()
+    return t
+
+
 def _code_part(path, line):
-    """The part of a line that isn't comment text ("" when it is all comment)."""
+    """The line without the comments that open it ("" when it is all comment). Lines inside a block comment
+    (` * text`) are scanned as they are: a diff hunk doesn't show whether a comment is open, and `* x` can be
+    code."""
     t = line.strip()
     if _SLASH_LANGS.search(path):
+        t = _strip_leading(t, "/*", "*/")
         if t.startswith("//"):
             return ""
-        if t.startswith(("/*", "*")) and not t.startswith("**"):
-            end = t.rfind("*/")
-            return t[end + 2:] if end >= 0 else ""  # still inside the comment, or code after its end
     if _HASH_LANGS.search(path) and t.startswith("#") and not t.startswith(("#!", "#[")):
         return ""
-    if t.startswith("<!--"):
-        end = t.rfind("-->")
-        return t[end + 3:] if end >= 0 else ""
-    return line
+    if _MARKUP.search(path):
+        t = _strip_leading(t, "<!--", "-->")
+    return t
 _STR = re.compile(r'"((?:[^"\\\n]|\\.){1,2000})"|\'((?:[^\'\\\n]|\\.){1,2000})\'|`([^`\n]{1,2000})`')
 
 
@@ -285,7 +297,15 @@ def check(cfg, entry, cwd, project=None, branch=None):
         if len(outside) > MAX_IGNORED:
             flag(outside[0], f"{len(outside)} files changed outside git's view (an install?), e.g. "
                              + ", ".join(outside[:3]))
-            hashes["@seen"] = None
+            # an approval covers exactly these files as they are (not a later batch)
+            dig = hashlib.sha1()
+            for o in outside:
+                try:
+                    st = os.stat(os.path.join(top, o))
+                    dig.update(f"{o}\0{st.st_ctime_ns}\0{st.st_size}\n".encode("utf-8", "surrogateescape"))
+                except OSError:
+                    dig.update(f"{o}\0gone\n".encode("utf-8", "surrogateescape"))
+            hashes["@outside"] = dig.hexdigest()
         else:
             names |= set(outside)
         for n in sorted(names):
@@ -394,19 +414,26 @@ def check(cfg, entry, cwd, project=None, branch=None):
     return {"report": report[:40], "flagged": len(report), "hashes": hashes, "common": common, "at": started}
 
 
-def started(cfg, sid, cwd, fp):
+def started(cfg, sid, cwd, fp, call_id=None):
     """A run the gate let through is starting: when it ends (PostToolUse), what it wrote (bytecode caches, build
     outputs, an install's packages) came from checked code and counts as seen."""
     r = _repo(cwd) if cwd and os.path.isdir(cwd) else None
     if r:
-        sessions.live_update(cfg, sid, runner={"fp": fp, "common": r[0], "at": time.time()})
+        sessions.live_update(cfg, sid, runner={"fp": fp, "common": r[0], "at": time.time(), "call": call_id})
 
 
-def just_checked(cfg, sid, fp, ttl=10):
-    """PreToolUse checked this same call clean a moment ago (PermissionRequest follows it): don't walk the
-    repo twice."""
+def forget_run(cfg, sid):
+    """A check of this session was flagged: no earlier clean check may stand in for a new one."""
+    sessions.live_update(cfg, sid, runner={})
+
+
+def just_checked(cfg, sid, fp, call_id=None, ttl=10):
+    """PreToolUse checked this very call clean a moment ago (PermissionRequest follows it): don't walk the repo
+    twice. The same tool call (by its id, when both hooks get one) and within a few seconds."""
     run = sessions.live_get(cfg, sid).get("runner") or {}
-    return run.get("fp") == fp and 0 <= time.time() - float(run.get("at") or 0) < ttl
+    if run.get("fp") != fp or not 0 <= time.time() - float(run.get("at") or 0) < ttl:
+        return False
+    return not (call_id or run.get("call")) or call_id == run.get("call")
 
 
 def finished(cfg, sid, entry, fp):
@@ -420,6 +447,8 @@ def finished(cfg, sid, entry, fp):
 def accept(cfg, item):
     """The master or the user approved a run for these files' contents: remember them as reviewed."""
     hashes = {k: v for k, v in (item.get("reviewHashes") or {}).items() if v and not k.startswith("@")}
+    if any(v is None for v in (item.get("reviewHashes") or {}).values()):
+        hashes = {}  # something couldn't be fingerprinted (too large): nothing is remembered as reviewed
     common = item.get("reviewRepo")
     entry = sessions.managed_entry(cfg, item.get("sessionId"))
     if common and entry and (hashes or item.get("reviewAt")):
@@ -433,7 +462,7 @@ def covers(item, rv):
     if rv is None:
         return True
     approved = item.get("reviewHashes") or {}
-    return item.get("reviewRepo") == rv["common"] and all(k in approved and approved[k] == v
+    return item.get("reviewRepo") == rv["common"] and all(v is not None and approved.get(k) == v
                                                            for k, v in rv["hashes"].items())
 
 
