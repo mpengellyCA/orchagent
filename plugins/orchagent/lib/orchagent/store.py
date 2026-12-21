@@ -3,8 +3,29 @@ import datetime as dt
 import fcntl
 import json
 import os
+import threading
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
+
+
+def tmp_for(path) -> Path:
+    """A temp file next to `path`, unique per process, thread and call: two writers never share one."""
+    path = Path(path)
+    return path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+
+
+def replace_json(path, obj, indent=1):
+    """Write JSON atomically (readers see the old file or the new one, never half of one)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tmp_for(path)
+    try:
+        tmp.write_text(json.dumps(obj, indent=indent, ensure_ascii=False))
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def now() -> str:
@@ -32,9 +53,7 @@ def locked(path, default, write=True):
             obj = default
         yield obj
         if write:
-            tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(obj, indent=1, ensure_ascii=False))
-            tmp.replace(path)
+            replace_json(path, obj)
 
 
 def read(path, default):
@@ -46,8 +65,4 @@ def read(path, default):
 
 
 def write(path, obj):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(obj, indent=1, ensure_ascii=False))
-    tmp.replace(path)
+    replace_json(path, obj)

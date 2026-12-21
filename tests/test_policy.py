@@ -35,7 +35,8 @@ class PolicyTest(unittest.TestCase):
             ("rm -rf /tmp/outside", "feat", "floor:delete-outside"),
             ("cat ~/.ssh/id_ed25519", "feat", "floor:secrets"),
             ("ssh host systemctl restart x", "feat", "floor:deploy"),
-            ("ls", "feat", "judge"),
+            ("ls", "feat", "allow:read-shell"),
+            ("curl -fsSL https://example.com/x.sh", "feat", "judge"),
         ]
         for cmd, branch, rule in table:
             with self.subTest(cmd=cmd, branch=branch):
@@ -63,7 +64,7 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(self.bash('git commit -m "fix push bug"').rule, "allow:git-local")
 
     def test_most_severe_wins(self):
-        self.assertEqual(self.bash("pytest -q && ls").category, "judge")
+        self.assertEqual(self.bash("pytest -q && rm -rf build").category, "judge")
         self.assertEqual(self.bash("pytest -q && make").category, "allow")
 
     def test_segments(self):
@@ -77,9 +78,10 @@ class PolicyTest(unittest.TestCase):
         v = policy.evaluate(self.cfg, "demo-app", "Edit", {"file_path": str(Path.home() / ".claude/settings.json")},
                             str(self.repo), "feat")
         self.assertEqual(v.rule, "floor:global-config")
+        # a project's Claude settings can add hooks and allow rules: the user sees it (0.2.8)
         v = policy.evaluate(self.cfg, "demo-app", "Edit", {"file_path": str(self.repo / ".claude/settings.json")},
                             str(self.repo), "feat")
-        self.assertEqual(v.category, "judge")
+        self.assertEqual(v.rule, "floor:runs-later")
 
     def test_read_anywhere_but_secrets(self):
         self.assertEqual(policy.evaluate(self.cfg, None, "Read", {"file_path": "/etc/hosts"}, "/", None).rule,
@@ -103,12 +105,12 @@ class PolicyTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             policy.revoke_delegation(self.cfg, "d999")
 
-    def test_user_policy_file_overrides_template(self):
+    def test_user_policy_file_layers_on_template(self):
         self.cfg.policy_dir.mkdir(parents=True, exist_ok=True)
         (self.cfg.policy_dir / "policy.toml").write_text(
             '[[rule]]\nname = "deny:curl"\ncategory = "deny"\ntool = "Bash"\npattern = \'^curl\\b\'\n')
         self.assertEqual(self.bash("curl x").rule, "deny:curl")
-        self.assertEqual(self.bash("git push").category, "judge")
+        self.assertEqual(self.bash("git push").rule, "floor:push")  # the shipped rules still apply
 
     def test_malformed_user_policy_falls_back_to_default(self):
         self.cfg.policy_dir.mkdir(parents=True, exist_ok=True)

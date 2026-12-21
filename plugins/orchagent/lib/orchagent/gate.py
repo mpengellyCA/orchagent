@@ -4,14 +4,19 @@ permission_request() handles the PermissionRequest hook; pre_tool_use() enforces
 permission mode. Both return the full hook output object, or None for "print nothing" (the normal flow).
 """
 import os
+import re
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 from . import judge as judge_mod
-from . import mailbox, policy, queue, sessions, store
+from . import mailbox, policy, queue, review, sessions, store
 
 POLL = 0.5
+PR_BUDGET = 80.0  # seconds: the PermissionRequest hook is killed at 90, and a killed gate can't clean up
+# verdicts that mean "the check didn't finish": PreToolUse must not let these through unchecked
+UNFINISHED = ("judge:too-slow", "judge:error", "judge:too-many-globs", "judge:nul")
 QUEUED = ("orchAgent is reviewing this as request {id} ({rule}). Don't wait. Carry on with other work or try "
           "an alternative approach. You'll get an `[orchAgent]` message when it's decided; then retry the same call.")
 
@@ -35,10 +40,14 @@ def queued_message(item, cfg=None):
 
 
 def _branch(cwd):
-    """The current branch (also on a repo with no commits yet), else None."""
+    """The current branch (also on a repo with no commits yet), else None. At most 2 s in all."""
+    end = time.monotonic() + 2
     for args in (["symbolic-ref", "--short", "-q", "HEAD"], ["rev-parse", "--abbrev-ref", "HEAD"]):
         try:
-            r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=2)
+            if end - time.monotonic() <= 0.05:
+                return None
+            r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
+                               timeout=end - time.monotonic())
             if r.returncode == 0 and r.stdout.strip():
                 return r.stdout.strip()
         except Exception:
@@ -47,8 +56,11 @@ def _branch(cwd):
 
 
 def _exact_rule(tool, tool_input):
+    """The Claude Code rule for a session grant, or None. In rule syntax `*` is a wildcard: a command holding one
+    would allow far more than was approved, so it gets no rule (each run comes back here instead)."""
     if tool == "Bash":
-        return tool_input.get("command", "")
+        c = tool_input.get("command", "")
+        return None if "*" in c else c
     for k in policy.FILE_KEYS:
         if tool_input.get(k):
             return tool_input[k]
@@ -70,12 +82,29 @@ def _ptu_out(decision, reason):
                                    "permissionDecisionReason": reason}}
 
 
+def _review_current(cfg, item):
+    """For an approval of changed code: does it cover the code as it is now? (It may have changed since.)"""
+    if item.get("rule") != review.RULE:
+        return True
+    entry = sessions.managed_entry(cfg, item.get("sessionId"))
+    return review.covers(item, review.check_run(cfg, entry, item.get("cwd"), (item.get("input") or {}).get(
+        "command") or "", item.get("project"), item.get("branch")))
+
+
+CHANGED_AGAIN = ("orchAgent: request {id} approved the changed code as it was then, and it has changed since. "
+                 "Retry the same call: the new code is checked (and goes to review if it's flagged).")
+
+
 def _decision_out(cfg, item, claimed=False):
     """Hook output for a decided item; consumes a `once` decision (unless the caller already claimed it)."""
     d = item["decision"]
     if d.get("scope") == "once" and not claimed:
         queue.consume(cfg, item["id"])
     if d["behavior"] == "allow":
+        if item.get("rule") == review.RULE:
+            if not _review_current(cfg, item):
+                return _pr_out("deny", CHANGED_AGAIN.format(id=item["id"]))
+            review.accept(cfg, item)  # the approved files' contents count as reviewed
         updated = None
         if d.get("scope") == "session":
             rc = _exact_rule(item.get("tool", ""), item.get("input") or {})
@@ -87,7 +116,21 @@ def _decision_out(cfg, item, claimed=False):
                            "Try an alternative approach.")
 
 
-def _claim_decision(cfg, sid, entry, fp, accept=None):
+def _review_extra(rv, v):
+    """The queue item fields for a run whose changed code was flagged."""
+    return {"review": rv["report"], "reviewSummary": review.summary(rv), "reviewHashes": rv["hashes"],
+            "reviewRepo": rv["common"], "reviewAt": rv["at"],
+            "runnerRule": next(iter(sorted(review.RUNNER_RULES & ({v.rule} | set(v.allows)))), v.rule)}
+
+
+REVIEW_OFFLINE = ("orchAgent: this runs code the session changed that needs review ({summary}), and the master is "
+                  "offline. It is queued as request {id} for {user} on the dashboard. Don't work around it; continue "
+                  "with other work and retry this exact call later.")
+UNCHECKED_BG = ("orchAgent couldn't check this call ({why}). Nothing ran. Retry it in a moment; if it keeps "
+                "happening, split it into simpler commands.")
+
+
+def _claim_decision(cfg, sid, entry, fp, accept=None, by=None, call=None):
     """The decision this retry may use, claimed atomically so a `once` grant serves exactly one call. Grants
     filed under the session's earlier ids count: a woken background session comes back under a new id."""
     lineage = sessions.lineage(entry) - {sid}
@@ -95,7 +138,7 @@ def _claim_decision(cfg, sid, entry, fp, accept=None):
         hit = queue.find_decision(cfg, sid, fp, lineage)
         if not hit or (accept and not accept(hit)):
             return None
-        if queue.claim(cfg, hit["id"]):
+        if queue.claim(cfg, hit["id"], by=by, call=call):
             return hit
     return None
 
@@ -126,9 +169,11 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
         return None
     sid, entry, cwd, tool, inp, project = ctx
     fp = queue.fingerprint(tool, inp)
+    started = clock()
 
     # 1. retry fast path
-    hit = _claim_decision(cfg, sid, entry, fp)
+    hit = _claim_decision(cfg, sid, entry, fp) or \
+        queue.claim_follow_up(cfg, sid, fp, sessions.lineage(entry) - {sid}, call=event.get("tool_use_id"))
     if hit:
         return _decision_out(cfg, hit, claimed=True)
 
@@ -137,22 +182,34 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
     v = policy.evaluate(cfg, project, tool, inp, cwd, branch)
     if v.category == "deny":
         return _pr_out("deny", f"orchAgent policy never allows this ({v.rule}). Find another way.")
+    extra = {}
+    if review.runs_code(v) and \
+            not review.just_checked(cfg, sid, fp, event.get("tool_use_id")):
+        rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch)
+        if rv:  # it would run code the session changed that didn't pass the guards: the master decides
+            extra = _review_extra(rv, v)
+            v = policy.Verdict("judge", review.RULE)
     if v.category == "allow":
         queue._log(cfg, "policy_allow", sessionId=sid, project=project, tool=tool, rule=v.rule, by="policy")
         return _pr_out("allow")
 
     # 3. presence: the user is at this session, so judge items get the normal prompt
     if v.category == "judge":
-        last = store.parse_ts(sessions.live_get(cfg, sid).get("lastPromptAt"))
-        if last and time.time() - last < cfg.presence_seconds:
+        live = sessions.live_get(cfg, sid)
+        last = store.parse_ts(live.get("lastPromptAt"))
+        # only in a turn the user started: a turn the master relayed isn't the user at the keyboard
+        if last and time.time() - last < cfg.presence_seconds and live.get("turnBy") != "orch":
             sessions.live_update(cfg, sid, needs=f"permission prompt shown to the user: {tool}",
                                  needsAt=store.now())
             return None
 
     # 4. queue it (one open item per fingerprint)
-    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry)) or queue.create(
-        cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch, fingerprint=fp,
-        category=v.category, rule=v.rule)
+    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry))
+    if item and extra and item.get("reviewHashes") != extra["reviewHashes"] and \
+            not queue.update_open(cfg, item["id"], extra):  # the code changed since it was queued
+        item = None  # decided meanwhile: that decision was on the code as it was; this is a new request
+    item = item or queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch,
+                                fingerprint=fp, category=v.category, rule=v.rule, **extra)
 
     if v.category == "floor":  # needs the user: never held
         if item.get("status") != "escalated":
@@ -164,7 +221,7 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
 
     # 5. hold. If the human answers the dialog meanwhile, Claude Code kills this process (spike, spec §11):
     # the SIGTERM handler marks the item answered_locally; a SIGKILL is caught later by sweep_dead_gates.
-    return _hold(cfg, item, entry, clock, sleep, judge, interactive)
+    return _hold(cfg, item, entry, clock, sleep, judge, interactive, started)
 
 
 def _on_term(cfg, item_id):
@@ -174,7 +231,7 @@ def _on_term(cfg, item_id):
     return handler
 
 
-def _hold(cfg, item, entry, clock, sleep, judge, interactive):
+def _hold(cfg, item, entry, clock, sleep, judge, interactive, started=None):
     queue._update(cfg, item["id"], lambda it: it.__setitem__("gatePid", os.getpid()))
     old = {}
     for sig in (signal.SIGTERM, signal.SIGHUP):
@@ -184,7 +241,8 @@ def _hold(cfg, item, entry, clock, sleep, judge, interactive):
             pass
     track = {"delivered": False, "killed": False}
     try:
-        return _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track)
+        return _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track,
+                          clock() if started is None else started)
     except GateKilled:
         track["killed"] = True
         for sig in old:
@@ -215,11 +273,11 @@ def _notify_late_decision(cfg, item_id):
         pass
 
 
-def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track):
+def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, started):
     if interactive is None:
         interactive = is_interactive(entry)
     hold = cfg.interactive_hold_seconds if interactive else cfg.hold_seconds
-    deadline = clock() + hold
+    deadline = min(clock() + hold, started + PR_BUDGET - 10)
     alive = sessions.master_alive(cfg)
     while alive and clock() < deadline:
         sleep(POLL)
@@ -238,7 +296,12 @@ def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track):
 
     # 6. master offline: the judge, then the human prompt
     if not alive:
-        if judge(cfg, cur) == "allow":
+        left = started + PR_BUDGET - clock()
+        if left < 8 or cur.get("rule") == review.RULE:
+            # no time for the judge before the hook is killed (or changed code: not for a one-line judge)
+            queue.mark_prompted(cfg, cur["id"])
+            return None
+        if judge(cfg, cur, timeout=min(40, left - 5)) == "allow":
             decided = queue.decide(cfg, cur["id"], "allow", "once", "judge", "offline judge: routine")
             track["delivered"] = True
             return _decision_out(cfg, decided)
@@ -249,19 +312,116 @@ def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track):
     return _pr_out("deny", queued_message(cur, cfg))
 
 
+SCANNER = Path(__file__).resolve().parents[2] / "server" / "scanner.py"
+INBOX_READ_RULES = {"allow:git-read", "allow:git-inspect", "allow:read-shell", "allow:read", "allow:nav",
+                    "allow:sed-read", "allow:xargs-read"}
+_BRANCH_LIST = re.compile(r"git\s+(branch(\s+(-[arv]+|-vv|--(list|all|remotes|verbose|show-current|"
+                          r"sort=\S+|format=\S+)|--(merged|no-merged|contains)(\s+[^-\s;&|<>`$]\S*)?))*"
+                          r"|stash\s+list)\s*")
+INBOX_RO = ("orchAgent: the inbox agent is read-only and this {what}. If the request needs it, propose a plan "
+            "and end with STATUS: needs_approval.")
+
+
+def _inbox_read_only(cfg, tool, inp, cwd):
+    """Why the read-only inbox agent may not make this call, or None. Its allowed-tools list is by prefix
+    (`Bash(git log:*)` also allows `git log --output=…`), so the gate checks what it actually runs."""
+    if tool == "Bash":
+        cmd = str(inp.get("command") or "").strip()
+        if cmd == f"python3 {SCANNER}" or (not re.search(r"[;&|<>`$()\\'\"\n{}*?\[\]~!#]", cmd)
+                                           and _BRANCH_LIST.fullmatch(cmd)):
+            return None  # (no shell syntax at all: `--format=$(id)` would run id)
+        v = policy.evaluate(cfg, None, "Bash", inp, cwd, None)
+        if v.category != "allow" or not ({v.rule} | set(v.allows)) <= INBOX_READ_RULES:
+            return f"isn't a read-only command ({v.rule})"
+        # it runs in the state folder, which the policy counts as its "repo": no file output at all
+        for seg in policy.segments(cmd) or [cmd]:
+            text = seg if isinstance(seg, str) else str(seg)
+            if any(t not in ("/dev/null", "/dev/stdout", "/dev/stderr") for t in policy._redirect_targets(text)):
+                return "writes a file (a redirection)"
+            words = policy._words(text) or []
+            if words and os.path.basename(words[0]) in ("tee", "sponge", "dd", "cp", "mv", "install", "ln",
+                                                        "touch", "mkdir", "rm", "truncate"):
+                return f"writes files ({words[0]})"
+        return None
+    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        p = next((inp.get(k) for k in policy.FILE_KEYS if isinstance(inp.get(k), str)), "")
+        real = os.path.realpath(os.path.join(cwd or "/", os.path.expanduser(p)))
+        d = os.path.realpath(str(cfg.state_dir))
+        if real in (os.path.join(d, "insights.json"), os.path.join(d, "projects.overrides.json")) or \
+                real.startswith(os.path.join(d, "reports") + "/"):
+            return None
+        return "writes outside insights.json, reports/ and projects.overrides.json"
+    v = policy.evaluate(cfg, None, tool, inp, cwd, None)
+    if v.category in ("floor", "deny"):
+        return f"reaches something protected ({v.rule})"
+    return None
+
+
 def pre_tool_use(cfg, event):
     """Hard floor in every permission mode: floor calls without a decision are queued and denied."""
     ctx = _context(cfg, event)
     if not ctx:
         return None
     sid, entry, cwd, tool, inp, project = ctx
-    v = policy.evaluate(cfg, project, tool, inp, cwd, _branch(cwd) if tool == "Bash" else None)
+    if entry.get("kind") == "inbox" and entry.get("mode") != "approved":
+        why = _inbox_read_only(cfg, tool, inp, cwd)
+        return _ptu_out("deny", INBOX_RO.format(what=why)) if why else None
+    try:
+        review.note(cfg, sid, entry, cwd, tool, inp)
+    except Exception:
+        pass  # bookkeeping: a later check takes its own baseline
+    branch = _branch(cwd) if tool == "Bash" else None
+    v = policy.evaluate(cfg, project, tool, inp, cwd, branch)
+    fp = queue.fingerprint(tool, inp)
+    if v.rule in UNFINISHED:
+        # the floor check didn't finish: never let it through unchecked. Claude Code answers a PreToolUse ask
+        # with its own dialog (no PermissionRequest follows), which only helps where someone sits at it
+        if is_interactive(entry):
+            return _ptu_out("ask", f"orchAgent couldn't check this call ({v.rule})")
+        return _ptu_out("deny", UNCHECKED_BG.format(why=v.rule))
+    if review.runs_code(v):
+        rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch)
+        if not rv:
+            if review.runner_only(v):
+                review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
+            return None
+        review.forget_run(cfg, sid)  # an earlier clean check must not stand in for this one
+        # only an approval of exactly this code (the files may have changed after it was given)
+        hit = _claim_decision(cfg, sid, entry, fp,
+                              accept=lambda h: h.get("rule") == review.RULE and review.covers(h, rv),
+                              by="pre_tool_use", call=event.get("tool_use_id"))
+        if hit:
+            d = hit["decision"]
+            if d["behavior"] == "allow":
+                review.accept(cfg, hit)
+                if review.runner_only(policy.Verdict("allow", v.rule, v.allows)):
+                    review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
+                return _ptu_out("allow", f"orchAgent: request {hit['id']} approved by {d.get('by')}")
+            return _ptu_out("deny", f"orchAgent: request {hit['id']} was denied: {d.get('reason') or ''}")
+        # queued here, as a floor request is: Claude Code answers a PreToolUse ask with its own dialog and no
+        # PermissionRequest (seen in auto mode, 2026-12-21), so asking would leave a background session
+        # waiting on a prompt nobody sees and the master never told
+        extra = _review_extra(rv, v)
+        item = queue.find_open(cfg, sid, fp, sessions.lineage(entry))
+        if item and item.get("reviewHashes") != extra["reviewHashes"] and \
+                not queue.update_open(cfg, item["id"], extra):  # the code changed since it was queued
+            item = None  # decided meanwhile: that decision was on the code as it was; this is a new request
+        item = item or queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd,
+                                    branch=branch, fingerprint=fp, category="judge", rule=review.RULE, **extra)
+        if sessions.master_alive(cfg):
+            return _ptu_out("deny", queued_message(item, cfg))
+        if is_interactive(entry):
+            queue.mark_prompted(cfg, item["id"], "master offline: asked in the session")
+            return _ptu_out("ask", f"orchAgent: this runs code the session changed that needs review "
+                                   f"({review.summary(rv)})")
+        return _ptu_out("deny", REVIEW_OFFLINE.format(summary=review.summary(rv), id=item["id"],
+                                                      user=cfg.user_name))
     if v.category != "floor":
         return None
-    fp = queue.fingerprint(tool, inp)
-    # a master/judge approval of a non-floor request never unlocks a floor call
-    hit = _claim_decision(cfg, sid, entry, fp, accept=lambda h: h.get("category") == "floor"
-                          or (h.get("decision") or {}).get("by") == "user")
+    # only an approval given for a floor request unlocks a floor call: not a master/judge approval, and not a
+    # user's approval of the same command when it wasn't a floor (the branch or a symlink changed since)
+    hit = _claim_decision(cfg, sid, entry, fp, accept=lambda h: h.get("category") == "floor",
+                          by="pre_tool_use", call=event.get("tool_use_id"))
     if hit:
         d = hit["decision"]
         if d["behavior"] == "allow":

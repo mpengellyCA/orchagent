@@ -139,7 +139,8 @@ def cmd_join(cfg, a):
     mode = sessions.live_get(cfg, sid).get("permissionMode")
     if mode in ("auto", "bypassPermissions", "dontAsk"):
         print(f"Permission mode: {mode}. The master can't approve prompts in this mode (auto's classifier "
-              f"ignores relayed approval). Tell {cfg.user_name} in one line; the master will switch it to default.")
+              f"ignores relayed approval). Tell {cfg.user_name} in one line; the master will switch it to "
+              f"acceptEdits.")
 
 
 def cmd_leave(cfg, a):
@@ -221,6 +222,9 @@ def cmd_pending(cfg, a):
         what = " ".join(_what(it).split())[:100]
         print(f"{it['id']:<6} {it['status']:<9} {_age(it.get('createdAt')):>4}  {it.get('project') or '-'}  "
               f"[{it.get('rule') or it.get('type')}]  {what}")
+        for r in it.get("review") or []:  # what the changed-code scan flagged, for the master to read
+            where = f"{r.get('file')}:{r['line']}" if r.get("line") else r.get("file")
+            print(f"         {where}  {r.get('why')}  | {' '.join(str(r.get('text') or '').split())[:90]}")
 
 
 def _git(cwd, *args):
@@ -303,6 +307,9 @@ def cmd_relay(cfg, a):
 def _managed(cfg, key):
     """A managed session by registry key, session id, project or name."""
     from . import launcher
+    if not key:
+        raise ValueError("no session given")
+    sessions.resolve_desktop(cfg)  # a desktop session launched from the dashboard: record its id first
     e = launcher.find(cfg, key) or next((x for x in sessions.active_entries(cfg)
                                          if key in (x.get("project"), x.get("name"), x.get("sessionId"))), None)
     if not e:
@@ -310,10 +317,17 @@ def _managed(cfg, key):
     return e
 
 
+def _started(e):
+    if not e.get("sessionId"):
+        raise ValueError(f"{e.get('name') or e.get('key')} hasn't started yet (no Claude session id): try again "
+                         "once it has made its first call")
+    return e
+
+
 def cmd_expect(cfg, a):
     """Master: say what a session should have done by when. If it falls due without a done report, the
     watcher sends a CHECKIN so you look again."""
-    e = _managed(cfg, a.key)
+    e = _started(_managed(cfg, a.key))
     if a.clear:
         sessions.live_update(cfg, e["sessionId"], expect={})
         print(f"{e.get('name')}: expectation cleared (default check-ins every {cfg.checkin_minutes} min while working)")
@@ -334,10 +348,12 @@ def cmd_retire(cfg, a):
         raise ValueError('usage: orch retire <key> "<why: finished / superseded by X>"')
     with sessions.registry(cfg) as reg:
         for x in reg:
-            if x.get("sessionId") == e["sessionId"]:
+            # by key: entries with no session id yet all have sessionId None
+            if x.get("key") == e.get("key") if e.get("key") else x.get("sessionId") == e["sessionId"]:
                 x["status"] = "retired"
                 x.setdefault("history", []).append({"ts": store.now(), "event": "retired", "reason": reason})
-    sessions.live_update(cfg, e["sessionId"], managed=False)
+    if e.get("sessionId"):
+        sessions.live_update(cfg, e["sessionId"], managed=False)
     print(f"{e.get('name')}: retired ({reason}); no more oversight lines for it")
 
 
@@ -350,7 +366,7 @@ def cmd_send(cfg, a):
     text = text.strip()
     if not text:
         raise ValueError("empty message")
-    e = _managed(cfg, a.key)
+    e = _started(_managed(cfg, a.key))
     if e.get("kind") == "background":
         out = launcher.message(cfg, e["key"], text, kind="message", sender="master", interrupt=a.interrupt)
     else:
@@ -363,7 +379,8 @@ def cmd_send(cfg, a):
 def cmd_launch(cfg, a):
     from . import launcher
     try:
-        e = launcher.launch_bg(cfg, a.project, " ".join(a.task), name=a.name, permission=a.permission, model=a.model)
+        e = launcher.launch_bg(cfg, a.project, " ".join(a.task), name=a.name,
+                               permission=a.permission or launcher.DEFAULT_PERMISSION, model=a.model)
     except launcher.NotTrusted as ex:
         print(str(ex), file=sys.stderr)
         return 3
@@ -410,6 +427,10 @@ def cmd_setup(a):
         vals["user_name"] = a.user_name
     if a.workspace:
         vals["workspace_roots"] = a.workspace
+    if a.trust_root:
+        vals["trust_roots"] = sorted(set(vals.get("trust_roots") or []) | set(a.trust_root))
+    if a.no_trust_roots:
+        vals["trust_roots"] = []
     if a.state_dir:
         vals["state_dir"] = a.state_dir
     if a.policy_dir is not None:
@@ -424,10 +445,18 @@ def cmd_setup(a):
         (cfg.state_dir / d).mkdir(parents=True, exist_ok=True)
     cfg.policy_dir.mkdir(parents=True, exist_ok=True)
     pol = cfg.policy_dir / "policy.toml"
-    if not pol.exists():
-        shutil.copyfile(PLUGIN_ROOT / "templates" / "policy.default.toml", pol)
+    if not pol.exists() or policy.is_untouched_copy(pol):
+        # your changes only: the shipped rules are layered underneath and arrive with each upgrade
+        shutil.copyfile(PLUGIN_ROOT / "templates" / "policy.local.toml", pol)
     print(f"orchAgent config written to {path}\n  user: {cfg.user_name}\n  workspaces: "
           f"{', '.join(map(str, cfg.workspace_roots))}\n  state: {cfg.state_dir}\n  policy: {pol}")
+    if cfg.trust_roots:
+        print(f"  trust roots: {', '.join(map(str, cfg.trust_roots))} (background sessions launched in a folder "
+              "under these are marked trusted in Claude Code)")
+    if policy.is_legacy_copy(pol):
+        print(f"  note: {pol} is an edited copy of an older template, so it is still the whole policy and new\n"
+              f"  shipped rules don't apply. To get them, keep only your changes in it (see\n"
+              f"  {PLUGIN_ROOT / 'templates' / 'policy.local.toml'}); the shipped rules then layer underneath.")
 
 
 # ---------------------------------------------------------------- parser
@@ -493,7 +522,7 @@ def parser():
     s.add_argument("project")
     s.add_argument("task", nargs="+")
     s.add_argument("--name")
-    s.add_argument("--permission", default="default")
+    s.add_argument("--permission", default=None, help="permission mode (default: acceptEdits)")
     s.add_argument("--model")
     sub.add_parser("snapshot", help="master: compact JSON state of every managed session")
     s = sub.add_parser("service", help="install, remove or check the dashboard's systemd user units")
@@ -501,6 +530,9 @@ def parser():
     s = sub.add_parser("setup", help="write the config for this machine")
     s.add_argument("--user-name")
     s.add_argument("--workspace", action="append", help="a workspace root (repeatable)")
+    s.add_argument("--trust-root", action="append", help="let orchAgent mark folders under this trusted in Claude "
+                   "Code when it launches a background session there (repeatable; adds to the list)")
+    s.add_argument("--no-trust-roots", action="store_true", help="clear the trust roots")
     s.add_argument("--state-dir")
     s.add_argument("--policy-dir")
     s.add_argument("--port", type=int)

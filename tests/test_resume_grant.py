@@ -49,6 +49,7 @@ class ResumeGrantTest(unittest.TestCase):
         """launcher.message() on an idle background session whose resume returns a new session id."""
         with mock.patch.object(launcher, "agents", return_value=[]), \
                 mock.patch.object(launcher, "run", return_value=(0, "")), \
+                mock.patch.object(launcher, "resume_dir", return_value=str(self.repo)), \
                 mock.patch.object(launcher, "_start_bg", return_value=("bg-" + new_sid, new_sid)) as start:
             out = launcher.message(self.cfg, "bgkey", text, kind="notice")
         return out, start

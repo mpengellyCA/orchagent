@@ -197,6 +197,14 @@ class CliTest(unittest.TestCase):
             self.assertEqual(cfg.workspace_roots, [Path(d) / "ws"])
             pol = cfg.policy_dir / "policy.toml"
             self.assertTrue(pol.exists())
+            self.assertIn("changes on top of the shipped rules", pol.read_text())  # not a copy of them
+            # an untouched copy from an older setup becomes the override stub
+            old = subprocess.run(["git", "show", "4d91ba7:plugins/orchagent/templates/policy.default.toml"],
+                                 capture_output=True, text=True, cwd=Path(__file__).resolve().parent.parent)
+            if old.returncode == 0:
+                pol.write_text(old.stdout)
+                run_cli("setup", sid=None)
+                self.assertIn("changes on top of the shipped rules", pol.read_text())
             pol.write_text("# mine\n")
             run_cli("setup", "--user-name", "carol", sid=None)
             self.assertEqual(pol.read_text(), "# mine\n")

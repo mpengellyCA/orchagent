@@ -504,9 +504,8 @@ def main():
         "sessions": dev_sessions,
         "otherSessions": other_sessions,
     }
-    tmp = DATA / "inventory.json.tmp"
-    tmp.write_text(json.dumps(inv, indent=1))
-    tmp.replace(DATA / "inventory.json")
+    from orchagent import store as _st
+    _st.replace_json(DATA / "inventory.json", inv)  # unique temp name: a rescan and a scan can overlap
     return inv
 
 

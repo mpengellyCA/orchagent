@@ -5,7 +5,8 @@ MASTER_SENDERS = ("master", "agent", "orchAgent")
 
 
 def _path(cfg, session_id):
-    return cfg.state_dir / "mailbox" / f"{session_id}.json"
+    from .sessions import safe_id
+    return cfg.state_dir / "mailbox" / f"{safe_id(session_id)}.json"
 
 
 def post(cfg, session_id, text, sender="user", kind="message"):
@@ -27,6 +28,11 @@ def take(cfg, session_id):
             m["deliveredAt"] = store.now()
         del box[:-100]
         return [dict(m) for m in pending]
+
+
+def gather(cfg, ids, dst):
+    """Move undelivered messages from every id in `ids` (a session's earlier ids) to `dst`."""
+    return sum(move(cfg, i, dst) for i in set(ids) if i and i != dst)
 
 
 def move(cfg, src, dst):

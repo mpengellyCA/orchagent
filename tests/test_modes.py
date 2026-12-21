@@ -40,8 +40,10 @@ class ModesTest(unittest.TestCase):
     def manage(self):
         sessions.register(self.cfg, "s1", "task", str(self.proj), "joined")
 
-    def test_launch_defaults_to_default_mode(self):
-        self.assertEqual(inspect.signature(launcher.launch_bg).parameters["permission"].default, "default")
+    def test_launch_defaults_to_accept_edits(self):
+        # edits in the project need no approval; commands still reach the gate. Never auto (see module doc).
+        self.assertEqual(inspect.signature(launcher.launch_bg).parameters["permission"].default, "acceptEdits")
+        self.assertEqual(launcher.DEFAULT_PERMISSION, "acceptEdits")
 
     def test_permission_mode_recorded_and_in_snapshot(self):
         self.manage()
@@ -75,6 +77,7 @@ class ModesTest(unittest.TestCase):
         with mock.patch.object(launcher, "agents", return_value=[{"id": "abc123", "pid": 99, "status": "busy"}]), \
                 mock.patch.object(launcher, "agent_state", return_value={"id": "abc123", "pid": 99}), \
                 mock.patch.object(launcher, "run", return_value=(0, "")) as run, \
+                mock.patch.object(launcher, "resume_dir", return_value=str(self.proj)), \
                 mock.patch.object(launcher, "_start_bg", return_value=("bg2", "s5")) as start:
             code, out, err = run_cli("send", "bgkey", "--interrupt", "-", sid=None, stdin="[orchAgent] change course")
         self.assertEqual(code, 0, err)

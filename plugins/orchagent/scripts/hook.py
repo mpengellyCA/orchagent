@@ -8,6 +8,7 @@ at turn boundaries, and the permission gate.
 import re
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -15,10 +16,51 @@ PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN / "lib"))
 
 _cfg = None
+_state = {"printed": False, "managed": False, "event": ""}
+# Claude Code kills a hook at its timeout (hooks.json) and then runs the tool call unchecked. Stop short of it.
+WATCHDOG = {"PreToolUse": 8.0, "PermissionRequest": 85.0}
+
+
+class HookTimeout(BaseException):
+    """The hook is about to be killed by Claude Code: unwind (cleanup runs) and answer safely."""
 
 
 def out(obj):
+    if _state["printed"]:
+        return
+    _state["printed"] = True
     sys.stdout.write(json.dumps(obj))
+    sys.stdout.flush()
+
+
+def _on_alarm(signum, frame):
+    if _state["event"] == "PreToolUse":
+        # the floor check didn't finish: a managed session's call is asked, not let through (an ask raises a
+        # PermissionRequest, which routes it to the master)
+        if _state["managed"]:
+            out(_unchecked("orchAgent couldn't check this call in time"))
+        os._exit(0)
+    raise HookTimeout()  # PermissionRequest: unwind the hold (its cleanup runs); printing nothing shows the dialog
+
+
+def _unchecked(why):
+    """PreToolUse output for a call the gate couldn't check. An ask shows Claude Code's own dialog (no
+    PermissionRequest follows): right where someone sits at the session, a stall in a background one."""
+    if _state.get("background"):
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                       "permissionDecisionReason": why + ". Nothing ran; retry it in a moment."}}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                   "permissionDecisionReason": why}}
+
+
+def _arm(event):
+    secs = WATCHDOG.get(event)
+    if secs:
+        try:
+            signal.signal(signal.SIGALRM, _on_alarm)
+            signal.setitimer(signal.ITIMER_REAL, secs)
+        except (ValueError, OSError, AttributeError):
+            pass
 
 
 def protocol(cfg):
@@ -26,7 +68,9 @@ def protocol(cfg):
     return text.replace("{user_name}", cfg.user_name)
 
 
-HUMAN_TAGS = ("command-name", "command-message", "command-args")  # slash commands the human typed
+# what the human typed or ran: slash commands, `!` shell commands and local commands
+HUMAN_TAGS = ("command-name", "command-message", "command-args", "bash-input", "bash-stdout", "bash-stderr",
+              "local-command-stdout", "local-command-stderr", "local-command-caveat")
 
 
 def is_orch_prompt(prompt):
@@ -35,7 +79,9 @@ def is_orch_prompt(prompt):
     p = (prompt or "").lstrip()
     if p.startswith(("[orchAgent]", "orchAgent mailbox", "Another Claude session sent a message")):
         return True
-    m = re.match(r"<([a-zA-Z][\w-]*)[\s>]", p)
+    # Claude Code's own tags are hyphenated (task-notification, system-reminder…); a prompt that starts with
+    # <div>, <svg> or <Button …> is the human pasting markup
+    m = re.match(r"<([a-zA-Z][\w]*-[\w-]*)[\s>]", p)
     return bool(m) and m.group(1) not in HUMAN_TAGS
 
 
@@ -54,6 +100,8 @@ def main():
     event = sys.argv[1] if len(sys.argv) > 1 else ""
     if os.environ.get("ORCH_JUDGE"):
         return
+    _state["event"] = event
+    _arm(event)
     from orchagent import config
     try:
         cfg = _cfg = config.load()
@@ -69,18 +117,22 @@ def main():
     if not sid:
         return
     cwd = data.get("cwd") or os.getcwd()
-    managed = sessions.managed_entry(cfg, sid)
+    managed = sessions.managed_entry(cfg, sid, cwd)
+    _state["managed"] = bool(managed)
+    _state["background"] = bool(managed) and managed.get("kind") == "background"
     if not managed and not cfg.in_workspace(cwd):
         return
     base = {"cwd": cwd, "transcript": data.get("transcript_path"), "managed": bool(managed),
             "managedName": (managed or {}).get("name"), "pid": os.getppid(),
+            "claudePid": sessions.claude_ancestor_pid() if event in ("SessionStart", "UserPromptSubmit") else None,
             "permissionMode": data.get("permission_mode")}
 
     if event == "SessionStart":
         sessions.live_update(cfg, sid, **base, state="idle", startedAt=store.now(), source=data.get("source"),
                              endedAt="")
-        if managed:
+        if managed and managed.get("kind") != "inbox":  # the inbox agent has its own instructions
             ctx = protocol(cfg)
+            mailbox.gather(cfg, sessions.lineage(managed), sid)
             mail = mailbox.take(cfg, sid)
             if mail:
                 ctx += "\n\nPending messages:\n\n" + mailbox.format(cfg, mail)
@@ -101,6 +153,7 @@ def main():
         if managed:
             if human:
                 queue.mark_answered_in_session(cfg, sid, prompt)
+            mailbox.gather(cfg, sessions.lineage(managed), sid)
             mail = mailbox.take(cfg, sid)
             if mail:
                 out({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
@@ -110,14 +163,14 @@ def main():
     elif event == "PreToolUse":
         inp = data.get("tool_input") or {}
         hint = inp.get("description") or inp.get("command") or inp.get("file_path") or inp.get("pattern") or ""
-        sessions.live_update(cfg, sid, **base, state="busy", tool=f"{data.get('tool_name')}: {str(hint)[:120]}",
-                             toolAt=store.now(), needs="")
-        sessions.note_tool(cfg, sid, f"{data.get('tool_name')}: {str(hint)[:80]}")
-        if managed:
+        if managed:  # the gate first: its answer must not wait behind live-state bookkeeping
             from orchagent import gate
             res = gate.pre_tool_use(cfg, data)
             if res:
                 out(res)
+        sessions.live_update(cfg, sid, **base, state="busy", tool=f"{data.get('tool_name')}: {str(hint)[:120]}",
+                             toolAt=store.now(), needs="")
+        sessions.note_tool(cfg, sid, f"{data.get('tool_name')}: {str(hint)[:80]}")
 
     elif event == "PermissionRequest":
         if managed:
@@ -128,7 +181,7 @@ def main():
 
     elif event == "PermissionDenied":
         # auto mode's classifier blocked a call. It trusts only the human's own words, so a relayed approval
-        # can't lift it: tell the master (it can switch the session to default mode, or ask the user).
+        # can't lift it: tell the master (it can switch the session to acceptEdits, or ask the user).
         if managed:
             from orchagent import gate, policy
             inp = data.get("tool_input") or {}
@@ -142,6 +195,9 @@ def main():
     elif event == "PostToolUse":
         if managed:
             queue.sweep_dead_gates(cfg, sid)
+            if data.get("tool_name") == "Bash":
+                from orchagent import review
+                review.finished(cfg, sid, managed, queue.fingerprint("Bash", data.get("tool_input") or {}))
         if managed and data.get("tool_name") == "AskUserQuestion":
             qs = (data.get("tool_input") or {}).get("questions") or []
             q = qs[0] if qs else {}
@@ -170,6 +226,7 @@ def main():
     elif event == "Stop":
         if managed:
             queue.sweep_dead_gates(cfg, sid)
+            mailbox.gather(cfg, sessions.lineage(managed), sid)
             mail = mailbox.take(cfg, sid)
             if mail:
                 sessions.live_update(cfg, sid, **base, state="busy", tool="reading orchAgent message")
@@ -197,4 +254,12 @@ if __name__ == "__main__":
     except BaseException as e:  # never break a session
         if not isinstance(e, SystemExit):
             _log_error(e)
+            if _state["event"] == "PreToolUse" and _state["managed"]:
+                # the gate failed: a managed session's call is not let through unchecked
+                out(_unchecked("orchAgent couldn't check this call"))
+            elif _state["event"] == "PermissionRequest" and _state.get("background"):
+                # nobody sits at a background session to answer the dialog that printing nothing would show
+                out({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {
+                    "behavior": "deny", "message": "orchAgent couldn't decide this in time; it stays queued for "
+                    "the master. Continue with other work and retry this call later."}}})
     sys.exit(0)

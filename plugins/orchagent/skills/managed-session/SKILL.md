@@ -28,12 +28,22 @@ Run tools as usual; orchAgent routes permission prompts to the master. Three out
   When `[orchAgent] p42 approved (once): retry it` arrives, retry the *same* call (same command). If it says
   `denied: <reason>`, take the alternative it suggests.
 - **A normal prompt**: the user is answering in person.
-- **Blocked by auto mode's classifier**: the master has been told and will switch this session to default
-  mode. Carry on with other work, and retry the same call when the master says to. A master's approval
+- **Blocked by auto mode's classifier**: the master has been told and will switch this session to
+  acceptEdits mode. Carry on with other work, and retry the same call when the master says to. A master's approval
   quoted in a message doesn't lift a classifier block, so don't argue it with the classifier.
 
-Managed sessions run in default mode so the master can answer prompts. The master may switch your mode to
-default; that's expected.
+Managed sessions run in acceptEdits mode: edits inside the project go through, and command prompts go to the
+master. The master may switch your mode to acceptEdits or default; that's expected.
+
+Keep routine work routine, so the master isn't asked about it:
+- Change files with Edit/Write, not with a `python3 - <<EOF` or `sed -i` script: edits in the project need no
+  approval, a script that writes files does.
+- Read-only commands run without review: file reads, `grep`, `sed -n`, `git show/diff/log/rev-list`,
+  `gh pr view`, `docker ps/logs`, your `orch` reports. Keep an investigation separate from a command that
+  changes things; one write in a long `&&` chain sends the whole chain for review.
+- Redirect output into the project or `/tmp`; writing elsewhere needs approval.
+- A file name in a variable goes after `--` for git, sed, sort and rg (`sed -n 1,80p -- "$f"`): a variable that
+  could turn into an option sends the command for review.
 
 Push, deploy, sudo, secrets, deleting outside the repo, commits to main, and global config changes always
 go to the user. Request them normally anyway; don't look for a way around the gate.

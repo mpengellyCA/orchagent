@@ -1,6 +1,7 @@
 """Managed-session registry, live state, process → session lookup and the master heartbeat."""
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -11,8 +12,16 @@ def _registry_path(cfg):
     return cfg.state_dir / "managed.json"
 
 
+def safe_id(session_id) -> str:
+    """A session id as a file name: Claude Code's are UUIDs. Anything else (../queue/p1, a slash) is refused."""
+    s = str(session_id or "")
+    if not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,127}", s) or ".." in s:
+        raise ValueError(f"bad session id: {s!r}")
+    return s
+
+
 def _live_path(cfg, session_id):
-    return cfg.state_dir / "live" / f"{session_id}.json"
+    return cfg.state_dir / "live" / f"{safe_id(session_id)}.json"
 
 
 def _desktop_meta():
@@ -60,13 +69,47 @@ def lineage(entry) -> set:
     return {i for i in [entry.get("sessionId"), *(entry.get("previousIds") or [])] if i}
 
 
-def managed_entry(cfg, session_id):
-    """The active registry entry for a CLI session id (its current id, an id it had before a resume, or
-    through its desktop session), else None."""
+ADOPT_SECONDS = 600  # a launched or woken background session claims its entry within this
+
+
+def _under(path, base):
+    p, b = os.path.realpath(str(path)), os.path.realpath(str(base))
+    return p == b or p.startswith(b.rstrip("/") + "/")
+
+
+def _adopt(cfg, key, session_id, how, launching=None):
+    """Write a session id into the entry it belongs to (the old id, if any, joins previousIds). With
+    `launching` (a launch/wake adoption), only if that launch is still waiting to be claimed: two sessions
+    racing for it can't both have it."""
+    with registry(cfg) as reg:
+        for x in reg:
+            if x.get("key") == key:
+                if launching is not None and x.get("launchingAt") != launching:
+                    return None  # claimed meanwhile (or settled by `claude agents`)
+                if x.get("sessionId") and x["sessionId"] != session_id:
+                    x.setdefault("previousIds", []).append(x["sessionId"])
+                x["sessionId"] = session_id
+                x.pop("launchingAt", None)
+                x.pop("launchingCwd", None)
+                x.setdefault("history", []).append({"ts": store.now(), "event": f"adopted ({how})"})
+                adopted = dict(x)
+                break
+        else:
+            return None
+    from . import mailbox  # mail sent to it under its old id while it was being woken follows it
+    mailbox.gather(cfg, lineage(adopted), session_id)
+    return adopted
+
+
+def managed_entry(cfg, session_id, cwd=None):
+    """The active registry entry for a CLI session id: its current id, an id it had before a resume, its
+    desktop session (the id is recorded then), or, given the call's cwd, a background session launched or
+    woken in that folder in the last few minutes whose id isn't known yet (it is gated from its first call,
+    not from whenever `claude agents` reports it). Else None."""
     if not session_id:
         return None
     reg = store.read(_registry_path(cfg), [])
-    live = [e for e in reg if e.get("status") not in ("removed", "stopped")]
+    live = [e for e in reg if e.get("status") not in ("removed", "stopped", "retired")]
     for e in live:
         if e.get("sessionId") == session_id:
             return e
@@ -77,17 +120,66 @@ def managed_entry(cfg, session_id):
     if desk:
         m = desktop_cli_ids(set(desk))
         if session_id in m:
-            return desk[m[session_id]]
+            e = desk[m[session_id]]
+            return _adopt(cfg, e["key"], session_id, "desktop") or e if e.get("key") else e
+    inbox = inbox_agent_entry(session_id)
+    if inbox:
+        return inbox
+    if cwd:
+        now = time.time()
+        pending = sorted((e for e in live if e.get("launchingAt") and now - e["launchingAt"] < ADOPT_SECONDS
+                          and _under(cwd, e.get("launchingCwd") or e.get("cwd") or "/")),
+                         key=lambda e: e["launchingAt"])
+        if pending and pending[0].get("key") and _new_since(cfg, session_id, pending[0]["launchingAt"]):
+            return _adopt(cfg, pending[0]["key"], session_id, "launch", launching=pending[0]["launchingAt"])
     return None
+
+
+def _new_since(cfg, session_id, t):
+    """Did this session start after time t? Only such a session can be the one just launched or woken: the
+    master that ran `orch launch` in the same folder, or another session working there, is older."""
+    d = store.read(_live_path(cfg, session_id), {})
+    if not d:
+        return True  # its first hook call
+    first = d.get("firstSeenAt")
+    return isinstance(first, (int, float)) and first >= t - 2
+
+
+def inbox_agent_entry(session_id):
+    """The dashboard's fallback inbox agent (`claude -p` started by the dispatcher with ORCH_INBOX_AGENT in its
+    environment, which its hooks inherit) runs outside any project: it is gated as a managed session of its own
+    kind. The variable only ever adds checks."""
+    mode = os.environ.get("ORCH_INBOX_AGENT")
+    if mode not in ("read-only", "approved"):
+        return None
+    return {"key": None, "id": None, "name": "inbox agent", "kind": "inbox", "mode": mode,
+            "sessionId": session_id, "project": None, "status": "active"}
+
+
+def resolve_desktop(cfg):
+    """Record the CLI session id of desktop entries that don't have one yet (the watcher and `orch` need it)."""
+    reg = store.read(_registry_path(cfg), [])
+    missing = {e["desktopId"]: e for e in reg if e.get("desktopId") and not e.get("sessionId")
+               and e.get("status") == "active" and e.get("key")}
+    if not missing:
+        return 0
+    found = desktop_cli_ids(set(missing))
+    for cli_id, desk in found.items():
+        if cli_id:
+            _adopt(cfg, missing[desk]["key"], cli_id, "desktop")
+    return len(found)
 
 
 def session_id_from_process():
     """The Claude Code session that owns this process, found by walking up the process tree.
     $ORCH_SESSION_ID overrides it (tests, scripts)."""
     env = os.environ.get("ORCH_SESSION_ID")
+    if env and not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,127}", env):
+        env = None
     if env:
         return env, None
     pid = os.getppid()
+    by_pid = None
     for _ in range(12):
         f = _cli_sessions() / f"{pid}.json"
         if f.exists():
@@ -95,6 +187,10 @@ def session_id_from_process():
                 return json.loads(f.read_text()).get("sessionId"), pid
             except Exception:
                 return None, pid
+        if by_pid is None:
+            by_pid = _live_claude_pids(cfg_dir=None)
+        if pid in by_pid:  # a background session isn't in ~/.claude/sessions: its hooks recorded its pid
+            return by_pid[pid], pid
         try:
             with open(f"/proc/{pid}/stat") as fh:
                 pid = int(fh.read().rsplit(")", 1)[1].split()[1])
@@ -103,6 +199,39 @@ def session_id_from_process():
         if pid <= 1:
             break
     return None, None
+
+
+def _live_claude_pids(cfg_dir=None):
+    """{claude pid: session id} from live state, for sessions that haven't ended."""
+    try:
+        from . import config
+        cfg = config.load()
+    except Exception:
+        return {}
+    out = {}
+    for f in (cfg.state_dir / "live").glob("*.json"):
+        d = store.read(f, {})
+        if d.get("claudePid") and d.get("state") != "ended" and d.get("sessionId"):
+            out[int(d["claudePid"])] = d["sessionId"]
+    return out
+
+
+def claude_ancestor_pid(max_depth=6):
+    """The nearest ancestor process that is Claude Code (a hook runs under it, possibly through a shell)."""
+    pid = os.getppid()
+    for _ in range(max_depth):
+        try:
+            argv = [a for a in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="ignore").split("\0") if a]
+            if argv and ("claude" in os.path.basename(argv[0]) or any("claude" in os.path.basename(a)
+                                                                         for a in argv[1:2])):
+                return pid
+            with open(f"/proc/{pid}/stat") as fh:
+                pid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except Exception:
+            return None
+        if pid <= 1:
+            return None
+    return None
 
 
 def is_print_mode(argv) -> bool:
@@ -140,6 +269,7 @@ def live_update(cfg, session_id, **fields):
         d.update({k: v for k, v in fields.items() if v is not None})
         d["sessionId"] = session_id
         d["updatedAt"] = store.now()
+        d.setdefault("firstSeenAt", time.time())
         return dict(d)
 
 
@@ -174,8 +304,11 @@ def register(cfg, session_id, name, cwd, kind) -> dict:
     with registry(cfg) as reg:
         e = next((x for x in reg if x.get("sessionId") == session_id), None)
         if e is None:
+            # only a session that has gone (ended, or quiet for 10 minutes), and of the same kind: a running
+            # background session's entry (with its grants and reviewed code) isn't taken over by a namesake
             e = next((x for x in reg if x.get("status") == "active" and x.get("project") == project
-                      and x.get("name") == name and x.get("sessionId")), None)
+                      and x.get("name") == name and x.get("sessionId") and x.get("kind") == kind
+                      and _gone(cfg, x)), None)
             if e is not None:
                 e.setdefault("previousIds", []).append(e["sessionId"])
                 e["sessionId"] = session_id
@@ -188,6 +321,14 @@ def register(cfg, session_id, name, cwd, kind) -> dict:
         out = dict(e)
     live_update(cfg, session_id, managed=True, managedName=name, cwd=str(cwd))
     return out
+
+
+def _gone(cfg, entry, quiet=600):
+    d = store.read(_live_path(cfg, entry.get("sessionId")), {})
+    if d.get("state") == "ended":
+        return True
+    at = store.parse_ts(d.get("updatedAt"))
+    return not at or time.time() - at > quiet
 
 
 def unregister(cfg, session_id):

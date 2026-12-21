@@ -91,7 +91,8 @@ class Watcher:
                 if it.get("type") == "permission":
                     inp = it.get("input") or {}
                     what = inp.get("command") or inp.get("file_path") or json.dumps(inp, ensure_ascii=False)
-                    out.append(f"APPROVAL {iid} {proj} {it.get('tool')}: {_one(what, 120)} ({it.get('rule')})")
+                    rv = f" review: {_one(it['reviewSummary'], 200)}" if it.get("reviewSummary") else ""
+                    out.append(f"APPROVAL {iid} {proj} {it.get('tool')}: {_one(what, 120)} ({it.get('rule')}){rv}")
                 else:
                     rec = f" [recommend {it['recommend']}]" if it.get("recommend") else ""
                     urg = " URGENT" if it.get("urgent") else ""
@@ -109,6 +110,10 @@ class Watcher:
     # ------------------------------------------------------------ live state of managed sessions
     def _sessions(self, out):
         from . import sessions
+        try:
+            sessions.resolve_desktop(self.cfg)  # desktop sessions launched from the dashboard
+        except Exception:
+            pass
         for e in sessions.active_entries(self.cfg):
             sid = e.get("sessionId")
             if not sid:
@@ -164,7 +169,8 @@ class Watcher:
         turn_reports = [r for r in reports if r.get("kind") in ("status", "waiting", "done", "blocked", "report")
                         and (_epoch(r.get("ts")) or 0) >= (started or 0)]
         settled = bool(turn_reports) and turn_reports[-1].get("kind") in ("done", "blocked")
-        waiting = sid in self._waiting
+        from . import sessions
+        waiting = bool((sessions.lineage(e) | {sid}) & self._waiting)  # incl. requests filed before a resume
         state = live.get("state")
         if state in ("idle", "ended") and ended and (started is None or ended >= started):
             # a desktop session's turn that the user started (or one from before turnBy existed) is theirs
@@ -330,7 +336,7 @@ class Follower:
             if not resume:  # a fresh master: tell it what is already open
                 w = Watcher(cfg)
                 w.first = True
-                self.intro = [l for l in w.poll() if l.startswith(("APPROVAL", "ASK"))]
+                self.intro = [l for l in w.poll() if l.startswith(("APPROVAL", "ASK", "STALLED"))]
         self._save()
 
     def _unread_rotated(self, saved):

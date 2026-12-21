@@ -2,6 +2,7 @@
 import builtins
 import hashlib
 import json
+import time
 import re
 
 from . import store
@@ -44,6 +45,8 @@ def fingerprint(tool: str, tool_input: dict) -> str:
     runs of spaces/tabs are collapsed but newlines are kept (they separate commands)."""
     if tool == "Bash":
         inp = {"command": (tool_input or {}).get("command", "")}
+        if (tool_input or {}).get("dangerouslyDisableSandbox"):
+            inp["unsandboxed"] = True  # an approval of the sandboxed command doesn't cover running it outside
     else:
         inp = {k: v for k, v in (tool_input or {}).items() if k not in VOLATILE}
     canon = json.dumps({"tool": tool, "input": _norm(inp)}, sort_keys=True, ensure_ascii=False)
@@ -102,6 +105,21 @@ def _update(cfg, item_id, fn):
         return dict(item)
 
 
+def update_open(cfg, item_id, fields) -> bool:
+    """Update an item only while it is still open (atomically): False once it has been decided or closed."""
+    done = []
+
+    def apply(item):
+        if item.get("status") in OPEN:
+            item.update(fields)
+            done.append(True)
+    try:
+        _update(cfg, item_id, apply)
+    except KeyError:
+        return False
+    return bool(done)
+
+
 def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
     if behavior not in ("allow", "deny"):
         raise ValueError("behavior must be allow or deny")
@@ -111,8 +129,21 @@ def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
         raise ValueError("only the user can grant session scope; the master and the judge grant once")
 
     def apply(item):
+        if item.get("type") != "permission":
+            raise ValueError(f"{item_id} is a question, not a permission request: answer it with `orch answer`")
         if item.get("status") in CLOSED_LOCALLY:
             raise ValueError(f"{item_id} was already answered in the session ({item['status']}); nothing to decide")
+        if scope == "session" and item.get("rule") == "judge:unreviewed-code":
+            raise ValueError(f"{item_id} approves changed code as it is now: it can only be approved once (the "
+                             "next change is checked again)")
+        if item.get("status") == "decided":
+            prev = item.get("decision") or {}
+            if item.get("consumed"):
+                raise ValueError(f"{item_id} was already decided and used; if the session tries again it files a "
+                                 "new request")
+            if prev.get("by") == "user" and by != "user":
+                raise ValueError(f"{item_id} was decided by the user ({prev.get('behavior')}); only the user can "
+                                 "change that")
         if behavior == "allow" and item.get("category") == "floor" and by != "user":
             raise ValueError(f"{item_id} is a floor item ({item.get('rule')}): only the user can approve it "
                              "(or a delegation that lifts that floor category)")
@@ -121,7 +152,12 @@ def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
         if scope == "session" and item.get("type") != "permission":
             raise ValueError("session scope only applies to permission requests")
         item["status"] = "decided"
+        item.pop("consumed", None)
         item["decision"] = {"behavior": behavior, "scope": scope, "by": by, "reason": reason, "at": store.now()}
+        if "reviewHashes" in item:  # what was decided on: a later refresh of the item can't widen it
+            item["decision"]["reviewHashes"] = dict(item.get("reviewHashes") or {})
+            item["decision"]["reviewRepo"] = item.get("reviewRepo")
+            item["decision"]["reviewAt"] = item.get("reviewAt")
 
     item = _update(cfg, item_id, apply)
     _log(cfg, "decided", id=item_id, behavior=behavior, scope=scope, by=by, reason=reason,
@@ -142,6 +178,12 @@ def escalate(cfg, item_id, why) -> dict:
 
 def answer(cfg, item_id, text, by) -> dict:
     def apply(item):
+        if item.get("type") != "question":
+            raise ValueError(f"{item_id} is a permission request, not a question: decide it with `orch decide`")
+        if item.get("status") in CLOSED_LOCALLY:
+            raise ValueError(f"{item_id} was already answered in the session; nothing to answer")
+        if item.get("status") == "answered" and item.get("answeredBy") == "user" and by != "user":
+            raise ValueError(f"{item_id} was answered by the user; only the user can change that")
         item["status"] = "answered"
         item["answer"] = text
         item["answeredBy"] = by
@@ -182,6 +224,35 @@ def mark_answered_in_session(cfg, session_id, prompt_text) -> list:
             changed.append(it["id"])
             _log(cfg, "answered_in_session", id=it["id"], sessionId=session_id)
     return changed
+
+
+def claim_follow_up(cfg, session_id, fp, lineage=(), within=30, call=None):
+    """The PermissionRequest that follows a PreToolUse which used a `once` approval (the user's own `ask` rule
+    makes Claude Code ask anyway): that same call may use it, once, within a few seconds. When both hooks
+    carry the tool call's id, it must be the same call. Only approvals PreToolUse itself used (it applied the
+    floor and changed-code checks) qualify, and the caller's decision output re-checks changed code."""
+    ids = set(lineage) | {session_id}
+    now = time.time()
+    for it in reversed(list_items(cfg, "decided")):
+        if it.get("type") != "permission" or it.get("fingerprint") != fp or it.get("sessionId") not in ids:
+            continue
+        if not it.get("consumed") or it.get("consumedBy") != "pre_tool_use" or it.get("followedUp"):
+            continue
+        if (call or it.get("consumedCall")) and call != it.get("consumedCall"):
+            continue  # another tool call
+        at = store.parse_ts(it.get("consumedAt"))
+        if not at or now - at > within:
+            continue
+        won = []
+
+        def apply(item):
+            if not item.get("followedUp"):
+                item["followedUp"] = True
+                won.append(True)
+        _update(cfg, it["id"], apply)
+        if won:
+            return get(cfg, it["id"])
+    return None
 
 
 def find_decision(cfg, session_id, fp, lineage=()):
@@ -251,7 +322,7 @@ def sweep_dead_gates(cfg, session_id=None) -> list:
     return out
 
 
-def claim(cfg, item_id) -> bool:
+def claim(cfg, item_id, by=None, call=None) -> bool:
     """Atomically use a decision: True for a `session` grant or a `once` decision not yet consumed (which this
     call consumes); False when another call already consumed it."""
     won = []
@@ -262,6 +333,10 @@ def claim(cfg, item_id) -> bool:
         elif not item.get("consumed"):
             item["consumed"] = True
             item["consumedAt"] = store.now()
+            if by:
+                item["consumedBy"] = by
+            if call:
+                item["consumedCall"] = call
             won.append(True)
 
     _update(cfg, item_id, apply)

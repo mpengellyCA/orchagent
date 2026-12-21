@@ -1,0 +1,20 @@
+# Your orchAgent policy: changes on top of the shipped rules.
+#
+# The shipped rules (templates/policy.default.toml in the plugin) always apply and arrive with each upgrade.
+# Rules here are layered on top of them:
+#   - a rule with the same name and tool as a shipped rule replaces it
+#   - a rule with a new name is added
+#   - `disabled = true` removes the shipped rule(s) of that name (add `tool = "..."` for one tool only)
+# The most severe match still wins: deny > floor > judge > allow. See the shipped file for the rule format.
+#
+# Examples:
+#
+# [[rule]]
+# name = "deny:curl-pipe"
+# category = "deny"
+# tool = "Bash"
+# pattern = '''^curl\b.*\|\s*(ba)?sh\b'''
+#
+# [[rule]]
+# name = "allow:docker-read"
+# disabled = true

@@ -79,11 +79,14 @@ RUNS = 0
 
 
 def write_state():
-    st = {"pid": os.getpid(), "startedAt": STARTED, "heartbeat": store.now(), "running": [k for k in running],
-          "runs": RUNS, "maxParallel": MAX_PARALLEL, "model": MODEL or "default"}
-    tmp = STATE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(st, indent=1))
-    tmp.replace(STATE)
+    """The dispatcher's heartbeat. Never raises: it runs between starting an agent and tracking it."""
+    try:
+        from orchagent import store as _st
+        st = {"pid": os.getpid(), "startedAt": STARTED, "heartbeat": store.now(), "running": [k for k in running],
+              "runs": RUNS, "maxParallel": MAX_PARALLEL, "model": MODEL or "default"}
+        _st.replace_json(STATE, st)
+    except Exception as e:
+        print(f"dispatcher state not written: {e}", file=sys.stderr, flush=True)
 
 
 def pending_user_text(m):
@@ -159,32 +162,35 @@ def _run_agent(mid):
     else:
         prompt = f"New message from {USER} via the Mission Control inbox{proj}, sent {snapshot['ts']}:\n\n{full_thread(snapshot)}"
 
-    result = attempt(mid, build_cmd(snapshot, approved, resume_id), prompt)
+    result = attempt(mid, build_cmd(snapshot, approved, resume_id), prompt, approved)
     if result.get("resumeFailed"):
         prompt = f"Thread so far{proj}:\n\n{full_thread(snapshot)}\n\nRespond to {USER}'s latest message."
         if approved:
             prompt = f"{USER} APPROVED the plan proposed earlier in this thread. Carry it out now.\n\n" + prompt
-        result = attempt(mid, build_cmd(snapshot, approved, None), prompt)
+        result = attempt(mid, build_cmd(snapshot, approved, None), prompt, approved)
     finish(mid, result, approved)
 
 
-def attempt(mid, cmd, prompt):
+def attempt(mid, cmd, prompt, approved=False):
     LOGS.mkdir(parents=True, exist_ok=True)
     log = open(LOGS / f"{mid}.log", "a")
     log.write(f"\n=== {store.now()} {' '.join(c if len(c) < 80 else c[:77] + '…' for c in cmd)}\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"))}
+    # its hooks inherit this: the gate treats the run as orchAgent's inbox agent (floors in every mode; in the
+    # read-only mode only read-only commands and its own state files)
+    env["ORCH_INBOX_AGENT"] = "approved" if approved else "read-only"
     p = subprocess.Popen(cmd, cwd=D, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                          text=True, env=env, start_new_session=True)
-    with lock:
-        running[mid] = p
-    write_state()
-    p.stdin.write(prompt)
-    p.stdin.close()
-    killer = threading.Timer(TIMEOUT, lambda: os.killpg(p.pid, signal.SIGTERM))
-    killer.start()
+    killer = threading.Timer(TIMEOUT, lambda: _kill(p))
     out = {"text": None, "cost": None, "sessionId": None, "error": None, "turns": None}
     tools, last_push, last_text = 0, 0.0, None
     try:
+        with lock:
+            running[mid] = p
+        write_state()
+        p.stdin.write(prompt)
+        p.stdin.close()
+        killer.start()
         for line in p.stdout:
             log.write(line)
             try:
@@ -218,6 +224,9 @@ def attempt(mid, cmd, prompt):
                 if ev.get("is_error"):
                     out["error"] = ev.get("subtype") or "error"
         p.wait()
+    except BaseException:
+        _kill(p)  # anything going wrong after the start must not leave the agent running untracked
+        raise
     finally:
         killer.cancel()
         with lock:
@@ -233,6 +242,21 @@ def attempt(mid, cmd, prompt):
         out["text"] = out["text"] or f"The agent failed (exit {p.returncode}). Last log lines:\n\n```\n{tail[-800:]}\n```"
     out["tools"] = tools
     return out
+
+
+def _kill(p):
+    """Stop an agent's process group; one that already exited is fine."""
+    try:
+        if p and p.poll() is None:
+            os.killpg(p.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _stop_all(*_):
+    for p in list(running.values()):
+        _kill(p)  # each on its own: one that already exited doesn't keep the rest running
+    sys.exit(0)
 
 
 def finish(mid, r, approved):
@@ -341,6 +365,5 @@ def main():
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *a: (
-        [os.killpg(p.pid, signal.SIGTERM) for p in list(running.values()) if p], sys.exit(0)))
+    signal.signal(signal.SIGTERM, _stop_all)
     main()
