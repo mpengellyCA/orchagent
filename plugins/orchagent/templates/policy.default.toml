@@ -1,19 +1,40 @@
-# orchAgent policy. `orch setup` copies this to <policy_dir>/policy.toml; edit that copy, not this file.
+# orchAgent's shipped policy. Don't edit this file: put your changes in <policy_dir>/policy.toml, which is
+# layered on top of it (an upgrade then brings new shipped rules without touching yours). In your file a rule
+# with the same name and tool as one here replaces it, a new name adds a rule, and
+#   [[rule]]
+#   name = "allow:docker-read"
+#   disabled = true
+# removes the shipped rule(s) of that name (add `tool = "..."` to remove only that tool's rule).
 #
-# Every rule has a name ("<category>:<what>"), a category, a tool regex and a pattern regex.
+# Every rule has a name ("<category>:<what>"), a category, a tool regex and a pattern regex (or a check).
 #   category  deny   never allowed
 #             floor  always goes to the user (unless a delegation lifts it for one project)
 #             allow  routine: approved at once
 #   anything that matches no rule is "judge": the master decides it.
-# For Bash, `pattern` is matched against each segment of the command: it is split on && || ; | and
-# newlines, and `bash -c "…"`, `sudo`, `env X=…` and `time` wrappers are looked through.
-# For file tools it is matched against the file path. The most severe result wins:
-# deny > floor > judge > allow.
+# For Bash, `pattern` is matched against each simple command: the command line is split on && || ; | & and
+# newlines; `bash -c "…"`, `sudo`, `env X=…`, `timeout`, `xargs` and `time` wrappers are looked through; and
+# what runs inside $( … ), ` … `, <( … ) and >( … ) is checked as commands of its own. For file tools it is
+# matched against the file path. The most severe result wins: deny > floor > judge > allow.
+# Deny and floor patterns are matched against the command as written, its unquoted words, and the words as the
+# shell would expand them ($HOME, ~, braces, short globs, normalised paths, literal variables). Allow patterns are matched against the
+# unquoted words only, and a Bash allow also needs: a command the parser fully understands (no $'…', unclosed
+# quotes, deep nesting, or over 10,000 characters); the tool's options to pass the built-in argument checks
+# (git, find, sort, awk, rg, make, gh …: nothing that writes a file or runs a program), and arguments the
+# shell expands that can't become options; computed paths only from literals or repo listings (not printf/echo);
+# no arithmetic over variables, no function definitions, no command word with a non-system directory; every
+# output redirection (> file, >> file, >&file) to write inside the session's repo (not .git, .claude, .husky,
+# .envrc, .mcp.json …) or /tmp; and no variable that decides what runs (PATH, LD_*, GIT_*, GH_*, HOME …) set.
+# Variable assignments, loop headers and a block's closing word run nothing and are allowed on the same terms;
+# what they contain is still checked against deny and floor.
 # Placeholders: {home} = your home directory, {git} = "git" plus any global options (-C dir, -c k=v, --x),
+# {git_ro} = "git" with only harmless global options (-C, --no-pager) and none of the options that run
+# a program or write a file (--upload-pack, --ext-diff, --textconv, -O, --output …): use it in allow rules,
 # {state_dir}, {policy_dir}, {config_path} = orchAgent's own state, policy and config, {port} = dashboard port.
 # when_branch_default = true   only when the session's branch is main/master
 # when_branch_default = false  only when it is not
 # check = "delete_outside"     built-in check: rm with a target outside the session's repo
+# check = "sed_read_only"      built-in check: sed that can't write a file or run a command
+# local_only = true            allow only when git works in the session's repo (not -C elsewhere, no outside worktree)
 
 # ---- deny ----
 [[rule]]
@@ -45,13 +66,13 @@ pattern = '''(^|\s)(sudo|doas|pkexec|run0)\b|^su\s'''
 name = "floor:secrets"
 category = "floor"
 tool = "Bash"
-pattern = '''(~|\$HOME|{home})/(\.ssh|\.aws|\.gnupg|\.netrc|\.git-credentials|\.config/gh|\.docker/config\.json|\.pgpass|\.kube/config)\b|\.pem\b|(^|[\s/'"=])\.env(\.[\w.-]+)?\b|\bsecret-tool\b|^pass\s|\bgpg\s+(-d|--decrypt)\b'''
+pattern = '''(~|\$HOME|{home})/(\.ssh|\.aws|\.gnupg|\.netrc|\.git-credentials|\.config/gh|\.docker/config\.json|\.pgpass|\.kube/config)\b|\.pem\b|(^|[\s/'"=])\.env(?!\.(example|sample|template|dist)\b)(\.[\w.-]+)?\b|\bid_(rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|/proc/[^\s/]+/environ\b|\bsecret-tool\b|^pass\s|\bgpg\s+(-d|--decrypt)\b'''
 
 [[rule]]
 name = "floor:secrets"
 category = "floor"
 tool = "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|LS"
-pattern = '''/\.ssh(/|$)|\.pem$|/\.env(\.[\w.-]+)?$|/\.gnupg(/|$)|/\.aws(/|$)|/\.git-credentials$|/\.netrc$|/\.config/gh(/|$)|/\.docker/config\.json$|/\.pgpass$|/\.kube/config$|/id_(rsa|ed25519|ecdsa|dsa)$'''
+pattern = '''/\.ssh(/|$)|\.pem$|/\.env(?!\.(example|sample|template|dist)$)(\.[\w.-]+)?$|/\.gnupg(/|$)|/\.aws(/|$)|/\.git-credentials$|/\.netrc$|/\.config/gh(/|$)|/\.docker/config\.json$|/\.pgpass$|/\.kube/config$|/id_(rsa|ed25519|ecdsa|dsa)$'''
 
 [[rule]]
 name = "floor:delete-outside"
@@ -108,7 +129,7 @@ pattern = '''^({state_dir}|{policy_dir})(/|$)|^{config_path}$'''
 name = "allow:tests"
 category = "allow"
 tool = "Bash"
-pattern = '''^(python3?\s+-m\s+)?(pytest|unittest)\b|^(npm|pnpm|yarn|bun)\s+(run\s+)?test\b|^(cargo|go)\s+test\b|^ctest\b|^make\s+(test|check)\b'''
+pattern = '''^(python3?\s+-m\s+)?(pytest|unittest)\b|^(npm|pnpm|yarn|bun)\s+(run\s+)?test\b|^(cargo|go)\s+test\b|^ctest\b|^make\s+(test|check)\b|^(phpunit|pest|paratest)\b|^php\s+(\S*/)?(phpunit|pest|paratest)\b|^(php\s+)?artisan\s+test\b|^composer\s+(run(-script)?\s+)?test\b|^(npx|bunx|pnpm\s+exec|yarn)\s+(?!.*\s(-p|--package)\b)(vitest|jest|mocha|playwright\s+test)\b'''
 
 [[rule]]
 name = "allow:build"
@@ -120,14 +141,16 @@ pattern = '''^make\b(?!.*\b(install|deploy|publish|release)\b)|^cmake\s+--build\
 name = "allow:git-read"
 category = "allow"
 tool = "Bash"
-pattern = '''{git}(status|diff|log|show)\b'''
+pattern = '''{git_ro}(status|diff|log|show)\b'''
 
 [[rule]]
 name = "allow:git-local"
 category = "allow"
 tool = "Bash"
-pattern = '''{git}(add|commit|switch|checkout\s+-b|worktree\s+add|stash|branch(?!.*\s-[dD]\b))\b'''
+pattern = '''{git_ro}(add|commit|merge|cherry-pick|revert|switch|checkout\s+-b|worktree\s+add|stash|branch(?!.*\s-[dD]\b))\b'''
 when_branch_default = false
+# only in the session's repo (a -C elsewhere, or a worktree outside the repo and /tmp, goes to the master)
+local_only = true
 
 [[rule]]
 name = "allow:dev-deps"
@@ -146,3 +169,49 @@ name = "allow:read"
 category = "allow"
 tool = "Read|Grep|Glob|LS"
 pattern = ''
+
+[[rule]]
+name = "allow:read-shell"
+category = "allow"
+tool = "Bash"
+pattern = '''^(cat|head|tail|wc|grep|egrep|fgrep|ls|stat|file|du|df|diff|cmp|cut|tr|column|nl|jq|basename|dirname|realpath|readlink|pwd|which|type|whoami|id|uname|date|echo|printf|true|false|test|\[|sleep|seq|md5sum|sha\d*sum|xxd|od|hexdump|strings|comm|paste|fold|rev|tac|read|shift|break|continue|wait|:)(?=\s|$)|^rg(?!.*\s--pre\b)(?=\s|$)|^tree(?!.*\s-o\b)(?=\s|$)|^sort(?!.*\s(-o|--output)\b)(?=\s|$)|^uniq(\s+-[\w-]+)*\s*$|^set\s+[-+]|^find(?!.*\s-(delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)\b)(?=\s|$)|^awk(?!.*(system|getline|[>|]))(?=\s|$)'''
+
+# xargs feeding a tool that no argument can make dangerous (cat, grep, head, wc, ls …: checked in code)
+[[rule]]
+name = "allow:xargs-read"
+category = "allow"
+tool = "Bash"
+pattern = '''^xargs\b'''
+
+[[rule]]
+name = "allow:sed-read"
+category = "allow"
+tool = "Bash"
+check = "sed_read_only"
+
+[[rule]]
+name = "allow:git-inspect"
+category = "allow"
+tool = "Bash"
+pattern = '''{git_ro}(grep|ls-files|ls-tree|cat-file|rev-parse|rev-list|merge-base|merge-tree|blame|describe|shortlog|for-each-ref|show-ref|show-branch|name-rev|range-diff|cherry|check-ignore|check-attr|count-objects|version|worktree\s+list|remote(\s+(-v|show|get-url)\b|\s*$)|config\s+--get(-regexp)?\b|branch\s+(--list|-a|-r|-vv?|--show-current|--contains|--merged|--no-merged)\b|stash\s+(list|show)\b|tag\s+(-l|--list)\b|fetch\b(?!.*:))'''
+
+[[rule]]
+name = "allow:gh-read"
+category = "allow"
+tool = "Bash"
+pattern = '''^gh\s+(pr|issue|run|release|repo|workflow|label)\s+(view|list|diff|checks|status)\b|^gh\s+(status|search)\b|^gh\s+api\b(?!.*(-X|--method)[\s=]*(POST|PUT|PATCH|DELETE))(?!.*\s(-f|-F|--field|--raw-field|--input)\b)'''
+
+# not inspect (its output holds the containers' environment, secrets included) nor compose config (it prints
+# values resolved from .env): those go to the master
+[[rule]]
+name = "allow:docker-read"
+category = "allow"
+tool = "Bash"
+pattern = '''^docker\s+(ps|images|logs|version|info|wait|top|port|history|(network|volume|image|container)\s+(ls|logs)|compose\s+(ps|ls|logs|images|top|version))\b'''
+
+# the managed session's own reports (orchAgent's protocol); a report's text is prose and isn't matched
+[[rule]]
+name = "allow:orch-report"
+category = "allow"
+tool = "Bash"
+pattern = '''^orch\s+(status|waiting|blocked|done|report|ask|whoami)\b'''

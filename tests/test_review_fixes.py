@@ -93,7 +93,7 @@ class I1SelfApprovalTest(Base):
                 v = policy.evaluate(self.cfg, "demo-app", "Write", {"file_path": str(path), "content": "x"},
                                     str(self.repo), "feat")
                 self.assertEqual(v.category, "floor")
-        self.assertEqual(self.bash("orch status working").category, "judge")
+        self.assertEqual(self.bash("orch status working").rule, "allow:orch-report")
 
 
 class I2MasterDeadTest(Base):

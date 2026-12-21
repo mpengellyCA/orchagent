@@ -1,5 +1,95 @@
 # Changelog
 
+## 0.2.8 (2026-12-21)
+
+- **Routine work no longer reaches the master.** One review session sent the master about 185 approvals in an
+  hour, nearly all read-only. Replaying them, 156 are now allowed by policy; what's left are real decisions
+  (`docker run`, scripts that write files, `gh pr edit`, worktrees outside the repo).
+- **Parser fixes** (these sent ordinary commands to the master):
+  - `2>&1`, `>&2` and `&>file` are redirections, not separators. Before, `git status 2>&1` left a stray `1`
+    that matched no rule.
+  - `R=../dir; grep x $R` no longer reads as a command called `dir`, and `B=$(git merge-base a b)` no longer
+    leaves `merge-base …` behind.
+  - `$( … )`, backticks, `<( … )` and `>( … )` stay whole when a command is split, and what runs inside them,
+    nested too, is checked as commands of its own. Process substitutions weren't checked before. Backticks
+    inside single quotes are text.
+  - Assignments, `for`/`case` headers and a block's closing `done`/`fi` run nothing and are allowed; what they
+    contain is still checked against deny and floor (`K=~/.ssh/id_rsa` is still floor:secrets).
+  - A heredoc's terminator line isn't a command, and the text of `orch status|waiting|blocked|done|ask` messages
+    isn't matched against rules (`orch waiting "the .env check is pending"` is not floor:secrets).
+- **New allow rules:** read-only shell tools (`cat`, `grep`, `ls`, `head`, `wc`, `find` without
+  `-delete`/`-exec`, `awk` without `system`/`getline`/redirects…), `sed` that can't write or run anything
+  (built-in check `sed_read_only`: no `-i`, `w`, `e`, `s///w`, `s///e` or `-f`), read-only git
+  (`allow:git-inspect`: `rev-list`, `merge-base`, `merge-tree`, `ls-tree`, `cat-file`, `grep`, `fetch` without a
+  refspec…), `gh` reads (`pr view|list|diff|checks`, `api` GETs), docker reads (`ps`, `logs`, `wait`, `inspect`
+  with a `--format` that leaves out the environment) and the session's own `orch` reports. Test runners now
+  include `phpunit`, `pest`, `artisan test` and `composer test`. `git merge`, `cherry-pick` and `revert` on a
+  non-default branch are `allow:git-local`.
+- **An allow needs a command the parser fully understands.** Allow rules match the command's unquoted words,
+  not its text, so quoting or escaping an option (`'-exec'`, `-ex\ec`, `-X 'DELETE'`) changes nothing. Then:
+  - Comments are dropped. A command with `$'…'`, `$"…"`, an unclosed quote or group, more than 16 levels of
+    nesting, or over 10,000 characters is never allowed. Floor rules still see a flat split of it.
+  - Allowed tools have their options checked the way the tool reads them (`ARGV_CHECKS`): abbreviated long
+    options (`git fetch --upload=…`, `git grep --open=…`, `sort --out=`), combined short ones (`sort -uo`) and
+    anything that writes or runs a program. The checks cover `find -exec`, `awk -f`/`-i inplace`/`system`,
+    `sort --compress-program`, `rg --pre`/`--hostname-bin`, `tree -o`/`-R`, `xxd -r`, `sed -l N`, `gh api` with
+    a body or a non-GET method, `gh --web`, `jq env`, a `git` merge strategy that isn't built in, git's global
+    options (only `-C`, `--no-pager` and the like; never `-c`, `--git-dir` or `--work-tree`), `make` (targets
+    and `-j`/`-k`/`-s` only: no `--eval`, `-f`, `-C` or `VAR=value`), `cargo --config`, and `go test -exec`.
+  - For those tools an argument that the shell expands can't turn into an option: a variable must be set once
+    in the same command to a plain literal (`H=abc; git show $H:f`), or be quoted after a literal prefix
+    (`"HEAD:$f"`, `--format="$F"`), or be an option's value (`-m "$msg"`), or come after `--`. Unquoted unknown
+    variables, brace expansion, and a glob or `"$f"` at the start of an argument go to the master. `xargs` may
+    only feed tools no argument can make dangerous (cat, grep, head, wc …); `watch`'s arguments are checked as
+    the script it runs.
+  - A path the shell computes must come from something the floors can see: a literal, the environment, a loop
+    over literals or globs, or a substitution that only lists or reads the repo (`find`, `git ls-files`,
+    `grep -l`, `head` … with no absolute or parent path). `cat "$(printf '~/.s%sh/id_rsa' s)"` goes to the
+    master: printf, echo, sed or tr could rebuild a secret's path out of pieces.
+  - No arithmetic that could run a command: bash evaluates `a[$(cmd)]` inside `$(( ))`, `test -v`, `read`,
+    `printf -v` and `${x:offset}`, even from single quotes or a variable's value. Those forms go to the master,
+    except arithmetic over plain numbers.
+  - A command that defines a function is never allowed (a later `cat` could be the function); its body is
+    checked like any command. A command word with a directory (`./bin/date`, `.claude/worktrees/w/cat`) is not
+    the tool of that name, except system bin directories and repo test runners (`vendor/bin/phpunit`).
+  - No variable that decides what runs is set (`PATH`, `LD_*`, `GIT_*`, `GH_*`, `HOME`, `PAGER`, `BASH_ENV`,
+    `MAKEFLAGS`, `RIPGREP_CONFIG_PATH` …), whether by assignment, `export`, `for VAR in`, `read VAR` or
+    `printf -v VAR` / `-vVAR`.
+  - Every output redirection stays local: inside the session's repo or `/tmp`. Never into a `.git/`
+    directory, and never into `.claude/` except `.claude/worktrees/` (and not a worktree's own `.claude/`).
+    Never into files that run commands later: `.husky/`, `.githooks/`, `.envrc`, `.mcp.json`,
+    `.pre-commit-config.yaml`, `.vscode/`, `.idea/`. `>&file` and `<>file` count as writes.
+    `echo x > /etc/hosts` or `cat a > ../other/a` goes to the master.
+  - `allow:git-local` only covers the session's repo (`local_only = true`): a `git -C` elsewhere, or a worktree
+    outside the repo, `/tmp` and a new sibling directory (`../app-review`), goes to the master.
+- **Floors see through spelling.** Deny and floor rules also match the unquoted words and the words as the
+  shell would expand them (`$HOME`, `${HOME}`, `~user`, `~+`, braces, short globs, `//`, `/./`, `..`, and
+  variables the command sets to literals or loops over). So `'git' push`, `cat ~/".ssh"/id_rsa`,
+  `cat ../../.ssh/id_rsa`, `cat ~/.{ssh,x}/id_rsa`, `H=~/.s; cat ${H}sh/id_rsa` and `cat .e*` are floor items.
+  Function bodies, `coproc`, `flock -c` and `bash -o … -c` are looked through. Private keys (`id_rsa` …) and
+  `/proc/*/environ` are secrets wherever they are.
+- **Fixes to `cd` tracking** (some predate 0.2.8): a directory the gate can't know (`cd $X`, `cd -`,
+  `cd -P x`, `pushd`, `(cd x; …)`, `CDPATH=… cd`) stays unknown instead of falling back to the session's
+  directory. Relative deletes there count as outside the repo, and relative redirects as not local. An unknown
+  branch counts as main, so `cd "$X" && git commit` is floor:default-branch, not allowed.
+- **Parser limits:** nesting no longer exhausts Python's stack (a RecursionError used to skip the gate). The git
+  prefix pattern no longer backtracks exponentially (`git --x --x … log` and `git -c -c … push` took over 10 s,
+  past the hook's timeout, which lets a command through unchecked). Long assignment, trailer and `cd` chains
+  stay linear. At most 24 globs are expanded per command and none under `/proc`, `/sys` or `/dev`; past that,
+  or if checking takes over 4 s, the command goes to the master instead of being allowed.
+- `.env.example`, `.env.sample`, `.env.template` and `.env.dist` aren't secrets. Every other `.env*` still is.
+- **The shipped policy is layered under yours.** Before, `orch setup` copied the template to
+  `<policy_dir>/policy.toml` and only that copy was read, so upgrades never brought new rules. Now the shipped
+  rules always load, and your file holds only your changes: same name and tool replaces, a new name adds,
+  `disabled = true` removes. An untouched copy written by an earlier setup is ignored, and `orch setup` replaces
+  it with the override stub. An edited copy keeps working: its rules override the shipped ones by name.
+- **Background sessions launch in `acceptEdits`** (CLI, dashboard, `orch launch`). Edits inside the project go
+  through, every command still reaches the gate, and the floor still holds secrets and global config. The
+  master switches a desktop session out of auto mode to `acceptEdits`.
+- Managed sessions are told to change files with Edit/Write rather than python or `sed -i` scripts, and to keep
+  read-only investigation apart from commands that change things. The master proposes a policy rule to the user
+  when it keeps approving the same routine call.
+
 ## 0.2.7 (2026-12-18)
 
 - **Bug fix:** heredoc text is no longer matched as commands. An `orch report - <<'EOF'` whose text said

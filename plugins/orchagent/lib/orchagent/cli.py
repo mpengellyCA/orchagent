@@ -139,7 +139,8 @@ def cmd_join(cfg, a):
     mode = sessions.live_get(cfg, sid).get("permissionMode")
     if mode in ("auto", "bypassPermissions", "dontAsk"):
         print(f"Permission mode: {mode}. The master can't approve prompts in this mode (auto's classifier "
-              f"ignores relayed approval). Tell {cfg.user_name} in one line; the master will switch it to default.")
+              f"ignores relayed approval). Tell {cfg.user_name} in one line; the master will switch it to "
+              f"acceptEdits.")
 
 
 def cmd_leave(cfg, a):
@@ -363,7 +364,8 @@ def cmd_send(cfg, a):
 def cmd_launch(cfg, a):
     from . import launcher
     try:
-        e = launcher.launch_bg(cfg, a.project, " ".join(a.task), name=a.name, permission=a.permission, model=a.model)
+        e = launcher.launch_bg(cfg, a.project, " ".join(a.task), name=a.name,
+                               permission=a.permission or launcher.DEFAULT_PERMISSION, model=a.model)
     except launcher.NotTrusted as ex:
         print(str(ex), file=sys.stderr)
         return 3
@@ -424,8 +426,9 @@ def cmd_setup(a):
         (cfg.state_dir / d).mkdir(parents=True, exist_ok=True)
     cfg.policy_dir.mkdir(parents=True, exist_ok=True)
     pol = cfg.policy_dir / "policy.toml"
-    if not pol.exists():
-        shutil.copyfile(PLUGIN_ROOT / "templates" / "policy.default.toml", pol)
+    if not pol.exists() or policy.is_untouched_copy(pol):
+        # your changes only: the shipped rules are layered underneath and arrive with each upgrade
+        shutil.copyfile(PLUGIN_ROOT / "templates" / "policy.local.toml", pol)
     print(f"orchAgent config written to {path}\n  user: {cfg.user_name}\n  workspaces: "
           f"{', '.join(map(str, cfg.workspace_roots))}\n  state: {cfg.state_dir}\n  policy: {pol}")
 
@@ -493,7 +496,7 @@ def parser():
     s.add_argument("project")
     s.add_argument("task", nargs="+")
     s.add_argument("--name")
-    s.add_argument("--permission", default="default")
+    s.add_argument("--permission", default=None, help="permission mode (default: acceptEdits)")
     s.add_argument("--model")
     sub.add_parser("snapshot", help="master: compact JSON state of every managed session")
     s = sub.add_parser("service", help="install, remove or check the dashboard's systemd user units")

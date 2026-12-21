@@ -12,6 +12,9 @@ from . import mailbox, sessions, store
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 RC_URL = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9_-]+")
 PERMS = ("auto", "acceptEdits", "plan", "default", "manual", "dontAsk")
+# Edits inside the project go through without a prompt; every command still reaches the gate (and the floor
+# still holds secrets and global config). Not auto: its classifier ignores approvals relayed by the master.
+DEFAULT_PERMISSION = "acceptEdits"
 NOT_TRUSTED = ("Folder not trusted yet: open it once in Claude Code (or the desktop app) and accept the trust "
                "prompt, then retry.")
 _agents_cache = {"t": 0, "v": []}
@@ -128,11 +131,11 @@ def _start_bg(cfg, cwd, name, prompt, permission, model, rc, resume=None):
     return bg, sid
 
 
-def launch_bg(cfg, project, prompt, name=None, permission="default", model=None, rc=True):
+def launch_bg(cfg, project, prompt, name=None, permission=DEFAULT_PERMISSION, model=None, rc=True):
     cwd = project_dir(cfg, project)
     if not is_trusted(cwd):
         raise NotTrusted(NOT_TRUSTED)
-    permission = permission if permission in PERMS else "default"
+    permission = permission if permission in PERMS else DEFAULT_PERMISSION
     name = re.sub(r"[^\w .:-]", "", (name or f"{Path(project).name} task"))[:60] or "orchAgent task"
     key = os.urandom(5).hex()
     bg, sid = _start_bg(cfg, cwd, name, preamble(cfg) + prompt.strip(), permission, model, rc)

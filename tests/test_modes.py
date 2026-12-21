@@ -40,8 +40,10 @@ class ModesTest(unittest.TestCase):
     def manage(self):
         sessions.register(self.cfg, "s1", "task", str(self.proj), "joined")
 
-    def test_launch_defaults_to_default_mode(self):
-        self.assertEqual(inspect.signature(launcher.launch_bg).parameters["permission"].default, "default")
+    def test_launch_defaults_to_accept_edits(self):
+        # edits in the project need no approval; commands still reach the gate. Never auto (see module doc).
+        self.assertEqual(inspect.signature(launcher.launch_bg).parameters["permission"].default, "acceptEdits")
+        self.assertEqual(launcher.DEFAULT_PERMISSION, "acceptEdits")
 
     def test_permission_mode_recorded_and_in_snapshot(self):
         self.manage()

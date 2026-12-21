@@ -1,6 +1,6 @@
 {
   "name": "orchagent",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "description": "Mission Control for Claude Code: a master session that supervises project sessions, gates their permissions and answers their questions.",
   "license": "GPL-3.0-only",
   "homepage": "https://github.com/mpengellyCA/orchagent",

@@ -128,7 +128,7 @@ def main():
 
     elif event == "PermissionDenied":
         # auto mode's classifier blocked a call. It trusts only the human's own words, so a relayed approval
-        # can't lift it: tell the master (it can switch the session to default mode, or ask the user).
+        # can't lift it: tell the master (it can switch the session to acceptEdits, or ask the user).
         if managed:
             from orchagent import gate, policy
             inp = data.get("tool_input") or {}
