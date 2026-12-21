@@ -116,12 +116,28 @@ def _group_closed(s, i, end):
     return end <= len(s) and s[end - 1] == ("`" if s[i] == "`" else ")") and end - i >= 2
 
 
+_WORD_BREAK = " \t\n;|&("
+
+
+def _starts_word(command, i, esc, cont):
+    """Does position i start a word, for `#`? Not right after an escape (`a\ #`); after a line continuation
+    (backslash-newline, which bash removes) it depends on what came before the backslash."""
+    if i == 0:
+        return True
+    if i == cont:
+        j = i - 3  # the character before the backslash
+        while j >= 1 and command[j - 1:j + 1] == "\\\n":
+            j -= 2  # several continuations in a row
+        return j < 0 or (command[j] in _WORD_BREAK and j + 1 != esc)
+    return command[i - 1] in _WORD_BREAK and i != esc
+
+
 def _lex(command):
     """Drop comments (`#` starting a word, to the end of the line) and say whether the command is something
     this parser fully understands: no ANSI-C or locale quoting ($'…', $"…"), every quote and group closed, no
     comment inside a group. Only a command that parses may be allowed without review."""
     out, i, q, n, ok = [], 0, None, len(command), True
-    esc = -1  # the index just after the last backslash escape: `a\ #` is one word, no comment
+    esc = cont = -1  # just after the last backslash escape / line continuation
     while i < n:
         c = command[i]
         if q == "'":
@@ -133,7 +149,10 @@ def _lex(command):
         if c == "\\":
             out.append(command[i:i + 2])
             i += 2
-            esc = i
+            if command[i - 1:i] == "\n":
+                cont = i  # a line continuation: bash removes it
+            else:
+                esc = i
             continue
         if _opens_group(command, i, q == '"'):
             end = _group_end(command, i)
@@ -150,7 +169,7 @@ def _lex(command):
             ok = False
         elif c in "'\"":
             q = c
-        elif c == "#" and (i == 0 or (command[i - 1] in " \t\n;|&(" and i != esc)):
+        elif c == "#" and _starts_word(command, i, esc, cont):
             j = command.find("\n", i)
             i = n if j < 0 else j
             continue
@@ -457,7 +476,7 @@ def _drop_text_heredocs(command):
     out, last, i, n = [], 0, 0, len(command)
     stack = ["n"]  # n: normal, s: '…', d: "…", c: $( … )
     skip_at = skip_to = None
-    esc = -1  # just after the last backslash escape
+    esc = cont = -1  # just after the last backslash escape / line continuation
     while i < n:
         if i == skip_at:  # reached the heredoc's body: jump past its terminator line
             i, skip_at = skip_to, None
@@ -470,7 +489,10 @@ def _drop_text_heredocs(command):
             continue
         if c == "\\":
             i += 2
-            esc = i
+            if command[i - 1:i] == "\n":
+                cont = i
+            else:
+                esc = i
             continue
         if command.startswith("$(", i):
             stack.append("c")
@@ -485,7 +507,7 @@ def _drop_text_heredocs(command):
             stack.append("s" if c == "'" else "d")
         elif c == ")" and top == "c":
             stack.pop()
-        elif c == "#" and (i == 0 or (command[i - 1] in " \t\n;|&(" and i != esc)):
+        elif c == "#" and _starts_word(command, i, esc, cont):
             j = command.find("\n", i)  # a comment: a `<<` in it is no heredoc
             i = n if j < 0 else j
             continue

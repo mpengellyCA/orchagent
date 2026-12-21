@@ -589,6 +589,11 @@ class RedTeamTest(unittest.TestCase):
             ("echo a\\ #'\ncat <<EOF\n'; git push origin main\nEOF", "floor:push"),
             ("echo a\\ #; git push origin main", "floor:push"),
             ("echo a\\\\ # comment\ngit status", "allow"),  # an escaped backslash, then a real comment
+            # a line continuation is removed: what comes before the backslash decides
+            ("echo a \\\n#'\ngit push origin main\n# '", "floor:push"),
+            ("echo x \\\n#;cat <<EOF\ngit push origin main\nEOF", "floor:push"),
+            ("echo x \\\n\\\n#'\ngit push origin main\n# '", "floor:push"),
+            ("echo a\\\n#'\ngit push origin main\n# '", "allow"),  # a#' is one word: the quote is text
         ])
 
     def test_gh_stays_on_its_host(self):
