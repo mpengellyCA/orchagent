@@ -63,6 +63,9 @@ class FullReviewPolicyTest(unittest.TestCase):
         (self.repo / "cfg").symlink_to(fake / ".aws")
         with mock.patch.object(Path, "home", return_value=fake):
             self.assertEqual(self.rule("cat cfg/credentials"), "floor:secrets")
+            (self.repo / "creds").symlink_to(fake / ".aws" / "credentials")
+            self.assertEqual(self.rule("cat creds"), "floor:secrets")
+            self.assertEqual(self.rule("cat cr?ds"), "floor:secrets")
 
 
 class FullReviewGateTest(unittest.TestCase):

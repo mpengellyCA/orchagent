@@ -1292,11 +1292,13 @@ def _expand1(w, cwd):
             hits = list(itertools.islice(glob.iglob(pat), 50)) if pat else []
         except (OSError, RecursionError, ValueError):
             hits = []
-        return " ".join(hits) if hits else w
+        return " ".join(_expand1(h, cwd) if os.path.isabs(h) else h for h in hits) if hits else w
     if os.path.isabs(w) or (cwd and ("/" in w or w.startswith("."))):
         p = os.path.normpath(os.path.join(cwd or "/", w))
         real = os.path.realpath(p) if len(p) < 4096 else p
         return p if real == p else p + " " + real  # a symlink to a secret directory resolves too
+    if cwd and len(w) < 256 and os.path.islink(os.path.join(cwd, w)):
+        return w + " " + os.path.realpath(os.path.join(cwd, w))  # `cat creds`, creds -> ~/.aws/credentials
     return w
 
 

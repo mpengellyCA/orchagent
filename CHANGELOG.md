@@ -121,7 +121,7 @@
     are refused as file names in `live/` and `mailbox/`.
   - Claude Code's credentials (`~/.claude/.credentials.json`, `~/.claude.json`, `~/.config/claude/`) are a
     `floor:secrets` for reads, as `~/.aws` is. Option values (`--to-file=../../.aws/credentials`) and
-    symlinks resolve to the path they name. `sed` `r`/`R` (read a file) no longer allows.
+    symlinks (a bare name, a glob hit or a path) resolve to the path they name. `sed` `r`/`R` (read a file) no longer allows.
   - A user's approval only unlocks a floor call if it was given for a floor. Approving `git push` on a
     feature branch doesn't carry over once the session is on `main`. Running a command outside the sandbox
     is a different request from running it inside. A session grant for a command containing `*` adds no
