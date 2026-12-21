@@ -8,6 +8,7 @@ at turn boundaries, and the permission gate.
 import re
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -15,10 +16,42 @@ PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN / "lib"))
 
 _cfg = None
+_state = {"printed": False, "managed": False, "event": ""}
+# Claude Code kills a hook at its timeout (hooks.json) and then runs the tool call unchecked. Stop short of it.
+WATCHDOG = {"PreToolUse": 8.0, "PermissionRequest": 85.0}
+
+
+class HookTimeout(BaseException):
+    """The hook is about to be killed by Claude Code: unwind (cleanup runs) and answer safely."""
 
 
 def out(obj):
+    if _state["printed"]:
+        return
+    _state["printed"] = True
     sys.stdout.write(json.dumps(obj))
+    sys.stdout.flush()
+
+
+def _on_alarm(signum, frame):
+    if _state["event"] == "PreToolUse":
+        # the floor check didn't finish: a managed session's call is asked, not let through (an ask raises a
+        # PermissionRequest, which routes it to the master)
+        if _state["managed"]:
+            out({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                        "permissionDecisionReason": "orchAgent couldn't check this call in time"}})
+        os._exit(0)
+    raise HookTimeout()  # PermissionRequest: unwind the hold (its cleanup runs); printing nothing shows the dialog
+
+
+def _arm(event):
+    secs = WATCHDOG.get(event)
+    if secs:
+        try:
+            signal.signal(signal.SIGALRM, _on_alarm)
+            signal.setitimer(signal.ITIMER_REAL, secs)
+        except (ValueError, OSError, AttributeError):
+            pass
 
 
 def protocol(cfg):
@@ -54,6 +87,8 @@ def main():
     event = sys.argv[1] if len(sys.argv) > 1 else ""
     if os.environ.get("ORCH_JUDGE"):
         return
+    _state["event"] = event
+    _arm(event)
     from orchagent import config
     try:
         cfg = _cfg = config.load()
@@ -69,11 +104,13 @@ def main():
     if not sid:
         return
     cwd = data.get("cwd") or os.getcwd()
-    managed = sessions.managed_entry(cfg, sid)
+    managed = sessions.managed_entry(cfg, sid, cwd)
+    _state["managed"] = bool(managed)
     if not managed and not cfg.in_workspace(cwd):
         return
     base = {"cwd": cwd, "transcript": data.get("transcript_path"), "managed": bool(managed),
             "managedName": (managed or {}).get("name"), "pid": os.getppid(),
+            "claudePid": sessions.claude_ancestor_pid() if event in ("SessionStart", "UserPromptSubmit") else None,
             "permissionMode": data.get("permission_mode")}
 
     if event == "SessionStart":
@@ -110,14 +147,14 @@ def main():
     elif event == "PreToolUse":
         inp = data.get("tool_input") or {}
         hint = inp.get("description") or inp.get("command") or inp.get("file_path") or inp.get("pattern") or ""
-        sessions.live_update(cfg, sid, **base, state="busy", tool=f"{data.get('tool_name')}: {str(hint)[:120]}",
-                             toolAt=store.now(), needs="")
-        sessions.note_tool(cfg, sid, f"{data.get('tool_name')}: {str(hint)[:80]}")
-        if managed:
+        if managed:  # the gate first: its answer must not wait behind live-state bookkeeping
             from orchagent import gate
             res = gate.pre_tool_use(cfg, data)
             if res:
                 out(res)
+        sessions.live_update(cfg, sid, **base, state="busy", tool=f"{data.get('tool_name')}: {str(hint)[:120]}",
+                             toolAt=store.now(), needs="")
+        sessions.note_tool(cfg, sid, f"{data.get('tool_name')}: {str(hint)[:80]}")
 
     elif event == "PermissionRequest":
         if managed:
@@ -197,4 +234,8 @@ if __name__ == "__main__":
     except BaseException as e:  # never break a session
         if not isinstance(e, SystemExit):
             _log_error(e)
+            if _state["event"] == "PreToolUse" and _state["managed"]:
+                # the gate failed: a managed session's call is asked (and routed), not let through unchecked
+                out({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                            "permissionDecisionReason": "orchAgent couldn't check this call"}})
     sys.exit(0)

@@ -69,9 +69,33 @@ def lineage(entry) -> set:
     return {i for i in [entry.get("sessionId"), *(entry.get("previousIds") or [])] if i}
 
 
-def managed_entry(cfg, session_id):
-    """The active registry entry for a CLI session id (its current id, an id it had before a resume, or
-    through its desktop session), else None."""
+ADOPT_SECONDS = 600  # a launched or woken background session claims its entry within this
+
+
+def _under(path, base):
+    p, b = os.path.realpath(str(path)), os.path.realpath(str(base))
+    return p == b or p.startswith(b.rstrip("/") + "/")
+
+
+def _adopt(cfg, key, session_id, how):
+    """Write a session id into the entry it belongs to (the old id, if any, joins previousIds)."""
+    with registry(cfg) as reg:
+        for x in reg:
+            if x.get("key") == key:
+                if x.get("sessionId") and x["sessionId"] != session_id:
+                    x.setdefault("previousIds", []).append(x["sessionId"])
+                x["sessionId"] = session_id
+                x.pop("launchingAt", None)
+                x.setdefault("history", []).append({"ts": store.now(), "event": f"adopted ({how})"})
+                return dict(x)
+    return None
+
+
+def managed_entry(cfg, session_id, cwd=None):
+    """The active registry entry for a CLI session id: its current id, an id it had before a resume, its
+    desktop session (the id is recorded then), or, given the call's cwd, a background session launched or
+    woken in that folder in the last few minutes whose id isn't known yet (it is gated from its first call,
+    not from whenever `claude agents` reports it). Else None."""
     if not session_id:
         return None
     reg = store.read(_registry_path(cfg), [])
@@ -86,8 +110,30 @@ def managed_entry(cfg, session_id):
     if desk:
         m = desktop_cli_ids(set(desk))
         if session_id in m:
-            return desk[m[session_id]]
+            e = desk[m[session_id]]
+            return _adopt(cfg, e["key"], session_id, "desktop") or e if e.get("key") else e
+    if cwd:
+        now = time.time()
+        pending = sorted((e for e in live if e.get("launchingAt") and now - e["launchingAt"] < ADOPT_SECONDS
+                          and _under(cwd, e.get("launchingCwd") or e.get("cwd") or "/")),
+                         key=lambda e: e["launchingAt"])
+        if pending and pending[0].get("key"):
+            return _adopt(cfg, pending[0]["key"], session_id, "launch")
     return None
+
+
+def resolve_desktop(cfg):
+    """Record the CLI session id of desktop entries that don't have one yet (the watcher and `orch` need it)."""
+    reg = store.read(_registry_path(cfg), [])
+    missing = {e["desktopId"]: e for e in reg if e.get("desktopId") and not e.get("sessionId")
+               and e.get("status") == "active" and e.get("key")}
+    if not missing:
+        return 0
+    found = desktop_cli_ids(set(missing))
+    for cli_id, desk in found.items():
+        if cli_id:
+            _adopt(cfg, missing[desk]["key"], cli_id, "desktop")
+    return len(found)
 
 
 def session_id_from_process():
@@ -99,6 +145,7 @@ def session_id_from_process():
     if env:
         return env, None
     pid = os.getppid()
+    by_pid = None
     for _ in range(12):
         f = _cli_sessions() / f"{pid}.json"
         if f.exists():
@@ -106,6 +153,10 @@ def session_id_from_process():
                 return json.loads(f.read_text()).get("sessionId"), pid
             except Exception:
                 return None, pid
+        if by_pid is None:
+            by_pid = _live_claude_pids(cfg_dir=None)
+        if pid in by_pid:  # a background session isn't in ~/.claude/sessions: its hooks recorded its pid
+            return by_pid[pid], pid
         try:
             with open(f"/proc/{pid}/stat") as fh:
                 pid = int(fh.read().rsplit(")", 1)[1].split()[1])
@@ -114,6 +165,39 @@ def session_id_from_process():
         if pid <= 1:
             break
     return None, None
+
+
+def _live_claude_pids(cfg_dir=None):
+    """{claude pid: session id} from live state, for sessions that haven't ended."""
+    try:
+        from . import config
+        cfg = config.load()
+    except Exception:
+        return {}
+    out = {}
+    for f in (cfg.state_dir / "live").glob("*.json"):
+        d = store.read(f, {})
+        if d.get("claudePid") and d.get("state") != "ended" and d.get("sessionId"):
+            out[int(d["claudePid"])] = d["sessionId"]
+    return out
+
+
+def claude_ancestor_pid(max_depth=6):
+    """The nearest ancestor process that is Claude Code (a hook runs under it, possibly through a shell)."""
+    pid = os.getppid()
+    for _ in range(max_depth):
+        try:
+            argv = [a for a in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="ignore").split("\0") if a]
+            if argv and ("claude" in os.path.basename(argv[0]) or any("claude" in os.path.basename(a)
+                                                                         for a in argv[1:2])):
+                return pid
+            with open(f"/proc/{pid}/stat") as fh:
+                pid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except Exception:
+            return None
+        if pid <= 1:
+            return None
+    return None
 
 
 def is_print_mode(argv) -> bool:

@@ -48,6 +48,7 @@ are your instruments; the outcome is your job.
 | Line | Do |
 |---|---|
 | `APPROVAL p42 <project> <tool>: <what> (<rule>)` | Judge it (below), then `orch decide p42 allow "<why>"`, `orch decide p42 deny "<why>; instead <alternative>"`, or escalate. |
+| `APPROVAL p42 <project> Bash: pytest (judge:unreviewed-code) review: <files>: <why>` | A test, build or dev-install run would execute code the session changed, and the scan flagged lines in it (`orch pending` shows each one). Read the flagged lines in the files before deciding: the scan only points, it doesn't judge. Approve `once`; the approval covers those files as they are now, and a later change to them is checked again. Escalate anything that touches secrets, pushes, or reaches outside the repo. |
 | `ASK q17 <project>: <question> [recommend X]` | Answer from what you know, quoting your source: `orch answer q17 "<answer> (per <source>)"`. Otherwise escalate. |
 | `ANSWERED_IN_SESSION q17` | The user answered in the child. Don't relay or re-ask. |
 | `BLOCKED` / `NEEDS_INPUT` | Look at the session (`orch snapshot`); unblock it with a decision, an answer or a message, or escalate. |

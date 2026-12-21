@@ -222,6 +222,9 @@ def cmd_pending(cfg, a):
         what = " ".join(_what(it).split())[:100]
         print(f"{it['id']:<6} {it['status']:<9} {_age(it.get('createdAt')):>4}  {it.get('project') or '-'}  "
               f"[{it.get('rule') or it.get('type')}]  {what}")
+        for r in it.get("review") or []:  # what the changed-code scan flagged, for the master to read
+            where = f"{r.get('file')}:{r['line']}" if r.get("line") else r.get("file")
+            print(f"         {where}  {r.get('why')}  | {' '.join(str(r.get('text') or '').split())[:90]}")
 
 
 def _git(cwd, *args):
@@ -304,6 +307,9 @@ def cmd_relay(cfg, a):
 def _managed(cfg, key):
     """A managed session by registry key, session id, project or name."""
     from . import launcher
+    if not key:
+        raise ValueError("no session given")
+    sessions.resolve_desktop(cfg)  # a desktop session launched from the dashboard: record its id first
     e = launcher.find(cfg, key) or next((x for x in sessions.active_entries(cfg)
                                          if key in (x.get("project"), x.get("name"), x.get("sessionId"))), None)
     if not e:
@@ -311,10 +317,17 @@ def _managed(cfg, key):
     return e
 
 
+def _started(e):
+    if not e.get("sessionId"):
+        raise ValueError(f"{e.get('name') or e.get('key')} hasn't started yet (no Claude session id): try again "
+                         "once it has made its first call")
+    return e
+
+
 def cmd_expect(cfg, a):
     """Master: say what a session should have done by when. If it falls due without a done report, the
     watcher sends a CHECKIN so you look again."""
-    e = _managed(cfg, a.key)
+    e = _started(_managed(cfg, a.key))
     if a.clear:
         sessions.live_update(cfg, e["sessionId"], expect={})
         print(f"{e.get('name')}: expectation cleared (default check-ins every {cfg.checkin_minutes} min while working)")
@@ -335,10 +348,12 @@ def cmd_retire(cfg, a):
         raise ValueError('usage: orch retire <key> "<why: finished / superseded by X>"')
     with sessions.registry(cfg) as reg:
         for x in reg:
-            if x.get("sessionId") == e["sessionId"]:
+            # by key: entries with no session id yet all have sessionId None
+            if x.get("key") == e.get("key") if e.get("key") else x.get("sessionId") == e["sessionId"]:
                 x["status"] = "retired"
                 x.setdefault("history", []).append({"ts": store.now(), "event": "retired", "reason": reason})
-    sessions.live_update(cfg, e["sessionId"], managed=False)
+    if e.get("sessionId"):
+        sessions.live_update(cfg, e["sessionId"], managed=False)
     print(f"{e.get('name')}: retired ({reason}); no more oversight lines for it")
 
 
@@ -351,7 +366,7 @@ def cmd_send(cfg, a):
     text = text.strip()
     if not text:
         raise ValueError("empty message")
-    e = _managed(cfg, a.key)
+    e = _started(_managed(cfg, a.key))
     if e.get("kind") == "background":
         out = launcher.message(cfg, e["key"], text, kind="message", sender="master", interrupt=a.interrupt)
     else:

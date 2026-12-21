@@ -148,5 +148,8 @@ def write_default(path, **overrides) -> Path:
     lines.append("\n[notify]")
     lines += [f"{k} = {_toml_value(vals[k])}" for k in NOTIFY]
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n")
+    # atomically: a hook reading it mid-write would find no config and skip the gate
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text("\n".join(lines) + "\n")
+    tmp.replace(path)
     return path

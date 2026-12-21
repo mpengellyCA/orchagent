@@ -129,6 +129,31 @@
   - The dashboard refuses a GET whose Host isn't `127.0.0.1` or `localhost` on its port, so DNS rebinding
     can't read it. Tooltips and attention severities can't carry markup (a session title could run script).
   - A retired session is no longer gated. A failed wake puts the messages it took back in the mailbox.
+- **Changed code is checked before tests run it.** A test, build or dev-install run (`allow:tests`, `allow:build`,
+  `allow:dev-deps`) executes the repo's code, and the session may have just written it. Code added since the gate
+  first saw the repo (committed, uncommitted, untracked, or written with a file tool into an ignored folder such as
+  `node_modules`) must pass the same guards as a command:
+  - command lines in Makefiles, justfiles, shell scripts and package.json/composer.json scripts must each be
+    allowed by the policy;
+  - other code may not match a deny or floor rule, and may not run processes, use the network or dynamic code,
+    decode hidden text, or reach outside the repo. Comment lines are skipped.
+
+  Anything flagged sends the run to the master (`judge:unreviewed-code`), and `orch pending` lists the flagged
+  lines. An approval covers those files as they are; a later change is checked again. Clean files are remembered,
+  so a normal edit-and-test loop doesn't reach the master. It's a static check: it raises the bar, it can't prove
+  code safe.
+- **The gate holds when it runs out of time.** A check that doesn't finish (too slow, a parser error, too many
+  globs) is asked rather than let through, and a watchdog does the same if the hook nears Claude Code's 10 s
+  limit (a stalled git call or a held lock used to let a floor command run unchecked). The gate answers before it
+  writes live state. Git calls share the check's 4 s budget, and the offline judge gets only what's left of the
+  permission hook's 90 s. `orch setup` writes the config atomically.
+- **Background sessions are gated from their first call.** The launcher registers a session before starting it,
+  and the session's first hook call claims the entry. Before, it ran ungated until `claude agents` reported its id,
+  or for good if that never happened. A session is woken by one process at a time, and `orch` finds a background
+  session through the process tree.
+- **Desktop sessions launched from the dashboard record their session id** at their first hook call (and the
+  watcher and `orch` look it up too). They used to stay invisible to oversight; `orch retire` retired every such
+  session at once, and `orch send` wrote to a mailbox nobody read.
 - **Background sessions launch in `acceptEdits`** (CLI, dashboard, `orch launch`). Edits inside the project go
   through, every command still reaches the gate, and the floor still holds secrets and global config. The
   master switches a desktop session out of auto mode to `acceptEdits`.

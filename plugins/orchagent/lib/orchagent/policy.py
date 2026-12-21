@@ -811,10 +811,18 @@ def rules(cfg):
     return _layer(base, over) if over else base
 
 
+def _git_left(cap=2.0):
+    """Seconds a git call may take: what's left of this check's budget (it runs before the deadline test)."""
+    d = _budget.get("deadline")
+    return cap if d is None else min(cap, d - time.monotonic())
+
+
 def _git_toplevel(cwd):
     try:
+        if _git_left() <= 0.05:
+            return cwd  # out of time: the folder itself (narrower than the repo, never wider)
         r = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
-                           timeout=2)
+                           timeout=_git_left())
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.strip()
     except Exception:
@@ -1896,9 +1904,12 @@ def _git_dir(seg, cur_dir):
 
 
 def _git_branch(d):
+    """The branch at d, or None (unknown: a main-only floor still applies)."""
     for args in (["symbolic-ref", "--short", "-q", "HEAD"], ["rev-parse", "--abbrev-ref", "HEAD"]):
         try:
-            r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=2)
+            if _git_left() <= 0.05:
+                return None
+            r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=_git_left())
             if r.returncode == 0 and r.stdout.strip():
                 return r.stdout.strip()
         except Exception:

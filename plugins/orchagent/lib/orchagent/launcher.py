@@ -138,16 +138,43 @@ def launch_bg(cfg, project, prompt, name=None, permission=DEFAULT_PERMISSION, mo
     permission = permission if permission in PERMS else DEFAULT_PERMISSION
     name = re.sub(r"[^\w .:-]", "", (name or f"{Path(project).name} task"))[:60] or "orchAgent task"
     key = os.urandom(5).hex()
-    bg, sid = _start_bg(cfg, cwd, name, preamble(cfg) + prompt.strip(), permission, model, rc)
-    entry = {"key": key, "id": bg, "sessionId": sid, "name": name, "project": project, "cwd": str(cwd),
+    # registered before it starts: its first hook call claims the entry (launchingAt), so it is gated from
+    # the start rather than from whenever `claude agents` reports its id
+    entry = {"key": key, "id": None, "sessionId": None, "name": name, "project": project, "cwd": str(cwd),
              "kind": "background", "permission": permission, "model": model, "rc": rc, "prompt": prompt[:4000],
-             "createdAt": store.now(), "status": "active", "rcUrl": None,
-             "history": [{"ts": store.now(), "event": "launched", "bg": bg}]}
+             "createdAt": store.now(), "status": "active", "rcUrl": None, "launchingAt": time.time(),
+             "history": []}
     with sessions.registry(cfg) as reg:
         reg.append(entry)
+    try:
+        bg, sid = _start_bg(cfg, cwd, name, preamble(cfg) + prompt.strip(), permission, model, rc)
+    except Exception:
+        forget(cfg, key)
+        raise
+    with sessions.registry(cfg) as reg:
+        for x in reg:
+            if x.get("key") == key:
+                x["id"] = bg
+                if sid:
+                    _settle_id(x, sid)
+                x["history"].append({"ts": store.now(), "event": "launched", "bg": bg})
+                entry = dict(x)
     if rc:
         threading.Thread(target=_capture_rc_url, args=(cfg, bg, key), daemon=True).start()
     return entry
+
+
+def _settle_id(x, sid, old=None):
+    """`claude agents` reported the session's id: it wins over an id a hook call adopted by folder (another
+    session started in the same folder at the same time could have claimed the entry first). `old` is the
+    id it had before a wake: it stays in previousIds."""
+    if x.get("sessionId") and x["sessionId"] not in (sid, old):
+        x.setdefault("history", []).append({"ts": store.now(), "event": f"id corrected from {x['sessionId']}"})
+    if old and old != sid and old not in (x.get("previousIds") or []):
+        x.setdefault("previousIds", []).append(old)
+    x["sessionId"] = sid
+    x.pop("launchingAt", None)
+    x.pop("launchingCwd", None)
 
 
 def _claude_home() -> Path:
@@ -238,9 +265,38 @@ def message(cfg, key, text, kind="message", sender="user", interrupt=False):
         # resuming from the wrong folder starts a blank session and the message is lost: leave it queued
         return {"delivery": "left in its mailbox: can't find this session's conversation to resume it "
                             "(not starting a blank session)", "resumed": False}
+    lock = _wake_lock(cfg, key)
+    if lock is None:
+        # another process is waking it right now: this message is in the mailbox, delivered at its next turn
+        return {"delivery": "queued; the session is being woken already and gets this at its next turn end"}
+    try:
+        return _wake(cfg, key, e, cwd, a, state)
+    finally:
+        lock.close()
+
+
+def _wake_lock(cfg, key):
+    """One wake per session at a time (two would start two `claude --bg` on the same conversation)."""
+    import fcntl
+    d = cfg.state_dir / "locks"
+    d.mkdir(parents=True, exist_ok=True)
+    fh = open(d / f"wake-{re.sub(r'[^\w-]', '', key)}.lock", "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except OSError:
+        fh.close()
+        return None
+
+
+def _wake(cfg, key, e, cwd, a, state):
     if a and a.get("pid"):
         run(cfg, ["stop", a["id"]], timeout=30)
         time.sleep(1.5)
+    with sessions.registry(cfg) as reg:  # the resumed session's first hook call claims the entry
+        for x in reg:
+            if x.get("key") == key:
+                x["launchingAt"], x["launchingCwd"] = time.time(), cwd
     mail = mailbox.take(cfg, e["sessionId"])
     try:
         bg, sid = _start_bg(cfg, cwd, e["name"], mailbox.format(cfg, mail), e.get("permission") or "default",
@@ -249,6 +305,11 @@ def message(cfg, key, text, kind="message", sender="user", interrupt=False):
         for m in mail:  # the resume failed: the messages go back, undelivered
             mailbox.post(cfg, e["sessionId"], m.get("text", ""), sender=m.get("from") or m.get("sender") or "user",
                          kind=m.get("kind") or "message")
+        with sessions.registry(cfg) as reg:
+            for x in reg:
+                if x.get("key") == key:
+                    x.pop("launchingAt", None)
+                    x.pop("launchingCwd", None)
         raise
     old_ids = set()
     with sessions.registry(cfg) as reg:
@@ -258,17 +319,17 @@ def message(cfg, key, text, kind="message", sender="user", interrupt=False):
                 if cwd != x.get("cwd"):  # it moved (into a worktree): resume from there next time too
                     x.setdefault("launchCwd", x.get("cwd"))
                     x["cwd"] = cwd
-                if sid and sid != x.get("sessionId"):
-                    # the resumed session has a new id: the registry follows it, and the gate, mailbox and
-                    # notices resolve the old ids through previousIds (sessions.lineage)
-                    x.setdefault("previousIds", []).append(x.get("sessionId"))
-                    x["sessionId"] = sid
-                    old_ids = sessions.lineage(x) - {sid}
+                if sid:
+                    # the resumed session may have a new id (or a hook call already adopted it): the registry
+                    # follows it, and the gate, mailbox and notices resolve old ids through previousIds
+                    _settle_id(x, sid, old=e["sessionId"])
+                old_ids = sessions.lineage(x) - {x.get("sessionId")}
                 x["rcUrl"] = None
                 x["status"] = "active"
                 x.setdefault("history", []).append({"ts": store.now(), "event": "woken with message", "bg": bg})
     for old in old_ids:  # mail that reached an old id (a notice addressed by a queue item's sessionId)
-        mailbox.move(cfg, old, sid)
+        if sid:
+            mailbox.move(cfg, old, sid)
     if e.get("rc", True):
         threading.Thread(target=_capture_rc_url, args=(cfg, bg, key), daemon=True).start()
     return {"delivery": ("interrupted and " if state == "busy" else "") + "session resumed with your message"}
