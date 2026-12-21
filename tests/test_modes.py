@@ -77,6 +77,7 @@ class ModesTest(unittest.TestCase):
         with mock.patch.object(launcher, "agents", return_value=[{"id": "abc123", "pid": 99, "status": "busy"}]), \
                 mock.patch.object(launcher, "agent_state", return_value={"id": "abc123", "pid": 99}), \
                 mock.patch.object(launcher, "run", return_value=(0, "")) as run, \
+                mock.patch.object(launcher, "resume_dir", return_value=str(self.proj)), \
                 mock.patch.object(launcher, "_start_bg", return_value=("bg2", "s5")) as start:
             code, out, err = run_cli("send", "bgkey", "--interrupt", "-", sid=None, stdin="[orchAgent] change course")
         self.assertEqual(code, 0, err)

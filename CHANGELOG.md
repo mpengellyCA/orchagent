@@ -106,6 +106,11 @@
   it with the override stub. An edited full copy of an old template stays the whole policy, as before (you may
   have removed shipped rules on purpose); `orch setup` says so, and keeping only your changes in it switches
   it to layering.
+- **Bug fix:** waking a background session with a message resumes it from the folder its conversation is
+  filed under. A session that had moved into a worktree was resumed from the folder saved at launch, where
+  `claude --resume` couldn't find the conversation: it started a blank session and the message was lost. If
+  the conversation can't be found, the message now stays in the session's mailbox and nothing is restarted.
+  (Reported by the orchAgent master.)
 - **Background sessions launch in `acceptEdits`** (CLI, dashboard, `orch launch`). Edits inside the project go
   through, every command still reaches the gate, and the floor still holds secrets and global config. The
   master switches a desktop session out of auto mode to `acceptEdits`.

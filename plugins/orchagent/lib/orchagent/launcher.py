@@ -150,6 +150,50 @@ def launch_bg(cfg, project, prompt, name=None, permission=DEFAULT_PERMISSION, mo
     return entry
 
 
+def _claude_home() -> Path:
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+
+
+def _project_key(path) -> str:
+    """The name Claude Code gives a folder's directory under ~/.claude/projects."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
+
+
+def _recent_cwds(transcript, tail=262144):
+    """The working directories a transcript records, most recent first (read from its end)."""
+    try:
+        with open(transcript, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - tail))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+    seen = []
+    for line in reversed(lines):
+        try:
+            cwd = json.loads(line).get("cwd")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(cwd, str) and cwd not in seen:
+            seen.append(cwd)
+    return seen
+
+
+def resume_dir(session_id, saved_cwd):
+    """The folder `claude --resume` must run in to find this conversation: the one its transcript is filed
+    under. A session that moved into a worktree is filed under the worktree, not the folder it was launched
+    from. None when the transcript can't be found (resuming would start a blank session)."""
+    if not session_id or not re.fullmatch(r"[\w-]+", session_id):
+        return None
+    hits = sorted((_claude_home() / "projects").glob(f"*/{session_id}.jsonl"),
+                  key=lambda p: p.stat().st_mtime, reverse=True)
+    for t in hits:
+        for cwd in _recent_cwds(t) + [str(saved_cwd)]:
+            if _project_key(cwd) == t.parent.name and os.path.isdir(cwd):
+                return cwd
+    return None
+
+
 def find(cfg, key):
     with sessions.registry(cfg, write=False) as reg:
         return next((e for e in reg if e.get("key") == key), None)
@@ -176,17 +220,25 @@ def message(cfg, key, text, kind="message", sender="user", interrupt=False):
     state = sessions.live_get(cfg, e["sessionId"]).get("state") or (a or {}).get("status")
     if state == "busy" and not interrupt:
         return {"delivery": "queued; delivered when its current turn ends"}
+    cwd = resume_dir(e["sessionId"], e["cwd"])
+    if not cwd:
+        # resuming from the wrong folder starts a blank session and the message is lost: leave it queued
+        return {"delivery": "left in its mailbox: can't find this session's conversation to resume it "
+                            "(not starting a blank session)", "resumed": False}
     if a and a.get("pid"):
         run(cfg, ["stop", a["id"]], timeout=30)
         time.sleep(1.5)
     mail = mailbox.take(cfg, e["sessionId"])
-    bg, sid = _start_bg(cfg, e["cwd"], e["name"], mailbox.format(cfg, mail), e.get("permission") or "default",
+    bg, sid = _start_bg(cfg, cwd, e["name"], mailbox.format(cfg, mail), e.get("permission") or "default",
                         e.get("model"), e.get("rc", True), resume=e["sessionId"])
     old_ids = set()
     with sessions.registry(cfg) as reg:
         for x in reg:
             if x.get("key") == key:
                 x["id"] = bg
+                if cwd != x.get("cwd"):  # it moved (into a worktree): resume from there next time too
+                    x.setdefault("launchCwd", x.get("cwd"))
+                    x["cwd"] = cwd
                 if sid and sid != x.get("sessionId"):
                     # the resumed session has a new id: the registry follows it, and the gate, mailbox and
                     # notices resolve the old ids through previousIds (sessions.lineage)
