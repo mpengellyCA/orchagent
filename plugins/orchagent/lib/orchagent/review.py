@@ -88,12 +88,13 @@ _HASH_LANGS = re.compile(r"\.(py|pyi|sh|bash|zsh|rb|pl|pm|ya?ml|toml|cfg|ini|php
 _MARKUP = re.compile(r"\.(html?|xml|xhtml|svg|md|markdown|vue|svelte|xsl|plist)$|phpunit\.xml", re.I)
 
 
-def _strip_leading(t, open_, close):
-    """Remove comments that open the line, one at a time from the left: `/* a */ code()` keeps `code()`."""
+def _strip_leading(t, open_, close, search_from):
+    """Remove comments that open the line, one at a time from the left: `/* a */ code()` keeps `code()`.
+    A comment that doesn't close on this line leaves the line as it is (scanned whole: safe, if noisier)."""
     while t.startswith(open_):
-        end = t.find(close, len(open_))
+        end = t.find(close, search_from)
         if end < 0:
-            return ""  # the comment runs past this line
+            return t
         t = t[end + len(close):].lstrip()
     return t
 
@@ -104,13 +105,13 @@ def _code_part(path, line):
     code."""
     t = line.strip()
     if _SLASH_LANGS.search(path):
-        t = _strip_leading(t, "/*", "*/")
+        t = _strip_leading(t, "/*", "*/", 2)
         if t.startswith("//"):
             return ""
     if _HASH_LANGS.search(path) and t.startswith("#") and not t.startswith(("#!", "#[")):
         return ""
     if _MARKUP.search(path):
-        t = _strip_leading(t, "<!--", "-->")
+        t = _strip_leading(t, "<!--", "-->", 2)  # from 2: `<!-->` and `<!--->` are whole comments
     return t
 _STR = re.compile(r'"((?:[^"\\\n]|\\.){1,2000})"|\'((?:[^\'\\\n]|\\.){1,2000})\'|`([^`\n]{1,2000})`')
 
@@ -376,13 +377,14 @@ def check(cfg, entry, cwd, project=None, branch=None):
             for ln, t in lines:
                 if left() <= 0:
                     raise TimeoutError
+                indented = t.startswith(("\t", " "))  # a recipe line in a Makefile/justfile: before stripping
                 t = _code_part(n, t)
                 if not t.strip():
                     continue
                 if COMMAND_FILE.search(n) or n in scripts_x:
                     cmd = t.strip()
                     shell = n.endswith((".sh", ".bash", ".zsh")) or n in scripts_x
-                    if shell or t.startswith(("\t", " ")):
+                    if shell or indented:
                         cmd = cmd.lstrip("@+-").strip() if not shell else cmd
                         if cmd and not cmd.startswith("#"):
                             commands += 1
