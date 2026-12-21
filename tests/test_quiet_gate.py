@@ -585,6 +585,10 @@ class RedTeamTest(unittest.TestCase):
             ("case x in\n a|b) git push origin main;;\n *) echo no;;\nesac", "floor:push"),
             ("case $x in a) echo a ;; esac", "allow"),
             ("(git push origin main)", "floor:push"),
+            # `a\ #` is one word: no comment, so neither scanner may skip what follows
+            ("echo a\\ #'\ncat <<EOF\n'; git push origin main\nEOF", "floor:push"),
+            ("echo a\\ #; git push origin main", "floor:push"),
+            ("echo a\\\\ # comment\ngit status", "allow"),  # an escaped backslash, then a real comment
         ])
 
     def test_gh_stays_on_its_host(self):

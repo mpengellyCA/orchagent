@@ -121,6 +121,7 @@ def _lex(command):
     this parser fully understands: no ANSI-C or locale quoting ($'…', $"…"), every quote and group closed, no
     comment inside a group. Only a command that parses may be allowed without review."""
     out, i, q, n, ok = [], 0, None, len(command), True
+    esc = -1  # the index just after the last backslash escape: `a\ #` is one word, no comment
     while i < n:
         c = command[i]
         if q == "'":
@@ -132,6 +133,7 @@ def _lex(command):
         if c == "\\":
             out.append(command[i:i + 2])
             i += 2
+            esc = i
             continue
         if _opens_group(command, i, q == '"'):
             end = _group_end(command, i)
@@ -148,7 +150,7 @@ def _lex(command):
             ok = False
         elif c in "'\"":
             q = c
-        elif c == "#" and (i == 0 or command[i - 1] in " \t\n;|&("):
+        elif c == "#" and (i == 0 or (command[i - 1] in " \t\n;|&(" and i != esc)):
             j = command.find("\n", i)
             i = n if j < 0 else j
             continue
@@ -455,6 +457,7 @@ def _drop_text_heredocs(command):
     out, last, i, n = [], 0, 0, len(command)
     stack = ["n"]  # n: normal, s: '…', d: "…", c: $( … )
     skip_at = skip_to = None
+    esc = -1  # just after the last backslash escape
     while i < n:
         if i == skip_at:  # reached the heredoc's body: jump past its terminator line
             i, skip_at = skip_to, None
@@ -467,6 +470,7 @@ def _drop_text_heredocs(command):
             continue
         if c == "\\":
             i += 2
+            esc = i
             continue
         if command.startswith("$(", i):
             stack.append("c")
@@ -481,7 +485,7 @@ def _drop_text_heredocs(command):
             stack.append("s" if c == "'" else "d")
         elif c == ")" and top == "c":
             stack.pop()
-        elif c == "#" and (i == 0 or command[i - 1] in " \t\n;|&("):
+        elif c == "#" and (i == 0 or (command[i - 1] in " \t\n;|&(" and i != esc)):
             j = command.find("\n", i)  # a comment: a `<<` in it is no heredoc
             i = n if j < 0 else j
             continue
