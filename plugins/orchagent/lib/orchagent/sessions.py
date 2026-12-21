@@ -112,6 +112,9 @@ def managed_entry(cfg, session_id, cwd=None):
         if session_id in m:
             e = desk[m[session_id]]
             return _adopt(cfg, e["key"], session_id, "desktop") or e if e.get("key") else e
+    inbox = inbox_agent_entry(session_id)
+    if inbox:
+        return inbox
     if cwd:
         now = time.time()
         pending = sorted((e for e in live if e.get("launchingAt") and now - e["launchingAt"] < ADOPT_SECONDS
@@ -120,6 +123,17 @@ def managed_entry(cfg, session_id, cwd=None):
         if pending and pending[0].get("key"):
             return _adopt(cfg, pending[0]["key"], session_id, "launch")
     return None
+
+
+def inbox_agent_entry(session_id):
+    """The dashboard's fallback inbox agent (`claude -p` started by the dispatcher with ORCH_INBOX_AGENT in its
+    environment, which its hooks inherit) runs outside any project: it is gated as a managed session of its own
+    kind. The variable only ever adds checks."""
+    mode = os.environ.get("ORCH_INBOX_AGENT")
+    if mode not in ("read-only", "approved"):
+        return None
+    return {"key": None, "id": None, "name": "inbox agent", "kind": "inbox", "mode": mode,
+            "sessionId": session_id, "project": None, "status": "active"}
 
 
 def resolve_desktop(cfg):

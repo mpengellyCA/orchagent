@@ -53,16 +53,49 @@ class Config:
                 return True
         return False
 
-    def project_of(self, cwd: str) -> str | None:
-        """The project a directory belongs to: its path relative to the workspace root that holds it."""
+    def project_of(self, cwd: str, _depth=0) -> str | None:
+        """The project a directory belongs to, named as the scanner and launcher name it: the folder under a
+        workspace root, or `group/repo` for a git repo inside a folder that isn't one. A linked worktree (its
+        .git is a file pointing into another repo) belongs to that repo's project."""
         if not cwd:
             return None
         c = os.path.realpath(os.path.expanduser(str(cwd)))
         for root in self.workspace_roots:
             r = os.path.realpath(str(root)).rstrip("/")
-            if c.startswith(r + "/"):
-                return c[len(r) + 1:].split("/")[0]
+            if not c.startswith(r + "/"):
+                continue
+            parts = c[len(r) + 1:].split("/")
+            top = os.path.join(r, parts[0])
+            name, repo = parts[0], top
+            if not os.path.exists(os.path.join(top, ".git")) and len(parts) > 1 and \
+                    os.path.exists(os.path.join(top, parts[1], ".git")):
+                name, repo = f"{parts[0]}/{parts[1]}", os.path.join(top, parts[1])
+            main = _worktree_main(repo) if _depth == 0 else None
+            if main and os.path.realpath(main) != os.path.realpath(repo):
+                return self.project_of(main, _depth=1) or name
+            return name
         return None
+
+
+def _worktree_main(repo):
+    """For a linked worktree (`git worktree add`), the main worktree's folder; else None."""
+    g = os.path.join(repo, ".git")
+    if not os.path.isfile(g):
+        return None
+    try:
+        with open(g) as fh:
+            line = fh.readline().strip()
+    except OSError:
+        return None
+    if not line.startswith("gitdir:"):
+        return None
+    gitdir = os.path.normpath(os.path.join(repo, line[7:].strip()))
+    parts = gitdir.split(os.sep)
+    if "worktrees" in parts:  # <main>/.git/worktrees/<name>
+        i = len(parts) - 1 - parts[::-1].index("worktrees")
+        if i >= 1 and parts[i - 1] == ".git":
+            return os.sep.join(parts[:i - 1]) or os.sep
+    return None
 
 
 def _int(v, name):

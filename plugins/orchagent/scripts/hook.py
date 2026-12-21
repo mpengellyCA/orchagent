@@ -59,7 +59,9 @@ def protocol(cfg):
     return text.replace("{user_name}", cfg.user_name)
 
 
-HUMAN_TAGS = ("command-name", "command-message", "command-args")  # slash commands the human typed
+# what the human typed or ran: slash commands, `!` shell commands and local commands
+HUMAN_TAGS = ("command-name", "command-message", "command-args", "bash-input", "bash-stdout", "bash-stderr",
+              "local-command-stdout", "local-command-stderr", "local-command-caveat")
 
 
 def is_orch_prompt(prompt):
@@ -68,7 +70,9 @@ def is_orch_prompt(prompt):
     p = (prompt or "").lstrip()
     if p.startswith(("[orchAgent]", "orchAgent mailbox", "Another Claude session sent a message")):
         return True
-    m = re.match(r"<([a-zA-Z][\w-]*)[\s>]", p)
+    # Claude Code's own tags are hyphenated (task-notification, system-reminder…); a prompt that starts with
+    # <div>, <svg> or <Button …> is the human pasting markup
+    m = re.match(r"<([a-zA-Z][\w]*-[\w-]*)[\s>]", p)
     return bool(m) and m.group(1) not in HUMAN_TAGS
 
 
@@ -116,7 +120,7 @@ def main():
     if event == "SessionStart":
         sessions.live_update(cfg, sid, **base, state="idle", startedAt=store.now(), source=data.get("source"),
                              endedAt="")
-        if managed:
+        if managed and managed.get("kind") != "inbox":  # the inbox agent has its own instructions
             ctx = protocol(cfg)
             mail = mailbox.take(cfg, sid)
             if mail:

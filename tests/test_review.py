@@ -218,6 +218,12 @@ class ReviewTest(unittest.TestCase):
         item = {"reviewHashes": rv1["hashes"], "reviewRepo": rv1["common"]}
         self.assertFalse(review.covers(item, rv2))
 
+    def test_a_run_behind_another_command_is_checked(self):
+        self.write("tests/test_a.py", "import subprocess\n")
+        for cmd in ["ls && pytest", f"cd {self.repo} && pytest", "git status; make test"]:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.ptu(cmd), "ask")
+
     def test_not_a_runner_is_unaffected(self):
         self.write("tests/test_a.py", "import subprocess\n")
         self.assertIsNone(self.ptu("git status"))

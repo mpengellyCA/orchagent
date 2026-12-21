@@ -20,6 +20,10 @@ from orchagent import relay as orch_relay  # noqa: E402
 WEB = HERE / "web"
 CFG = DATA = INBOX = INSIGHTS = OVERRIDES = None
 PORT = 7420
+class BadRequest(Exception):
+    pass
+
+
 lock = threading.Lock()
 state = {"inv": None, "scanning": False}
 
@@ -49,14 +53,16 @@ def read_json(p, default):
 
 
 def write_json(p, obj):
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj, indent=1))
-    tmp.replace(p)
+    from orchagent import store as _st
+    _st.replace_json(p, obj)
+
+
+_scan_lock = threading.Lock()
 
 
 def rescan():
-    if state["scanning"]:
-        return
+    if not _scan_lock.acquire(blocking=False):
+        return  # one scan at a time (the check and the set are one step)
     state["scanning"] = True
     try:
         inv = scanner.main()
@@ -66,6 +72,7 @@ def rescan():
         print("scan failed:", e, file=sys.stderr)
     finally:
         state["scanning"] = False
+        _scan_lock.release()
 
 
 def loop():
@@ -87,9 +94,24 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    MAX_BODY = 1 << 20
+
     def body(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        return json.loads(self.rfile.read(n) or b"{}")
+        """The JSON request body (an object). A missing, negative, huge or non-numeric Content-Length, or a body
+        that isn't a JSON object, raises BadRequest (answered 400) instead of crashing the request thread."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise BadRequest("bad Content-Length")
+        if n < 0 or n > self.MAX_BODY:
+            raise BadRequest("bad Content-Length")
+        try:
+            obj = json.loads(self.rfile.read(n) or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            raise BadRequest("body is not JSON")
+        if not isinstance(obj, dict):
+            raise BadRequest("body must be a JSON object")
+        return obj
 
     def do_GET(self):
         if self.headers.get("Host", "") not in (f"127.0.0.1:{PORT}", f"localhost:{PORT}"):
@@ -178,6 +200,12 @@ class H(BaseHTTPRequestHandler):
         return self.send(200, item)
 
     def do_POST(self):
+        try:
+            return self._post()
+        except BadRequest as e:
+            return self.send(400, {"error": str(e)})
+
+    def _post(self):
         u = urlparse(self.path)
         if not self.same_origin():
             return self.send(403, {"error": "forbidden"})
@@ -306,16 +334,17 @@ class H(BaseHTTPRequestHandler):
             name = b.get("project")
             if not name:
                 return self.send(400, {"error": "project required"})
-            ov = read_json(OVERRIDES, {})
-            cur = ov.get(name, {})
-            for k in ("priority", "status", "notes", "family", "summary"):
-                if k in b:
-                    if b[k] in (None, ""):
-                        cur.pop(k, None)
-                    else:
-                        cur[k] = b[k]
-            ov[name] = cur
-            write_json(OVERRIDES, ov)
+            from orchagent import store as _st
+            with _st.locked(OVERRIDES, {}) as ov:  # two edits at once must not drop one
+                cur = ov.get(name, {})
+                for k in ("priority", "status", "notes", "family", "summary"):
+                    if k in b:
+                        if b[k] in (None, ""):
+                            cur.pop(k, None)
+                        else:
+                            cur[k] = b[k]
+                ov[name] = cur
+                cur = dict(cur)
             threading.Thread(target=rescan, daemon=True).start()
             return self.send(200, cur)
         return self.send(404, {"error": "not found"})

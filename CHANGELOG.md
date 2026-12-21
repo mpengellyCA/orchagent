@@ -158,6 +158,33 @@
   and the session's first hook call claims the entry. Before, it ran ungated until `claude agents` reported its id,
   or for good if that never happened. A session is woken by one process at a time, and `orch` finds a background
   session through the process tree.
+- **The dashboard's fallback inbox agent is gated.** It ran with no orchAgent hooks at all: its read-only mode
+  could write files (`git log --output=…`) and delete branches, and its approved mode had no floors. The
+  dispatcher now marks its runs, and the gate treats them as an inbox agent. In read-only mode only read-only
+  commands run (the policy decides, not the tool list's prefixes), and only its own `insights.json`, `reports/`
+  and `projects.overrides.json` can be written. In approved mode the floors hold.
+- **A test run behind another command is checked too.** A command reports its most severe rule, and when every
+  segment was allowed that was the first one: `cd x && pytest` and `ls && pytest` read as `allow:nav` and
+  skipped the changed-code check. Verdicts now carry every allow rule the command matched.
+- **Smaller fixes from the review:**
+  - Atomic writes use a temp file unique to each thread. Two writers used to collide, crash a request, or
+    drop an edit. Dashboard project edits are locked, a rescan can't start twice, and the dispatcher stops an
+    agent it started if anything fails after the start (and stops all of them on shutdown, even if one has
+    already exited).
+  - A bad `Content-Length` or body gets a 400 instead of crashing the request.
+  - `orch decide` refuses a question, `orch answer` refuses a permission request, and neither can overturn
+    your own decision. A decision that a retry has already used can't be changed.
+  - A repo inside a folder that isn't one is its own project (`group/repo`), as the dashboard names it. A
+    delegation for `group` no longer covers every repo under it, and a linked worktree belongs to its repo's
+    project.
+  - A resumed background session waiting on a question it asked under its old id is no longer reported IDLE
+    or STALLED.
+  - If you have your own `ask` rule, a one-time approval no longer files a duplicate request (the PreToolUse
+    and PermissionRequest of the same call share it).
+  - A prompt that starts with markup (`<div>`, `<Button …>`) counts as you; Claude Code's injected tags are
+    hyphenated. Your presence window applies only to turns you started, not ones the master relayed.
+  - The master can't reply to an inbox thread while the fallback agent is answering it. A fresh master is
+    told about STALLED sessions too.
 - **`trust_roots`: orchAgent can launch in folders Claude Code hasn't trusted yet.** A background session can't
   answer the trust prompt, so launching in an untrusted folder was refused. Run `orch setup --trust-root ~/Dev`
   (or list folders in `trust_roots` in the config), and a launch or wake in a folder under one of them marks

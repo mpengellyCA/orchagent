@@ -124,6 +124,10 @@ def reply(cfg, mid, status, text) -> str:
         m = next((x for x in msgs if x.get("id") == mid), None)
         if not m:
             raise KeyError(f"no inbox message {mid}")
+        if m.get("status") == "working":
+            # the fallback inbox agent took it while the master looked offline: two replies would race
+            raise ValueError(f"{mid}: the fallback inbox agent is answering it right now; let it finish (or stop "
+                             "it from the dashboard), then reply")
         m.setdefault("replies", []).append({"ts": store.now(), "from": "agent", "by": "orchAgent", "text": text.strip()})
         m["status"] = status
         m["approved"] = False

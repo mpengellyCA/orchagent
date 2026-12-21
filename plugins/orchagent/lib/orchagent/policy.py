@@ -11,7 +11,7 @@ import shlex
 import subprocess
 import time
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import store
@@ -34,6 +34,8 @@ FILE_KEYS = ("file_path", "notebook_path", "path")
 class Verdict:
     category: str
     rule: str
+    # every allow rule the command's segments matched (`cd x && pytest` reports allow:nav, but it runs tests)
+    allows: tuple = field(default=(), compare=False)
 
 
 # ---------------------------------------------------------------- command segmentation
@@ -2032,6 +2034,7 @@ def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
         items = [(s, cwd, branch) for s in _file_subjects(tool, tool_input, cwd)]
         vs = {}
     prev = None
+    allow_rules = set()
     for subj, d, br in items:
         producer, prev = prev, subj
         if time.monotonic() > _budget["deadline"]:
@@ -2056,10 +2059,14 @@ def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
             dl = next((x for x in delegs(proj) if floor_name in (x.get("allow_floor") or [])), None)
             if dl:
                 v = Verdict("allow", f"delegated:{dl['id']}")
+        if v.category == "allow":
+            allow_rules.add(v.rule)
         if worst is None or SEVERITY[v.category] > SEVERITY[worst.category]:
             worst = v
     if _budget["over"] and worst is not None and worst.category == "allow":
         worst = Verdict("judge", "judge:too-many-globs")  # some paths weren't expanded for the floors
+    if worst is not None and allow_rules:
+        worst = Verdict(worst.category, worst.rule, tuple(sorted(allow_rules)))
     return worst
 
 

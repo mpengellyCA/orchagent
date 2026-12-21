@@ -25,6 +25,11 @@ import time
 from . import policy, sessions, store
 
 RUNNER_RULES = {"allow:tests", "allow:build", "allow:dev-deps"}
+
+
+def runs_code(v):
+    """Does an allowed command run the repo's code? Any of its segments may (`cd x && pytest`, `ls; make`)."""
+    return v.category == "allow" and bool(RUNNER_RULES & ({v.rule} | set(v.allows)))
 RULE = "judge:unreviewed-code"
 BUDGET = 3.0            # seconds for one check; past it the run goes to the master
 MAX_TEXT = 2_000_000    # bytes of added code to scan

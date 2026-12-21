@@ -4,9 +4,11 @@ permission_request() handles the PermissionRequest hook; pre_tool_use() enforces
 permission mode. Both return the full hook output object, or None for "print nothing" (the normal flow).
 """
 import os
+import re
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 from . import judge as judge_mod
 from . import mailbox, policy, queue, review, sessions, store
@@ -113,7 +115,7 @@ def _decision_out(cfg, item, claimed=False):
                            "Try an alternative approach.")
 
 
-def _claim_decision(cfg, sid, entry, fp, accept=None):
+def _claim_decision(cfg, sid, entry, fp, accept=None, by=None):
     """The decision this retry may use, claimed atomically so a `once` grant serves exactly one call. Grants
     filed under the session's earlier ids count: a woken background session comes back under a new id."""
     lineage = sessions.lineage(entry) - {sid}
@@ -121,7 +123,7 @@ def _claim_decision(cfg, sid, entry, fp, accept=None):
         hit = queue.find_decision(cfg, sid, fp, lineage)
         if not hit or (accept and not accept(hit)):
             return None
-        if queue.claim(cfg, hit["id"]):
+        if queue.claim(cfg, hit["id"], by=by):
             return hit
     return None
 
@@ -155,7 +157,8 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
     started = clock()
 
     # 1. retry fast path
-    hit = _claim_decision(cfg, sid, entry, fp)
+    hit = _claim_decision(cfg, sid, entry, fp) or \
+        queue.claim_follow_up(cfg, sid, fp, sessions.lineage(entry) - {sid})
     if hit:
         return _decision_out(cfg, hit, claimed=True)
 
@@ -165,12 +168,13 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
     if v.category == "deny":
         return _pr_out("deny", f"orchAgent policy never allows this ({v.rule}). Find another way.")
     extra = {}
-    if v.category == "allow" and v.rule in review.RUNNER_RULES and \
+    if review.runs_code(v) and \
             not review.just_checked(cfg, sid, fp, event.get("tool_use_id")):
         rv = review.check(cfg, entry, cwd, project, branch)
         if rv:  # it would run code the session changed that didn't pass the guards: the master decides
             extra = {"review": rv["report"], "reviewSummary": review.summary(rv), "reviewHashes": rv["hashes"],
-                     "reviewRepo": rv["common"], "reviewAt": rv["at"], "runnerRule": v.rule}
+                     "reviewRepo": rv["common"], "reviewAt": rv["at"],
+                     "runnerRule": next(iter(sorted(review.RUNNER_RULES & ({v.rule} | set(v.allows)))), v.rule)}
             v = policy.Verdict("judge", review.RULE)
     if v.category == "allow":
         queue._log(cfg, "policy_allow", sessionId=sid, project=project, tool=tool, rule=v.rule, by="policy")
@@ -178,8 +182,10 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
 
     # 3. presence: the user is at this session, so judge items get the normal prompt
     if v.category == "judge":
-        last = store.parse_ts(sessions.live_get(cfg, sid).get("lastPromptAt"))
-        if last and time.time() - last < cfg.presence_seconds:
+        live = sessions.live_get(cfg, sid)
+        last = store.parse_ts(live.get("lastPromptAt"))
+        # only in a turn the user started: a turn the master relayed isn't the user at the keyboard
+        if last and time.time() - last < cfg.presence_seconds and live.get("turnBy") != "orch":
             sessions.live_update(cfg, sid, needs=f"permission prompt shown to the user: {tool}",
                                  needsAt=store.now())
             return None
@@ -292,12 +298,50 @@ def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, starte
     return _pr_out("deny", queued_message(cur, cfg))
 
 
+SCANNER = Path(__file__).resolve().parents[2] / "server" / "scanner.py"
+INBOX_READ_RULES = {"allow:git-read", "allow:git-inspect", "allow:read-shell", "allow:read", "allow:nav",
+                    "allow:sed-read", "allow:xargs-read"}
+_BRANCH_LIST = re.compile(r"git\s+(branch(\s+(-[arv]+|-vv|--(list|all|remotes|verbose|show-current|"
+                          r"sort=\S+|format=\S+)|--(merged|no-merged|contains)(\s+[^-\s;&|<>`$]\S*)?))*"
+                          r"|stash\s+list)\s*")
+INBOX_RO = ("orchAgent: the inbox agent is read-only and this {what}. If the request needs it, propose a plan "
+            "and end with STATUS: needs_approval.")
+
+
+def _inbox_read_only(cfg, tool, inp, cwd):
+    """Why the read-only inbox agent may not make this call, or None. Its allowed-tools list is by prefix
+    (`Bash(git log:*)` also allows `git log --output=…`), so the gate checks what it actually runs."""
+    if tool == "Bash":
+        cmd = str(inp.get("command") or "").strip()
+        if cmd == f"python3 {SCANNER}" or _BRANCH_LIST.fullmatch(cmd):
+            return None
+        v = policy.evaluate(cfg, None, "Bash", inp, cwd, None)
+        if v.category != "allow" or not ({v.rule} | set(v.allows)) <= INBOX_READ_RULES:
+            return f"isn't a read-only command ({v.rule})"
+        return None
+    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        p = next((inp.get(k) for k in policy.FILE_KEYS if isinstance(inp.get(k), str)), "")
+        real = os.path.realpath(os.path.join(cwd or "/", os.path.expanduser(p)))
+        d = os.path.realpath(str(cfg.state_dir))
+        if real in (os.path.join(d, "insights.json"), os.path.join(d, "projects.overrides.json")) or \
+                real.startswith(os.path.join(d, "reports") + "/"):
+            return None
+        return "writes outside insights.json, reports/ and projects.overrides.json"
+    v = policy.evaluate(cfg, None, tool, inp, cwd, None)
+    if v.category in ("floor", "deny"):
+        return f"reaches something protected ({v.rule})"
+    return None
+
+
 def pre_tool_use(cfg, event):
     """Hard floor in every permission mode: floor calls without a decision are queued and denied."""
     ctx = _context(cfg, event)
     if not ctx:
         return None
     sid, entry, cwd, tool, inp, project = ctx
+    if entry.get("kind") == "inbox" and entry.get("mode") != "approved":
+        why = _inbox_read_only(cfg, tool, inp, cwd)
+        return _ptu_out("deny", INBOX_RO.format(what=why)) if why else None
     try:
         review.note(cfg, sid, entry, cwd, tool, inp)
     except Exception:
@@ -309,7 +353,7 @@ def pre_tool_use(cfg, event):
         # the floor check didn't finish: don't let it through unchecked, have it asked (PermissionRequest
         # then routes it to the master)
         return _ptu_out("ask", f"orchAgent couldn't check this call ({v.rule}); it goes to review")
-    if v.category == "allow" and v.rule in review.RUNNER_RULES:
+    if review.runs_code(v):
         rv = review.check(cfg, entry, cwd, project, branch)
         if not rv:
             review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
@@ -317,7 +361,8 @@ def pre_tool_use(cfg, event):
         review.forget_run(cfg, sid)  # an earlier clean check must not stand in for this one
         # only an approval of exactly this code (the files may have changed after it was given)
         hit = _claim_decision(cfg, sid, entry, fp,
-                              accept=lambda h: h.get("rule") == review.RULE and review.covers(h, rv))
+                              accept=lambda h: h.get("rule") == review.RULE and review.covers(h, rv),
+                              by="pre_tool_use")
         if hit:
             d = hit["decision"]
             if d["behavior"] == "allow":
@@ -333,7 +378,8 @@ def pre_tool_use(cfg, event):
         return None
     # only an approval given for a floor request unlocks a floor call: not a master/judge approval, and not a
     # user's approval of the same command when it wasn't a floor (the branch or a symlink changed since)
-    hit = _claim_decision(cfg, sid, entry, fp, accept=lambda h: h.get("category") == "floor")
+    hit = _claim_decision(cfg, sid, entry, fp, accept=lambda h: h.get("category") == "floor",
+                          by="pre_tool_use")
     if hit:
         d = hit["decision"]
         if d["behavior"] == "allow":
