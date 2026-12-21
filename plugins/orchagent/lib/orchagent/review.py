@@ -15,7 +15,9 @@ exactly as they were shown; a later change is checked again. Clean files are rem
 
 Static checks raise the bar, they don't prove code safe: the master sees what they flag, nothing else.
 """
+import glob
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -534,13 +536,27 @@ def run_targets(cfg, cwd, command, project=None, branch=None):
             if w.startswith("--"):
                 cands = [w.split("=", 1)[1]] if "=" in w else []
             elif w.startswith("-"):
-                cands = [w.split("=", 1)[1]] if "=" in w else ([w[2:]] if len(w) > 2 else [])  # -s/tmp
+                # `-s/tmp`, `-vs/tmp`, `-s=/tmp`: any tail of a short-option cluster may be a value
+                cands = [w.split("=", 1)[1]] if "=" in w else [w[i:] for i in range(2, len(w))]
             for c in cands:
                 if not c:
                     continue
-                pth = os.path.realpath(os.path.join(d, os.path.expanduser(c)))
-                if os.path.isdir(pth) or (os.path.isfile(pth) and RUN_CODE.search(pth)):
-                    places.append(pth)
+                c = c.split("::", 1)[0]  # a pytest node id: tests/test_a.py::test_x
+                hits = []
+                for alt in (policy._braces(c) if "{" in c and len(c) <= 512 else [c]):
+                    alt = os.path.expanduser(alt)  # ~ and ~user
+                    pat = os.path.join(d, alt)
+                    if any(ch in alt for ch in "*?["):
+                        hits += [os.path.realpath(h) for h in itertools.islice(glob.iglob(pat), 50)]
+                    elif os.path.lexists(pat):
+                        hits.append(os.path.realpath(pat))
+                for pth in hits:
+                    if os.path.isdir(pth) or (os.path.isfile(pth) and RUN_CODE.search(pth)):
+                        places.append(pth)
+                escapes = os.path.isabs(c) or c.startswith("~") or ".." in c.split("/")
+                if not hits and escapes and not w.startswith("-"):
+                    # names a place outside the repo that can't be found as written: not taken on trust
+                    unknown.append(f"{seg[:120]} (a path that resolves to nothing here: {c[:60]})")
         for pl in places:
             base = pl if os.path.isdir(pl) else os.path.dirname(pl)
             r = _repo(base)
@@ -589,8 +605,10 @@ def check_run(cfg, entry, cwd, command, project=None, branch=None):
     rv["files"] = sorted(set(rv.get("files") or []) | {x["file"] for x in extra})
     for pl in outside:
         rv["hashes"]["@outside-run:" + pl] = _digest_tree(pl)
+    # an approval covers exactly this command, from this folder (the places it names derive from both)
+    whole = hashlib.sha1(f"{cwd}\0{command}".encode("utf-8", "surrogateescape")).hexdigest()
     for seg in unknown:
-        rv["hashes"]["@unknown-run:" + seg[:200]] = hashlib.sha1(seg.encode("utf-8", "replace")).hexdigest()
+        rv["hashes"]["@unknown-run:" + seg[:200]] = whole
     return rv
 
 

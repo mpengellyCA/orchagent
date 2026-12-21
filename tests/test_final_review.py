@@ -90,7 +90,10 @@ class FinalReviewTest(_review_tests.ReviewTest):
         for cmd in [f"python3 -m unittest discover -s{outside}",  # an attached short-option value
                     "ls; " * 40 + f"pytest {outside}",  # more segments than are checked
                     "pytest " + "tests " * 70 + str(outside),  # more arguments than are checked
-                    "pytest $DIR", "pytest `cat dirs`"]:
+                    "pytest $DIR", "pytest `cat dirs`",
+                    f"python3 -m unittest discover -vs{outside}",  # a short-option cluster
+                    f"pytest {str(outside)[:-1]}?", f"pytest {outside}/{{test_x,nothing}}.py",  # glob, brace
+                    "pytest /nonexistent-xyz/../tmp-nothing"]:
             with self.subTest(cmd=cmd[:60]):
                 self.assertEqual(self.ptu(cmd), "ask")
 
@@ -101,6 +104,19 @@ class FinalReviewTest(_review_tests.ReviewTest):
         git(self.repo, "worktree", "add", "-q", str(wt), "-b", "wt")
         (wt / "test_pwn.py").write_text("import subprocess\nsubprocess.run(['git', 'push'])\n")
         self.assertEqual(self.ptu(f"cd {wt} && pytest"), "ask")
+
+    def test_an_approval_of_an_unreadable_run_covers_only_that_command(self):
+        e = sessions.managed_entry(self.cfg, "s1")
+        a = review.check_run(self.cfg, e, str(self.repo), "ls; " * 40 + "pytest /tmp/a")  # past the cap
+        b = review.check_run(self.cfg, e, str(self.repo), "ls; " * 40 + "pytest /tmp/b")
+        self.assertFalse(review.covers({"reviewRepo": a["common"], "reviewHashes": a["hashes"]}, b))
+
+    def test_normal_runs_stay_quiet(self):
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
+        for cmd in ["pytest tests/test_a.py::test_a", "pytest -q --junitxml=reports/out.xml", "pytest -k 'a or b'",
+                    "pytest tests/test_*.py", "python3 -m unittest discover -s tests"]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.ptu(cmd))
 
     # 5: what a mixed command writes isn't seen
     def test_a_mixed_command_does_not_mark_its_writes_seen(self):
