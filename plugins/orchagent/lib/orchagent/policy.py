@@ -119,17 +119,37 @@ def _group_closed(s, i, end):
 _WORD_BREAK = " \t\n;|&("
 
 
-def _starts_word(command, i, esc, cont):
-    """Does position i start a word, for `#`? Not right after an escape (`a\ #`); after a line continuation
-    (backslash-newline, which bash removes) it depends on what came before the backslash."""
-    if i == 0:
-        return True
-    if i == cont:
-        j = i - 3  # the character before the backslash
-        while j >= 1 and command[j - 1:j + 1] == "\\\n":
-            j -= 2  # several continuations in a row
-        return j < 0 or (command[j] in _WORD_BREAK and j + 1 != esc)
-    return command[i - 1] in _WORD_BREAK and i != esc
+def _starts_word(command, i, esc):
+    """Does position i start a word, for `#`? Not right after an escape (`a\ #` is one word). Line
+    continuations are already gone (_join_lines)."""
+    return i == 0 or (command[i - 1] in _WORD_BREAK and i != esc)
+
+
+def _join_lines(command):
+    """Remove backslash-newline outside single quotes, as bash does before it reads words (`gi\<newline>t` is
+    `git`). An escaped backslash (`\\`) is kept, and the newline after it is a real one."""
+    if "\\\n" not in command:
+        return command
+    out, i, n, q = [], 0, len(command), None
+    while i < n:
+        c = command[i]
+        if q == "'":
+            q = None if c == "'" else q
+            out.append(c)
+            i += 1
+            continue
+        if c == "\\":
+            if command[i + 1:i + 2] != "\n":
+                out.append(command[i:i + 2])
+            i += 2
+            continue
+        if c == "'" and q is None:
+            q = "'"
+        elif c == '"':
+            q = None if q == '"' else '"'
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def _lex(command):
@@ -137,7 +157,7 @@ def _lex(command):
     this parser fully understands: no ANSI-C or locale quoting ($'…', $"…"), every quote and group closed, no
     comment inside a group. Only a command that parses may be allowed without review."""
     out, i, q, n, ok = [], 0, None, len(command), True
-    esc = cont = -1  # just after the last backslash escape / line continuation
+    esc = -1  # just after the last backslash escape
     while i < n:
         c = command[i]
         if q == "'":
@@ -149,10 +169,7 @@ def _lex(command):
         if c == "\\":
             out.append(command[i:i + 2])
             i += 2
-            if command[i - 1:i] == "\n":
-                cont = i  # a line continuation: bash removes it
-            else:
-                esc = i
+            esc = i
             continue
         if _opens_group(command, i, q == '"'):
             end = _group_end(command, i)
@@ -169,7 +186,7 @@ def _lex(command):
             ok = False
         elif c in "'\"":
             q = c
-        elif c == "#" and _starts_word(command, i, esc, cont):
+        elif c == "#" and _starts_word(command, i, esc):
             j = command.find("\n", i)
             i = n if j < 0 else j
             continue
@@ -290,7 +307,7 @@ _EXEC_VARS = re.compile(r"(PATH|HOME|IFS|ENV|BASH_ENV|BASH_FUNC_\w*|CDPATH|PS4|S
                         r"NODE_\w*|NPM_CONFIG_\w*|PERL\w*|RUBY\w*|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|XDG_\w*|"
                         r"ZDOTDIR|\w*ASKPASS|PHPRC|PHP_INI_SCAN_DIR|SSH_\w*|DOCKER_\w*|TMPDIR|SHELL|BASH_\w*|"
                         r"AWKPATH|RIPGREP_CONFIG_PATH|GREP_\w*|TAR_OPTIONS|GZIP|BZIP2|XZ_\w*|ZSTD_\w*|GH_\w*|GITHUB_\w*|"
-                        r"MAKE\w*|PYTEST_\w*|CARGO_\w*|RUSTC\w*|GO\w*|COMPOSER\w*|PHP\w*|JQ_\w*)$")
+                        r"MAKE\w*|GNUMAKEFLAGS|MFLAGS|PYTEST_\w*|CARGO_\w*|RUSTC\w*|GO\w*|COMPOSER\w*|PHP\w*|JQ_\w*)$")
 
 
 def _sets_exec_var(seg):
@@ -476,7 +493,7 @@ def _drop_text_heredocs(command):
     out, last, i, n = [], 0, 0, len(command)
     stack = ["n"]  # n: normal, s: '…', d: "…", c: $( … )
     skip_at = skip_to = None
-    esc = cont = -1  # just after the last backslash escape / line continuation
+    esc = -1  # just after the last backslash escape
     while i < n:
         if i == skip_at:  # reached the heredoc's body: jump past its terminator line
             i, skip_at = skip_to, None
@@ -489,10 +506,7 @@ def _drop_text_heredocs(command):
             continue
         if c == "\\":
             i += 2
-            if command[i - 1:i] == "\n":
-                cont = i
-            else:
-                esc = i
+            esc = i
             continue
         if command.startswith("$(", i):
             stack.append("c")
@@ -507,7 +521,7 @@ def _drop_text_heredocs(command):
             stack.append("s" if c == "'" else "d")
         elif c == ")" and top == "c":
             stack.pop()
-        elif c == "#" and _starts_word(command, i, esc, cont):
+        elif c == "#" and _starts_word(command, i, esc):
             j = command.find("\n", i)  # a comment: a `<<` in it is no heredoc
             i = n if j < 0 else j
             continue
@@ -516,6 +530,8 @@ def _drop_text_heredocs(command):
             continue
         elif command.startswith("<<", i) and skip_at is None:
             m = _HEREDOC.match(command, i)
+            if m and _words(m.group(4)) is None:
+                m = None  # the opener's line opens a quote: the body starts later; leave it all as commands
             if m:
                 dash, word, rest = m.group(1), m.group(3), m.group(4)
                 end = re.compile(r"^" + (r"\t*" if dash else "") + re.escape(word) + r"[ \t]*$", re.M) \
@@ -558,7 +574,8 @@ def _blank_quoted(seg):
             j = i + 1
             while j < n and seg[j] != c:
                 j += 2 if (seg[j] == "\\" and c == '"') else 1
-            keep = re.search(r"[<>]\s*$", "".join(out))  # a redirection's target or a heredoc marker
+            # a redirection's target (also a quoted part of one: > /tmp/"../x") or a heredoc marker
+            keep = re.search(r"[<>]\s*[^\s<>;|&]*$", "".join(out))
             out.append(seg[i:j + 1] if keep else '""')
             i = j + 1
             continue
@@ -590,7 +607,10 @@ def _segments(command, depth, notes):
         notes["ok"] = False
         return _flat(command)
     out = []
-    command, ok = _lex(_drop_text_heredocs(command or ""))
+    command, ok = _lex(_drop_text_heredocs(_join_lines(command or "")))
+    if re.search(r"(^|[\s;&|(`])case\s", command):
+        # a case pattern's `)` isn't modelled where groups are matched: no allow, and floors see the flat split
+        ok = False
     if not ok:
         notes["ok"] = False  # no allow; and so floors still see every command word, add the flat split too
         if not notes.get("flat"):
@@ -609,9 +629,16 @@ def _segments(command, depth, notes):
             except (ValueError, IndexError):
                 inner = m.group(1).strip("'\"")
             out.extend(_segments(inner, depth + 1, notes))
+            rest = m.group(1)[_word_end(m.group(1), 0):]
+            if rest.strip():
+                # $0/$1… arguments or an outer redirection: the floors see them (as `: …`), no allow
+                notes["ok"] = False
+                out.append(": " + rest.strip())
             continue
         if re.match(r"^eval(\s|$)", seg):
             rest = seg[4:].strip()
+            if "$" in rest or "`" in rest:
+                notes["ok"] = False  # eval re-reads what its variables expand to: can't be known here
             try:
                 rest = " ".join(shlex.split(rest))
             except ValueError:
@@ -1053,9 +1080,9 @@ def _git_ok(args):
         return False
     if sub in ("merge", "cherry-pick", "revert", "rebase", "pull"):
         for k, w in enumerate(rest):
-            v = rest[k + 1] if w in ("-s", "--strategy") and k + 1 < len(rest) else \
-                w.split("=", 1)[1] if w.startswith("--strategy=") else w[2:] if w.startswith("-s") and len(w) > 2 \
-                else None
+            cl = re.match(r"-[a-zA-Z]*s", w) if not w.startswith("--") else None  # -s, -qs, -qsours
+            v = rest[k + 1] if (w in ("-s", "--strategy") or (cl and cl.end() == len(w))) and k + 1 < len(rest) \
+                else w.split("=", 1)[1] if w.startswith("--strategy=") else w[cl.end():] if cl else None
             if v is not None and v not in _MERGE_STRATEGIES:
                 return False  # a strategy is a program git-merge-<name>
     return True
@@ -1101,6 +1128,11 @@ def _make_ok(args):
 
 
 def _gh_ok(args):
+    for k, w in enumerate(args):  # --jq runs gojq: `env` / $ENV print the environment
+        v = args[k + 1] if w in ("--jq", "-q") and k + 1 < len(args) else w.split("=", 1)[1] \
+            if w.startswith("--jq=") else w[2:] if w.startswith("-q") and len(w) > 2 else None
+        if v is not None and re.search(r"\benv\b|\$ENV\b|\$__prog_args|\binput_filename\b", v):
+            return False
     if _short_hit(args, "w") or _long_hit(args, ("web",)):
         return False  # opens a browser: a program from the environment
     if _long_hit(args, ("hostname",)) or any("://" in w or re.match(r"[\w-]+(\.[\w-]+)+(:\d+)?/", w) for w in args):
@@ -1113,11 +1145,22 @@ def _gh_ok(args):
     if not args or args[0] != "api":
         return True
     rest = args[1:]
-    if "graphql" in _positionals(rest):
+    if any(p.strip("/").endswith("graphql") for p in _positionals(rest)):
         return False  # always a POST, mutations included
     for k, w in enumerate(rest):
         if w == "--":
             break
+        if re.match(r"-[a-zA-Z]{2,}", w):  # a cluster (-sX PUT, -sf k=v): gh reads it letter by letter
+            for j, ch in enumerate(w[1:], 1):
+                if ch in "fF":
+                    return False
+                if ch == "X":
+                    m_ = w[j + 1:] or (rest[k + 1] if k + 1 < len(rest) else "")
+                    if m_.upper() != "GET":
+                        return False
+                    break
+                if ch in "Hqtp":
+                    break  # the rest is this option's value
         method = None
         if w in ("-X", "--method") and k + 1 < len(rest):
             method = rest[k + 1]
@@ -1140,6 +1183,7 @@ ARGV_CHECKS = {
     "tree": lambda a: not (_short_hit(a, "o") or _short_hit(a, "R") or _long_hit(a, ("output",))),
     "rg": lambda a: not _long_hit(a, ("pre", "pre-glob", "hostname-bin")),
     "make": lambda a: _make_ok(a),
+    "ninja": lambda a: not (_short_hit(a, "f") or _short_hit(a, "C") or _short_hit(a, "t")),
     "cargo": lambda a: not any(w == "--config" or w.startswith(("--config=", "-Z")) for w in a),
     "go": lambda a: not _long_hit([w.replace("-", "--", 1) if w.startswith("-") and not w.startswith("--") else w
                                    for w in a], ("exec", "toolexec", "overlay", "modfile")),
@@ -1151,7 +1195,8 @@ ARGV_CHECKS = {
     "awk": _awk_ok, "gawk": _awk_ok, "mawk": _awk_ok, "nawk": _awk_ok,
     "gh": _gh_ok,
     # jq's env / $ENV print the environment (tokens live there)
-    "jq": lambda a: not any(re.search(r"\benv\b|\$ENV\b|\$__prog_args", w) for w in a),
+    "jq": lambda a: not any(re.search(r"\benv\b|\$ENV\b|\$__prog_args", w) for w in a)
+    and not (_short_hit(a, "f") or _long_hit(a, ("from-file",))),  # -f: a filter we can't see
     "xargs": lambda a: _xargs_ok(a),  # defined below
 }
 # tools whose options can write a file or run a program: their expanding arguments are checked too
@@ -1354,19 +1399,49 @@ _VALUE_OPTS = {
     "sort": {"-k", "--key", "-t", "--field-separator", "-S", "--buffer-size"},
     "rg": {"-g", "--glob", "-t", "--type", "-e", "--regexp", "-m", "--max-count", "-A", "-B", "-C", "-r",
            "--replace"},
-    "jq": {"--arg", "--argjson"},
+    "jq": {"--arg", "--argjson", "--slurpfile", "--rawfile"},
     "awk": {"-v", "-F"}, "gawk": {"-v", "-F"},
     "gh": {"--jq", "-q", "--json", "--template", "-t", "-H", "--header", "--repo", "-R"},
     "sed": set(),
 }
 
 
+_SCRIPT_TOOLS = {"awk", "gawk", "mawk", "nawk", "sed", "jq"}
+
+
+def _script_expands(seg, cmd):
+    """awk/sed/jq: does the program text (not an option's value, not a file) contain an expansion? Its checks
+    read the program as written, and `awk "BEGIN{}$X"` runs whatever X holds."""
+    args = _raw_args(seg)
+    i, scripts = 0, []
+    takes = {"sed": ("-l",), "jq": ("--arg", "--argjson", "--slurpfile", "--rawfile", "--indent", "--tab"),
+             }.get(cmd, ("-F", "-v"))
+    while i < len(args):
+        w = _unquote(args[i])
+        if w in ("-e", "--expression") and cmd == "sed":
+            scripts.append(args[i + 1] if i + 1 < len(args) else "")
+            i += 2
+            continue
+        if w.startswith("-") and w != "-":
+            i += (3 if w in ("--arg", "--argjson", "--slurpfile", "--rawfile") else 2) if w in takes else 1
+            continue
+        if not scripts:
+            scripts.append(args[i])
+        break
+    return any("$" in _unsingle(x) or "`" in _unsingle(x) for x in scripts)
+
+
 def _args_expand_safely(seg, cmd, safe_vars):
     """No argument can become an option (or a different option) once the shell expands it."""
-    after_dd, prev = False, None
+    after_dd, pending = False, 0
     for w in _raw_args(seg):
-        is_value, prev = prev in _VALUE_OPTS.get(cmd, ()), _words(w)
-        prev = prev[0] if prev and len(prev) == 1 else None
+        cur = _words(w)
+        cur = cur[0] if cur and len(cur) == 1 else None
+        is_value = pending > 0
+        if is_value:
+            pending -= 1  # `-e -e "$X"`: the second -e is the first one's value, and X is free
+        elif cur in _VALUE_OPTS.get(cmd, ()):
+            pending = 2 if cmd == "jq" and cur in ("--arg", "--argjson", "--slurpfile", "--rawfile") else 1
         if w == "--" and cmd in _DASHDASH:
             after_dd = True
             continue
@@ -1583,8 +1658,10 @@ def _xargs_ok(args):
     i = 0
     while i < len(args):
         w = args[i]
-        if w in ("-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "--arg-file", "--delimiter", "--max-args",
-                 "--max-procs", "--max-lines", "--replace"):
+        if w in ("-a", "--arg-file") or w.startswith("--arg-file="):
+            return False  # arguments from a file: not what the floors saw
+        if w in ("-I", "-L", "-n", "-P", "-s", "-d", "-E", "--delimiter", "--max-args", "--max-procs",
+                 "--max-lines"):
             i += 2
         elif w.startswith("-"):
             i += 1
@@ -1674,7 +1751,9 @@ def _classify(rs, tool, subject, cwd, branch, top=None, parsed=True, vs=None):
         subjects += [os.path.normpath(subject), real, subject.lower(), real.lower()]
     if words:
         subjects.append(" ".join(words))
-        exp = [words[0]] + [_expand(_subst_vars(w, vs), cwd) for w in words[1:12]] + words[12:]
+        if len(words) > 256:
+            _budget["over"] = True  # too many to expand: not allowed
+        exp = [_expand(_subst_vars(w, vs), cwd) for w in words[:256]] + words[256:]
         subjects.append(" ".join(exp))
     for cat in ("deny", "floor", "allow"):
         if cat == "allow" and bash:
@@ -1688,6 +1767,8 @@ def _classify(rs, tool, subject, cwd, branch, top=None, parsed=True, vs=None):
                 break
             safe = {k: True for k, (kind, _) in vs.items() if kind in ("lit", "safe")}
             if cmd in OPTION_SENSITIVE and not _args_expand_safely(subject, cmd, safe):
+                break
+            if cmd in _SCRIPT_TOOLS and _script_expands(subject, cmd):
                 break
             if not _args_sourced(subject, vs):
                 break
@@ -1712,16 +1793,50 @@ def _classify(rs, tool, subject, cwd, branch, top=None, parsed=True, vs=None):
     return Verdict("judge", "judge")
 
 
-def _file_subjects(tool, tool_input):
+def _file_subjects(tool, tool_input, cwd=None):
+    """The paths a file tool touches: each key as given (home expanded), a relative one also joined to the
+    session's directory, and Grep/Glob's path joined with its pattern."""
+    ti = tool_input or {}
     keys = FILE_KEYS + (("pattern",) if tool == "Glob" else ()) + (("glob",) if tool == "Grep" else ())
-    subs = [os.path.expanduser(str(tool_input[k])) for k in keys if (tool_input or {}).get(k)]
-    return subs or [""]
+    subs = [os.path.expanduser(str(ti[k])) for k in keys if ti.get(k)]
+    base = os.path.expanduser(str(ti.get("path") or "")) or cwd or ""
+    extra = []
+    for k in ("pattern", "glob"):
+        if ti.get(k) and tool in ("Glob", "Grep") and base:
+            extra.append(os.path.join(base, str(ti[k])))
+    for x in subs + extra:
+        if x and not x.startswith("/") and cwd:
+            extra.append(os.path.normpath(os.path.join(cwd, x)))
+    return (subs + [x for x in extra if x not in subs]) or [""]
 
 
 _CD_WORDS = ("cd", "pushd", "popd")
 _REDIR_WORD = re.compile(r"^\d*(>>?|<|&>>?|>\|)")
-_GIT_C = re.compile(r"^git\s+(?:-c\s+\S+\s+|--[\w-]+(?:=\S+)?\s+)*-C\s+(\S+)")
 _SWITCH_DEFAULT = re.compile(GIT + r"(switch|checkout)\s+(?:-\S+\s+)*(main|master)\b")
+
+
+def _git_dir(seg, cur_dir):
+    """(does git run somewhere else?, where: None when unknown). Every -C applies in order, each relative to
+    the last; --git-dir / --work-tree make it unknown."""
+    words = _words(seg)
+    if not words or words[0] != "git":
+        return False, cur_dir
+    i, d, moved = 1, cur_dir, False
+    while i < len(words) and words[i].startswith("-"):
+        w = words[i]
+        if w == "-C":
+            x = words[i + 1] if i + 1 < len(words) else ""
+            d = None if d is None or "$" in x or "`" in x or not x else \
+                os.path.realpath(os.path.join(d, os.path.expanduser(x)))
+            moved, i = True, i + 2
+        elif w in ("--git-dir", "--work-tree") or w.startswith(("--git-dir=", "--work-tree=")):
+            d, moved = None, True
+            i += 1 if "=" in w else 2
+        elif w in ("-c", "--config-env", "--namespace", "--exec-path") and "=" not in w and w != "--exec-path":
+            i += 2
+        else:
+            i += 1
+    return moved, d
 
 
 def _git_branch(d):
@@ -1769,7 +1884,30 @@ def _unquote(s):
         return s
 
 
+def _strings(x):
+    if isinstance(x, str):
+        yield x
+    elif isinstance(x, dict):
+        for v in x.values():
+            yield from _strings(v)
+    elif isinstance(x, (list, tuple)):
+        for v in x:
+            yield from _strings(v)
+
+
 def evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
+    """The verdict for one tool call. Never raises: a command this can't check goes to the master."""
+    if any("\x00" in v for v in _strings(tool_input)):
+        return Verdict("judge", "judge:nul")  # bash and the OS cut a string at NUL: not what was checked
+    try:
+        return _evaluate(cfg, project, tool, tool_input, cwd, branch)
+    except (re.error, tomllib.TOMLDecodeError):
+        raise  # a broken policy file: say so loudly
+    except Exception:
+        return Verdict("judge", "judge:error")
+
+
+def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
     rs = rules(cfg)
     deleg_cache = {}
 
@@ -1800,32 +1938,45 @@ def evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
                 branches[d] = _git_branch(d) if len(branches) < 8 else None
             return branches[d]
 
+        # a cd inside ( … ) or a pipeline runs in a child shell and moves nothing after it; when the command
+        # has either, only a leading cd is known to hold
+        sub_or_pipe = re.search(r"(^|[^$<>(])\(|(?<![|>&])\|(?![|&])", command) is not None
+        lead_cd = re.match(r"\s*(cd|pushd)\s", command) is not None
+        n_cd = 0
         for seg in segs:
             is_cd, new_dir = _cd_target(seg, cur_dir)
             if is_cd:
+                n_cd += 1
+                if sub_or_pipe and not (lead_cd and n_cd == 1):
+                    new_dir = None
                 cur_dir = new_dir  # None: unknown from here on
                 cur_branch = None if new_dir is None else branch if new_dir == home_real else branch_of(new_dir)
                 items.append((seg, cur_dir, cur_branch))
                 continue
             seg_dir, seg_branch = cur_dir, cur_branch
-            g = _GIT_C.match(seg)
-            if g:
-                d = _unquote(g.group(1))
-                seg_dir = None if "$" in d else os.path.realpath(os.path.join(cur_dir or "/", os.path.expanduser(d)))
+            moved, gd = _git_dir(seg, cur_dir)
+            if moved:
+                seg_dir = gd
                 seg_branch = branch_of(seg_dir) if seg_dir else None
             if _SWITCH_DEFAULT.search(seg):
                 cur_branch = _SWITCH_DEFAULT.search(seg).group(2)
             items.append((seg, seg_dir, seg_branch))
     else:
-        items = [(s, cwd, branch) for s in _file_subjects(tool, tool_input)]
+        items = [(s, cwd, branch) for s in _file_subjects(tool, tool_input, cwd)]
         vs = {}
+    prev = None
     for subj, d, br in items:
+        producer, prev = prev, subj
         if time.monotonic() > _budget["deadline"]:
             # the hook's own timeout would let the command through unchecked: send it to the master instead
             v = Verdict("judge", "judge:too-slow")
             worst = v if worst is None or SEVERITY[v.category] > SEVERITY[worst.category] else worst
             break
         v = _classify(rs, tool, subj, d if tool == "Bash" else (d or cwd), br, top, parsed, vs)
+        if v.category == "allow" and tool == "Bash" and re.match(r"xargs(\s|$)", subj) and \
+                not (producer and _repo_lister(producer, vs)):
+            # its arguments come from the command before it: printf/echo could spell out a secret's path
+            v = Verdict("judge", "judge:xargs-input")
         if v.category == "floor":
             # a delegation applies to the repo the command acts on, not to where the session sits
             if d is None:

@@ -112,7 +112,7 @@ pattern = '''(>|\btee\b|\bsed\s+-i|^cp\b|^mv\b|^rm\b|^ln\b).*(~|\$HOME|{home})/(
 name = "floor:hidden"
 category = "floor"
 tool = "Bash"
-pattern = '''^(python[\d.]*|node|deno|bun|perl|ruby|php|lua|osascript)\b.*\s-[ce]\s.*(\bgit\b.*\bpush\b|\bsudo\b|\bpublish\b|\bupload\b|\bssh\b|\bscp\b|\brsync\b|\bkubectl\b|\bsystemctl\b)'''
+pattern = '''^(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua|osascript)\b(?=.*?\s-[ce]\s)(?:(?=.*?\bgit\b)(?=.*?\bpush\b)|(?=.*?\b(?:sudo|publish|upload|ssh|scp|rsync|kubectl|systemctl)\b))'''
 
 # orchAgent's own controls: a managed session must not decide its own requests or edit the queue/policy
 [[rule]]

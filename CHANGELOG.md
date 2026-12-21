@@ -83,6 +83,17 @@
   the lines after it are checked as commands; an unquoted heredoc's `$( )` and backticks run in bash, so they
   are checked (quotes and `#` in the body are text); a `case` branch's command is checked, and `case x in …)
   cmd … in` is no longer mistaken for a bare case header.
+- **More parser fixes from a Gemini Carbon review:** backslash-newline is removed before parsing, as bash does
+  (`gi\⏎t push` is a push); a `case` statement is never auto-allowed (its `)` patterns aren't modelled where
+  groups are matched) and floors see its flat split; `bash -c '…' args > file` shows its arguments and
+  redirection to the floors; `eval` over variables is never allowed; a `cd` inside `( … )` or a pipeline no
+  longer moves the commands after it; git's directory follows every `-C` (and `--git-dir`); awk, sed and jq
+  programs built from variables go to the master; `xargs` takes its arguments only from a repo listing;
+  `gh api -sX PUT`, `/graphql`, `--jq env` and `jq -f` are caught; every argument is expanded for the
+  floors, not the first eleven; file tools' relative paths and Grep's path + glob are checked.
+- **The gate can't crash or stall:** a NUL byte (which made `evaluate()` raise, skipping the gate) or any
+  parser error now goes to the master. `floor:hidden` no longer backtracks cubically (216 s on a 9.6 KB
+  command, far past the hook's timeout); every shipped pattern was fuzzed.
 - **New floor `runs-later`** for file tools: edits to files that make something run later (`.git/`, `.husky/`,
   `.githooks/`, `.envrc`, `.mcp.json`, `.pre-commit-config.yaml`, `.vscode/`, `.idea/`, and a project's or
   worktree's `.claude/settings*.json`, hooks, commands, agents and skills). It holds in every mode, so
