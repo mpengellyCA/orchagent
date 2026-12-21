@@ -30,6 +30,11 @@ def take(cfg, session_id):
         return [dict(m) for m in pending]
 
 
+def gather(cfg, ids, dst):
+    """Move undelivered messages from every id in `ids` (a session's earlier ids) to `dst`."""
+    return sum(move(cfg, i, dst) for i in set(ids) if i and i != dst)
+
+
 def move(cfg, src, dst):
     """Move a session's undelivered messages to another session id (the same session resumed under a new id)."""
     if not src or not dst or src == dst:

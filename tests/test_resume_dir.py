@@ -103,3 +103,60 @@ class ResumeDirTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BackToBackMessagesTest(ResumeDirTest):
+    """Reported by the orchAgent master (2026-12-21): three messages to an idle background session within a
+    minute each restarted it; each restart cut off the one before it before its turn had started, and all
+    three messages were lost."""
+
+    def send(self, text, agent=None, sid="s-2"):
+        with mock.patch.object(launcher, "agents", return_value=[]), \
+                mock.patch.object(launcher, "agent_state", return_value=agent), \
+                mock.patch.object(launcher, "run", return_value=(0, "")) as run, \
+                mock.patch.object(launcher, "_start_bg", return_value=("bg2", sid)) as start:
+            out = launcher.message(self.cfg, "bgkey", text)
+        return out, start, run
+
+    def test_messages_wait_while_the_woken_session_starts(self):
+        self.transcript(self.repo)
+        out, start, _ = self.send("approved", agent={"id": "bg1", "pid": 7})
+        self.assertIn("approved", start.call_args[0][3])
+        running = {"id": "bg2", "pid": 8}
+        for text in ("build it", "switch over"):
+            out, start, run = self.send(text, agent=running)
+            start.assert_not_called()
+            run.assert_not_called()  # the starting session isn't stopped
+            self.assertIn("hasn't begun its turn", out["delivery"])
+        # its turn starts, and the queued messages are there for it at the end of the turn
+        sessions.live_update(self.cfg, "s-2", state="busy", turnStartedAt=launcher.store.now())
+        texts = [m["text"] for m in mailbox.take(self.cfg, "s-2")]
+        self.assertTrue(any("build it" in t for t in texts) and any("switch over" in t for t in texts), texts)
+
+    def test_once_its_turn_has_started_an_idle_session_is_woken_again(self):
+        self.transcript(self.repo)
+        self.send("first", agent={"id": "bg1", "pid": 7})
+        self.transcript(self.repo, sid="s-2")
+        sessions.live_update(self.cfg, "s-2", state="idle", turnStartedAt=launcher.store.now())
+        out, start, _ = self.send("second", agent={"id": "bg2", "pid": 8}, sid="s-3")
+        self.assertEqual(start.call_args.kwargs["resume"], "s-2")  # its newest id
+        self.assertNotIn("first", start.call_args[0][3])
+
+    def test_a_start_that_died_before_its_turn_gets_its_message_again(self):
+        self.transcript(self.repo)
+        self.send("approved", agent={"id": "bg1", "pid": 7}, sid=None)
+        with sessions.registry(self.cfg) as reg:  # the process is gone and the grace period has passed
+            reg[0]["wokenAt"] -= launcher.START_GRACE + 5
+        out, start, _ = self.send("build it", agent=None, sid="s-2")
+        prompt = start.call_args[0][3]
+        self.assertIn("approved", prompt)
+        self.assertIn("build it", prompt)
+
+    def test_mail_under_the_old_id_follows_an_adopted_session(self):
+        mailbox.post(self.cfg, "s-1", "late message", sender="master")
+        sessions._adopt(self.cfg, "bgkey", "s-9", "test")
+        self.assertEqual([m["text"] for m in mailbox.take(self.cfg, "s-9")], ["late message"])
+
+
+for _n in [n for n in dir(ResumeDirTest) if n.startswith("test_")]:
+    setattr(BackToBackMessagesTest, _n, None)  # inherits the fixture, not the tests

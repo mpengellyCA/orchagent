@@ -122,6 +122,7 @@ def main():
                              endedAt="")
         if managed and managed.get("kind") != "inbox":  # the inbox agent has its own instructions
             ctx = protocol(cfg)
+            mailbox.gather(cfg, sessions.lineage(managed), sid)
             mail = mailbox.take(cfg, sid)
             if mail:
                 ctx += "\n\nPending messages:\n\n" + mailbox.format(cfg, mail)
@@ -142,6 +143,7 @@ def main():
         if managed:
             if human:
                 queue.mark_answered_in_session(cfg, sid, prompt)
+            mailbox.gather(cfg, sessions.lineage(managed), sid)
             mail = mailbox.take(cfg, sid)
             if mail:
                 out({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
@@ -214,6 +216,7 @@ def main():
     elif event == "Stop":
         if managed:
             queue.sweep_dead_gates(cfg, sid)
+            mailbox.gather(cfg, sessions.lineage(managed), sid)
             mail = mailbox.take(cfg, sid)
             if mail:
                 sessions.live_update(cfg, sid, **base, state="busy", tool="reading orchAgent message")

@@ -87,8 +87,13 @@ def _adopt(cfg, key, session_id, how):
                 x["sessionId"] = session_id
                 x.pop("launchingAt", None)
                 x.setdefault("history", []).append({"ts": store.now(), "event": f"adopted ({how})"})
-                return dict(x)
-    return None
+                adopted = dict(x)
+                break
+        else:
+            return None
+    from . import mailbox  # mail sent to it under its old id while it was being woken follows it
+    mailbox.gather(cfg, lineage(adopted), session_id)
+    return adopted
 
 
 def managed_entry(cfg, session_id, cwd=None):

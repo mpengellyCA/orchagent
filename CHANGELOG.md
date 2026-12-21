@@ -158,6 +158,12 @@
   and the session's first hook call claims the entry. Before, it ran ungated until `claude agents` reported its id,
   or for good if that never happened. A session is woken by one process at a time, and `orch` finds a background
   session through the process tree.
+- **Quick messages to an idle background session no longer cancel each other.** Each message to an idle
+  session restarted it with that message, and a session restarted seconds earlier still looked idle (its
+  turn hadn't started), so the next message stopped it and its message was lost. A session that was just
+  started or woken, and hasn't begun its turn, now counts as busy: later messages wait in its mailbox for the
+  end of that turn. If that start dies before its turn, the next wake sends its messages again. Mail sent to
+  a session's old id follows it to its new one.
 - **The dashboard's fallback inbox agent is gated.** It ran with no orchAgent hooks at all: its read-only mode
   could write files (`git log --output=…`) and delete branches, and its approved mode had no floors. The
   dispatcher now marks its runs, and the gate treats them as an inbox agent. In read-only mode only read-only

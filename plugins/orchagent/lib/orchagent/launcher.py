@@ -307,7 +307,47 @@ def message(cfg, key, text, kind="message", sender="user", interrupt=False):
     mailbox.post(cfg, e["sessionId"], text, sender=sender, kind=kind)
     if e.get("kind") != "background":
         return {"delivery": "mailbox (next turn boundary)"}
+    lock = _wake_lock(cfg, key)
+    if lock is None:
+        # another process is waking it right now: this message is in the mailbox, delivered at its next turn
+        return {"delivery": "queued; the session is being woken already and gets this at its next turn end"}
+    try:
+        return _deliver(cfg, key, interrupt)
+    finally:
+        lock.close()
+
+
+START_GRACE = 60  # `claude agents` may not list a session it just started for a moment
+START_WINDOW = 600  # after this, a start that never ran a turn is taken as failed
+
+
+def _turn_started_since(cfg, e, t):
+    """Has any of the session's ids started a turn since time t?"""
+    for sid in sessions.lineage(e):
+        at = store.parse_ts(sessions.live_get(cfg, sid).get("turnStartedAt"))
+        if at and at >= t - 1:
+            return True
+    return False
+
+
+def _starting(cfg, e, a):
+    """Was it just launched or woken, with its first turn not started yet? Its prompt (a message, if it was
+    woken) lives only in that `claude --bg` process until the turn starts: stopping it now loses the message,
+    and its hooks still report the old session idle. Running, or too new for `claude agents` to show, counts."""
+    t = e.get("wokenAt") or store.parse_ts(e.get("createdAt"))
+    if not t or time.time() - t > START_WINDOW or _turn_started_since(cfg, e, t):
+        return False
+    return bool(a and a.get("pid")) or time.time() - t < START_GRACE
+
+
+def _deliver(cfg, key, interrupt):
+    e = find(cfg, key)  # again, under the wake lock: a wake that just finished may have changed its id
     a = agent_state(cfg, e)
+    if _starting(cfg, e, a):
+        mailbox.gather(cfg, sessions.lineage(e), e["sessionId"])
+        return {"delivery": "queued; the session was just started or woken and hasn't begun its turn yet. It "
+                            "gets this when that turn ends (not restarting it now: that would lose the message "
+                            "it was started with)"}
     state = sessions.live_get(cfg, e["sessionId"]).get("state") or (a or {}).get("status")
     if state == "busy" and not interrupt:
         return {"delivery": "queued; delivered when its current turn ends"}
@@ -320,14 +360,7 @@ def message(cfg, key, text, kind="message", sender="user", interrupt=False):
         # resuming from the wrong folder starts a blank session and the message is lost: leave it queued
         return {"delivery": "left in its mailbox: can't find this session's conversation to resume it "
                             "(not starting a blank session)", "resumed": False}
-    lock = _wake_lock(cfg, key)
-    if lock is None:
-        # another process is waking it right now: this message is in the mailbox, delivered at its next turn
-        return {"delivery": "queued; the session is being woken already and gets this at its next turn end"}
-    try:
-        return _wake(cfg, key, e, cwd, a, state)
-    finally:
-        lock.close()
+    return _wake(cfg, key, e, cwd, a, state)
 
 
 def _wake_lock(cfg, key):
@@ -348,11 +381,14 @@ def _wake(cfg, key, e, cwd, a, state):
     if a and a.get("pid"):
         run(cfg, ["stop", a["id"]], timeout=30)
         time.sleep(1.5)
+    # mail an earlier wake was started with, if that start never ran a turn (it died or was stopped): sent again
+    carried = [] if not e.get("wokenAt") or _turn_started_since(cfg, e, e["wokenAt"]) else e.get("wakeMail") or []
+    mail = carried + mailbox.take(cfg, e["sessionId"])
     with sessions.registry(cfg) as reg:  # the resumed session's first hook call claims the entry
         for x in reg:
             if x.get("key") == key:
                 x["launchingAt"], x["launchingCwd"] = time.time(), cwd
-    mail = mailbox.take(cfg, e["sessionId"])
+                x["wokenAt"], x["wakeMail"] = time.time(), mail
     try:
         bg, sid = _start_bg(cfg, cwd, e["name"], mailbox.format(cfg, mail), e.get("permission") or "default",
                             e.get("model"), e.get("rc", True), resume=e["sessionId"])
@@ -363,8 +399,8 @@ def _wake(cfg, key, e, cwd, a, state):
         with sessions.registry(cfg) as reg:
             for x in reg:
                 if x.get("key") == key:
-                    x.pop("launchingAt", None)
-                    x.pop("launchingCwd", None)
+                    for f in ("launchingAt", "launchingCwd", "wokenAt", "wakeMail"):
+                        x.pop(f, None)
         raise
     old_ids = set()
     with sessions.registry(cfg) as reg:
