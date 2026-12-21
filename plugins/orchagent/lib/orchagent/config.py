@@ -26,6 +26,7 @@ def _p(v) -> Path:
 class Config:
     user_name: str = "the user"
     workspace_roots: list = field(default_factory=list)
+    trust_roots: list = field(default_factory=list)  # folders under these may be marked trusted in Claude Code
     state_dir: Path = Path.home() / ".local" / "share" / "orchagent"
     policy_dir: Path = Path.home() / ".local" / "share" / "orchagent"
     port: int = 7420
@@ -86,9 +87,13 @@ def load(path: Path | None = None) -> Config:
         roots = raw.get("workspace_roots", [])
         if not isinstance(roots, list):
             raise NotConfigured("config: workspace_roots must be a list")
+        trust = raw.get("trust_roots", [])
+        if not isinstance(trust, list):
+            raise NotConfigured("config: trust_roots must be a list")
         return Config(
             user_name=str(raw.get("user_name") or "the user"),
             workspace_roots=[_p(r) for r in roots],
+            trust_roots=[_p(r) for r in trust],
             state_dir=state,
             policy_dir=_p(raw["policy_dir"]) if raw.get("policy_dir") else state,
             port=_int(raw.get("port", 7420), "port"),
@@ -121,7 +126,7 @@ def _toml_value(v):
     return json.dumps(str(v))  # a JSON string is a valid TOML basic string
 
 
-TOP = ("user_name", "workspace_roots", "state_dir", "policy_dir", "port", "claude_bin")
+TOP = ("user_name", "workspace_roots", "trust_roots", "state_dir", "policy_dir", "port", "claude_bin")
 GATE = ("hold_seconds", "interactive_hold_seconds", "presence_seconds", "master_stale_seconds", "rearm_grace_seconds",
         "stall_minutes", "stall_repeat_minutes", "checkin_minutes", "judge_model")
 NOTIFY = ("push",)
@@ -130,7 +135,7 @@ NOTIFY = ("push",)
 def write_default(path, **overrides) -> Path:
     """Write a config file from the defaults plus overrides (top-level or gate/notify keys)."""
     path = Path(path).expanduser()
-    vals = {"user_name": "the user", "workspace_roots": [], "state_dir": "~/.local/share/orchagent",
+    vals = {"user_name": "the user", "workspace_roots": [], "trust_roots": [], "state_dir": "~/.local/share/orchagent",
             "policy_dir": "", "port": 7420, "claude_bin": "claude",
             "hold_seconds": 45, "presence_seconds": 300, "master_stale_seconds": 120,
             "judge_model": "haiku", "push": True}
@@ -141,6 +146,9 @@ def write_default(path, **overrides) -> Path:
     if isinstance(vals["workspace_roots"], (str, Path)):
         vals["workspace_roots"] = [vals["workspace_roots"]]
     vals["workspace_roots"] = [str(r) for r in vals["workspace_roots"]]
+    if isinstance(vals["trust_roots"], (str, Path)):
+        vals["trust_roots"] = [vals["trust_roots"]]
+    vals["trust_roots"] = [str(r) for r in vals["trust_roots"]]
     lines = ["# orchAgent configuration (written by `orch setup`)."]
     lines += [f"{k} = {_toml_value(vals[k])}" for k in TOP]
     lines.append("\n[gate]")

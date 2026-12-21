@@ -139,9 +139,16 @@
     decode hidden text, or reach outside the repo. Comment lines are skipped.
 
   Anything flagged sends the run to the master (`judge:unreviewed-code`), and `orch pending` lists the flagged
-  lines. An approval covers those files as they are; a later change is checked again. Clean files are remembered,
-  so a normal edit-and-test loop doesn't reach the master. It's a static check: it raises the bar, it can't prove
-  code safe.
+  lines. An approval covers those files as they are; a later change is checked again, and an approval doesn't
+  count if the files changed after it was given. Clean files are remembered, so a normal edit-and-test loop
+  doesn't reach the master. Comments are stripped, not skipped (code after `/* … */` is checked). Files that
+  git doesn't list (ignored folders such as `node_modules`, a venv) are found by inode change time, and binaries
+  a run may load (`.pyc`, `.so`, `.node` …) are flagged. More than 200 such files (an install, say) go to the
+  master once. What a run the gate let through writes (bytecode caches, build outputs) counts as seen when it
+  ends.
+
+  It's a static check: it raises the bar, it can't prove code safe. Known gaps: obfuscation the patterns don't
+  know, and files written by another call while an allowed run is still going.
 - **The gate holds when it runs out of time.** A check that doesn't finish (too slow, a parser error, too many
   globs) is asked rather than let through, and a watchdog does the same if the hook nears Claude Code's 10 s
   limit (a stalled git call or a held lock used to let a floor command run unchecked). The gate answers before it
@@ -151,6 +158,13 @@
   and the session's first hook call claims the entry. Before, it ran ungated until `claude agents` reported its id,
   or for good if that never happened. A session is woken by one process at a time, and `orch` finds a background
   session through the process tree.
+- **`trust_roots`: orchAgent can launch in folders Claude Code hasn't trusted yet.** A background session can't
+  answer the trust prompt, so launching in an untrusted folder was refused. Run `orch setup --trust-root ~/Dev`
+  (or list folders in `trust_roots` in the config), and a launch or wake in a folder under one of them marks
+  *that folder* trusted in Claude Code's `~/.claude.json`, as accepting its prompt would. The file is written
+  atomically, a backup is made the first time, and each folder is logged in `trusted.log`. Never home itself or a
+  parent of home. Only you can add a root: writing orchAgent's config is a floor for managed sessions. Trusting a
+  folder lets Claude Code load that folder's own settings, hooks and MCP servers without asking.
 - **Desktop sessions launched from the dashboard record their session id** at their first hook call (and the
   watcher and `orch` look it up too). They used to stay invisible to oversight; `orch retire` retired every such
   session at once, and `orch send` wrote to a mailbox nobody read.

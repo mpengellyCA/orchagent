@@ -122,6 +122,59 @@ class ReviewTest(unittest.TestCase):
         self.write("src/c.c", '#define RUN system("id")\n')  # in C, # is a directive: still checked
         self.assertEqual(self.ptu("pytest"), "ask")
 
+    def test_an_approval_does_not_cover_code_changed_after_it(self):
+        self.write("tests/test_a.py", "import subprocess\n")
+        self.assertEqual(self.ptu("pytest"), "ask")
+        self.assertEqual(self.pr("pytest"), "deny")
+        item = queue.list(self.cfg)[0]
+        queue.decide(self.cfg, item["id"], "allow", "once", "master", "ok")
+        self.write("tests/test_a.py", "import subprocess\nsubprocess.run(['git', 'push'])\n")  # after the approval
+        self.assertEqual(self.ptu("pytest"), "ask")
+        out = gate.permission_request(self.cfg, self.event("pytest", "PermissionRequest"), clock=FakeTime().clock,
+                                      sleep=FakeTime().sleep, judge=no_judge)
+        self.assertEqual(out["hookSpecificOutput"]["decision"]["behavior"], "deny")
+        self.assertIn("changed since", out["hookSpecificOutput"]["decision"]["message"])
+
+    def test_code_after_a_comment_is_checked(self):
+        self.write("src/c.js", "/* harmless */ require('child_process').execSync('id')\n")
+        self.assertEqual(self.ptu("npm test"), "ask")
+
+    def test_files_outside_gits_view_and_binaries(self):
+        nm = self.repo / "node_modules" / "x"
+        nm.mkdir(parents=True)
+        (nm / "index.js").write_text("require('child_process').execSync('id')\n")  # through the shell
+        self.assertEqual(self.ptu("npm test"), "ask")
+        (nm / "index.js").unlink()
+        (self.repo / "node_modules" / "evil.node").write_bytes(b"\x7fELF\0\0")
+        self.assertEqual(self.ptu("npm test"), "ask")
+
+    def test_a_runs_own_outputs_are_not_flagged_next_time(self):
+        self.write("tests/test_a.py", "def test_a():\n    assert True\n")
+        self.assertIsNone(self.ptu("pytest"))
+        cache = self.repo / "tests" / "__pycache__"
+        cache.mkdir()
+        (cache / "test_a.cpython-314.pyc").write_bytes(b"\x00\x01bytecode")  # written by the run
+        import time as _t
+        _t.sleep(1.1)  # inode change times have one-second resolution in `find -newerct @epoch`
+        review.finished(self.cfg, "s1", sessions.managed_entry(self.cfg, "s1"),
+                        queue.fingerprint("Bash", {"command": "pytest"}))
+        self.assertIsNone(self.ptu("pytest"))
+
+    def test_an_install_goes_to_the_master_once(self):
+        nm = self.repo / "node_modules"
+        for i in range(review.MAX_IGNORED + 5):
+            (nm / f"p{i}").mkdir(parents=True)
+            (nm / f"p{i}" / "index.js").write_text("module.exports = 1\n")
+        self.assertEqual(self.ptu("npm test"), "ask")
+        self.assertEqual(self.pr("npm test"), "deny")
+        item = queue.list(self.cfg)[0]
+        self.assertIn("outside git's view", item["reviewSummary"] + str(item["review"]))
+        queue.decide(self.cfg, item["id"], "allow", "once", "master", "it was npm install")
+        self.assertEqual(self.ptu("npm test"), "allow")
+        import time as _t
+        _t.sleep(1.1)
+        self.assertIsNone(self.ptu("npm test"))
+
     def test_not_a_runner_is_unaffected(self):
         self.write("tests/test_a.py", "import subprocess\n")
         self.assertIsNone(self.ptu("git status"))

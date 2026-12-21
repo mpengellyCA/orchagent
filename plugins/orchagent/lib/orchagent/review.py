@@ -40,6 +40,9 @@ CODE = re.compile(
     re.I)
 COMMAND_FILE = re.compile(r"(^|/)(Makefile|GNUmakefile|makefile|Justfile|justfile)$|\.(mk|sh|bash|zsh)$", re.I)
 SCRIPTS_FILE = re.compile(r"(^|/)(package|composer)\.json$")
+# loaded or run by a test/build run, and not text the scan can read
+BINARY = re.compile(r"\.(pyc|pyo|so|so\.\d[\d.]*|dylib|dll|exe|node|wasm|jar|class|war|egg|whl|a|o|bin|elc|beam)$", re.I)
+MAX_IGNORED = 200  # changed files outside git's view per check; more (an install, say) goes to the master once
 
 CAPS = [
     ("runs a process", re.compile(
@@ -73,10 +76,30 @@ CAPS = [
         r"|\bsite-packages\b|\bnode_modules/")),
 ]
 
-# whole-line comments can't run. `#` only where it starts a comment (in C it's a directive)
-_COMMENT = re.compile(r"\s*(//|/\*|\*(?![*\w(])|<!--)")
-_HASH_COMMENT = re.compile(r"\.(py|pyi|sh|bash|zsh|rb|pl|pm|ya?ml|toml|cfg|ini|php|r|ex|exs|jl|nim|mk|cmake|ps1)$|"
-                           r"(^|/)(Makefile|GNUmakefile|makefile|Justfile|justfile|Dockerfile|Gemfile|Rakefile)$", re.I)
+# Comment text can't run, but code after a comment on the same line can: comments are removed, never whole lines
+# skipped. Each form counts only in the languages where it is a comment (`#` in C is a directive, `#[` in PHP an
+# attribute, `//` in a shell script a path).
+_SLASH_LANGS = re.compile(r"\.(js|mjs|cjs|jsx|ts|tsx|mts|cts|vue|svelte|go|rs|php|phpt|inc|java|kt|kts|scala|groovy|"
+                          r"gradle|c|cc|cpp|cxx|h|hh|hpp|cs|fs|swift|m|mm|dart|zig|jsonc)$", re.I)
+_HASH_LANGS = re.compile(r"\.(py|pyi|sh|bash|zsh|rb|pl|pm|ya?ml|toml|cfg|ini|php|r|ex|exs|jl|nim|mk|cmake|ps1)$|"
+                         r"(^|/)(Makefile|GNUmakefile|makefile|Justfile|justfile|Dockerfile|Gemfile|Rakefile)$", re.I)
+
+
+def _code_part(path, line):
+    """The part of a line that isn't comment text ("" when it is all comment)."""
+    t = line.strip()
+    if _SLASH_LANGS.search(path):
+        if t.startswith("//"):
+            return ""
+        if t.startswith(("/*", "*")) and not t.startswith("**"):
+            end = t.rfind("*/")
+            return t[end + 2:] if end >= 0 else ""  # still inside the comment, or code after its end
+    if _HASH_LANGS.search(path) and t.startswith("#") and not t.startswith(("#!", "#[")):
+        return ""
+    if t.startswith("<!--"):
+        end = t.rfind("-->")
+        return t[end + 3:] if end >= 0 else ""
+    return line
 _STR = re.compile(r'"((?:[^"\\\n]|\\.){1,2000})"|\'((?:[^\'\\\n]|\\.){1,2000})\'|`([^`\n]{1,2000})`')
 
 
@@ -111,7 +134,7 @@ def _entry_review(cfg, entry):
     return {}
 
 
-def _save(cfg, entry, common, base=None, ok=None):
+def _save(cfg, entry, common, base=None, ok=None, seen=None):
     key = (entry or {}).get("key")
     if not key:
         return
@@ -121,6 +144,9 @@ def _save(cfg, entry, common, base=None, ok=None):
                 r = x.setdefault("review", {}).setdefault(common, {})
                 if base and not r.get("base"):
                     r["base"] = base
+                    r.setdefault("since", time.time())
+                if seen:
+                    r["seen"] = max(seen, r.get("seen") or 0)
                 if ok:
                     r.setdefault("ok", {}).update(ok)
                     if len(r["ok"]) > 2000:  # keep the newest
@@ -221,9 +247,11 @@ def check(cfg, entry, cwd, project=None, branch=None):
     common, top, head = r
     state = _entry_review(cfg, entry).get(common) or {}
     base = state.get("base")
+    started = time.time()
     if not base:
         _save(cfg, entry, common, base=head)  # first sight: what's committed now is the starting point
         base = head
+    since = state.get("seen") or state.get("since") or started  # changes after this time count
     ok = state.get("ok") or {}
     report, hashes, clean = [], {}, {}
 
@@ -241,9 +269,44 @@ def check(cfg, entry, cwd, project=None, branch=None):
                 rel = os.path.relpath(f, top)
                 if not rel.startswith(".."):
                     live_files.add(rel)
-        names = sorted({n for n in names + list(live_files) if n and CODE.search(n)})
+        names = {n for n in names + list(live_files) if n}
+        # files changed since the baseline that git doesn't list (ignored folders such as node_modules, a venv,
+        # __pycache__): by inode change time, which a session can't set back
+        known = set(names)
+        found = subprocess.run(["find", top, "-path", os.path.join(top, ".git"), "-prune", "-o", "-type", "f",
+                                "-newerct", f"@{int(since)}", "-print0"], capture_output=True,
+                               timeout=max(0.2, min(left(), 2.5))).stdout.decode("utf-8", "surrogateescape")
+        def changed_since(p):  # find's cutoff is whole seconds: the exact inode change time decides
+            try:
+                return os.stat(p).st_ctime > since
+            except OSError:
+                return False
+        outside = sorted({os.path.relpath(p, top) for p in found.split("\0") if p and changed_since(p)} - known)
+        if len(outside) > MAX_IGNORED:
+            flag(outside[0], f"{len(outside)} files changed outside git's view (an install?), e.g. "
+                             + ", ".join(outside[:3]))
+            hashes["@seen"] = None
+        else:
+            names |= set(outside)
+        for n in sorted(names):
+            p = os.path.join(top, n)
+            # a binary already there at a check that passed (or written by a run the gate let through) is seen
+            if os.path.isfile(p) and not CODE.search(n) and (BINARY.search(n) or os.access(p, os.X_OK)) \
+                    and changed_since(p):
+                with open(p, "rb") as fh:
+                    data = fh.read(MAX_TEXT)
+                h = hashlib.sha1(data).hexdigest()
+                if ok.get(n) != h:
+                    is_text = b"\0" not in data[:8192]
+                    if is_text and os.access(p, os.X_OK) and not BINARY.search(n):
+                        names.add(n + "\0sh")  # an executable script: checked as commands below
+                    else:
+                        flag(n, "a binary a run may load (can't be checked)")
+                        hashes[n] = h
+        names = sorted(n for n in names if CODE.search(n) or n.endswith("\0sh"))
         texts = {}
         for n in names:
+            n = n[:-3] if n.endswith("\0sh") else n
             p = os.path.join(top, n)
             if not os.path.isfile(p):
                 continue  # deleted: nothing runs
@@ -266,6 +329,7 @@ def check(cfg, entry, cwd, project=None, branch=None):
                            *sorted(tracked), timeout=left()).decode("utf-8", "replace")) if tracked else {}
         rules = [x for x in policy.rules(cfg) if x["category"] in ("deny", "floor") and x["pattern"] is not None]
         size, commands = 0, 0
+        scripts_x = {n for n in texts if not CODE.search(n)}  # executable scripts without a known extension
         for n, text in texts.items():
             lines = diff.get(n, []) if n in tracked else list(enumerate(text.split("\n"), 1))
             size += sum(len(t) for _, t in lines)
@@ -292,13 +356,14 @@ def check(cfg, entry, cwd, project=None, branch=None):
             for ln, t in lines:
                 if left() <= 0:
                     raise TimeoutError
-                if _COMMENT.match(t) or (_HASH_COMMENT.search(n) and t.lstrip().startswith("#")
-                                         and not t.lstrip().startswith("#!")):
+                t = _code_part(n, t)
+                if not t.strip():
                     continue
-                if COMMAND_FILE.search(n):
+                if COMMAND_FILE.search(n) or n in scripts_x:
                     cmd = t.strip()
-                    if n.endswith((".sh", ".bash", ".zsh")) or t.startswith(("\t", " ")):
-                        cmd = cmd.lstrip("@+-").strip() if not n.endswith((".sh", ".bash", ".zsh")) else cmd
+                    shell = n.endswith((".sh", ".bash", ".zsh")) or n in scripts_x
+                    if shell or t.startswith(("\t", " ")):
+                        cmd = cmd.lstrip("@+-").strip() if not shell else cmd
                         if cmd and not cmd.startswith("#"):
                             commands += 1
                             if commands > MAX_COMMANDS:
@@ -324,17 +389,52 @@ def check(cfg, entry, cwd, project=None, branch=None):
     if clean:
         _save(cfg, entry, common, ok=clean)
     if not report:
+        _save(cfg, entry, common, seen=started)  # everything changed before this was checked
         return None
-    return {"report": report[:40], "flagged": len(report), "hashes": hashes, "common": common}
+    return {"report": report[:40], "flagged": len(report), "hashes": hashes, "common": common, "at": started}
+
+
+def started(cfg, sid, cwd, fp):
+    """A run the gate let through is starting: when it ends (PostToolUse), what it wrote (bytecode caches, build
+    outputs, an install's packages) came from checked code and counts as seen."""
+    r = _repo(cwd) if cwd and os.path.isdir(cwd) else None
+    if r:
+        sessions.live_update(cfg, sid, runner={"fp": fp, "common": r[0], "at": time.time()})
+
+
+def just_checked(cfg, sid, fp, ttl=10):
+    """PreToolUse checked this same call clean a moment ago (PermissionRequest follows it): don't walk the
+    repo twice."""
+    run = sessions.live_get(cfg, sid).get("runner") or {}
+    return run.get("fp") == fp and 0 <= time.time() - float(run.get("at") or 0) < ttl
+
+
+def finished(cfg, sid, entry, fp):
+    """PostToolUse of a run that started(): its outputs are seen (only for the same call)."""
+    run = sessions.live_get(cfg, sid).get("runner") or {}
+    if run.get("fp") == fp and run.get("common"):
+        _save(cfg, entry, run["common"], seen=time.time())
+        sessions.live_update(cfg, sid, runner={})
 
 
 def accept(cfg, item):
     """The master or the user approved a run for these files' contents: remember them as reviewed."""
-    hashes = {k: v for k, v in (item.get("reviewHashes") or {}).items() if v}
+    hashes = {k: v for k, v in (item.get("reviewHashes") or {}).items() if v and not k.startswith("@")}
     common = item.get("reviewRepo")
     entry = sessions.managed_entry(cfg, item.get("sessionId"))
-    if hashes and common and entry:
-        _save(cfg, entry, common, ok=hashes)
+    if common and entry and (hashes or item.get("reviewAt")):
+        # files outside git's view that changed before the check were part of what was approved
+        _save(cfg, entry, common, ok=hashes, seen=item.get("reviewAt"))
+
+
+def covers(item, rv):
+    """Does an approval given for `item` cover the code as it is now (rv: a fresh check, None when clean)?
+    Only if every file flagged now was approved with exactly this content."""
+    if rv is None:
+        return True
+    approved = item.get("reviewHashes") or {}
+    return item.get("reviewRepo") == rv["common"] and all(k in approved and approved[k] == v
+                                                           for k, v in rv["hashes"].items())
 
 
 def summary(rv):

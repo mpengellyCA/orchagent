@@ -80,13 +80,27 @@ def _ptu_out(decision, reason):
                                    "permissionDecisionReason": reason}}
 
 
+def _review_current(cfg, item):
+    """For an approval of changed code: does it cover the code as it is now? (It may have changed since.)"""
+    if item.get("rule") != review.RULE:
+        return True
+    entry = sessions.managed_entry(cfg, item.get("sessionId"))
+    return review.covers(item, review.check(cfg, entry, item.get("cwd"), item.get("project"), item.get("branch")))
+
+
+CHANGED_AGAIN = ("orchAgent: request {id} approved the changed code as it was then, and it has changed since. "
+                 "Retry the same call: the new code is checked (and goes to review if it's flagged).")
+
+
 def _decision_out(cfg, item, claimed=False):
     """Hook output for a decided item; consumes a `once` decision (unless the caller already claimed it)."""
     d = item["decision"]
     if d.get("scope") == "once" and not claimed:
         queue.consume(cfg, item["id"])
     if d["behavior"] == "allow":
-        if item.get("reviewHashes"):
+        if item.get("rule") == review.RULE:
+            if not _review_current(cfg, item):
+                return _pr_out("deny", CHANGED_AGAIN.format(id=item["id"]))
             review.accept(cfg, item)  # the approved files' contents count as reviewed
         updated = None
         if d.get("scope") == "session":
@@ -151,11 +165,11 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
     if v.category == "deny":
         return _pr_out("deny", f"orchAgent policy never allows this ({v.rule}). Find another way.")
     extra = {}
-    if v.category == "allow" and v.rule in review.RUNNER_RULES:
+    if v.category == "allow" and v.rule in review.RUNNER_RULES and not review.just_checked(cfg, sid, fp):
         rv = review.check(cfg, entry, cwd, project, branch)
         if rv:  # it would run code the session changed that didn't pass the guards: the master decides
             extra = {"review": rv["report"], "reviewSummary": review.summary(rv), "reviewHashes": rv["hashes"],
-                     "reviewRepo": rv["common"], "runnerRule": v.rule}
+                     "reviewRepo": rv["common"], "reviewAt": rv["at"], "runnerRule": v.rule}
             v = policy.Verdict("judge", review.RULE)
     if v.category == "allow":
         queue._log(cfg, "policy_allow", sessionId=sid, project=project, tool=tool, rule=v.rule, by="policy")
@@ -297,12 +311,16 @@ def pre_tool_use(cfg, event):
     if v.category == "allow" and v.rule in review.RUNNER_RULES:
         rv = review.check(cfg, entry, cwd, project, branch)
         if not rv:
+            review.started(cfg, sid, cwd, fp)
             return None
-        hit = _claim_decision(cfg, sid, entry, fp, accept=lambda h: h.get("rule") == review.RULE)
+        # only an approval of exactly this code (the files may have changed after it was given)
+        hit = _claim_decision(cfg, sid, entry, fp,
+                              accept=lambda h: h.get("rule") == review.RULE and review.covers(h, rv))
         if hit:
             d = hit["decision"]
             if d["behavior"] == "allow":
                 review.accept(cfg, hit)
+                review.started(cfg, sid, cwd, fp)
                 return _ptu_out("allow", f"orchAgent: request {hit['id']} approved by {d.get('by')}")
             return _ptu_out("deny", f"orchAgent: request {hit['id']} was denied: {d.get('reason') or ''}")
         # an ask makes Claude Code raise a PermissionRequest (in every mode), where the gate queues it for the

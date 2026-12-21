@@ -179,6 +179,10 @@ Please: <the concrete ask, its priority against current work, what done looks li
 - Decision and answer notices reach children automatically (mailbox, desktop relay, or waking an idle
   background session). Don't also SendMessage them.
 - Launch background sessions only when the user asks: `orch launch <project> "<task>" [--name N]`.
+  If it fails because the folder isn't trusted: a background session can't answer Claude Code's trust prompt.
+  Tell the user the two ways out and let them choose. They can open the folder once in Claude Code and accept the
+  prompt, or run `orch setup --trust-root <parent>` (for example `~/Dev`), after which orchAgent marks the folders
+  it launches in under that parent as trusted. Don't edit Claude Code's settings yourself.
 
 ## Time estimates: agent time, not human time
 

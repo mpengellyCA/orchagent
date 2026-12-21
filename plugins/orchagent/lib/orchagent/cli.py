@@ -427,6 +427,10 @@ def cmd_setup(a):
         vals["user_name"] = a.user_name
     if a.workspace:
         vals["workspace_roots"] = a.workspace
+    if a.trust_root:
+        vals["trust_roots"] = sorted(set(vals.get("trust_roots") or []) | set(a.trust_root))
+    if a.no_trust_roots:
+        vals["trust_roots"] = []
     if a.state_dir:
         vals["state_dir"] = a.state_dir
     if a.policy_dir is not None:
@@ -446,6 +450,9 @@ def cmd_setup(a):
         shutil.copyfile(PLUGIN_ROOT / "templates" / "policy.local.toml", pol)
     print(f"orchAgent config written to {path}\n  user: {cfg.user_name}\n  workspaces: "
           f"{', '.join(map(str, cfg.workspace_roots))}\n  state: {cfg.state_dir}\n  policy: {pol}")
+    if cfg.trust_roots:
+        print(f"  trust roots: {', '.join(map(str, cfg.trust_roots))} (background sessions launched in a folder "
+              "under these are marked trusted in Claude Code)")
     if policy.is_legacy_copy(pol):
         print(f"  note: {pol} is an edited copy of an older template, so it is still the whole policy and new\n"
               f"  shipped rules don't apply. To get them, keep only your changes in it (see\n"
@@ -523,6 +530,9 @@ def parser():
     s = sub.add_parser("setup", help="write the config for this machine")
     s.add_argument("--user-name")
     s.add_argument("--workspace", action="append", help="a workspace root (repeatable)")
+    s.add_argument("--trust-root", action="append", help="let orchAgent mark folders under this trusted in Claude "
+                   "Code when it launches a background session there (repeatable; adds to the list)")
+    s.add_argument("--no-trust-roots", action="store_true", help="clear the trust roots")
     s.add_argument("--state-dir")
     s.add_argument("--policy-dir")
     s.add_argument("--port", type=int)

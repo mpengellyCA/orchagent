@@ -179,6 +179,9 @@ def main():
     elif event == "PostToolUse":
         if managed:
             queue.sweep_dead_gates(cfg, sid)
+            if data.get("tool_name") == "Bash":
+                from orchagent import review
+                review.finished(cfg, sid, managed, queue.fingerprint("Bash", data.get("tool_input") or {}))
         if managed and data.get("tool_name") == "AskUserQuestion":
             qs = (data.get("tool_input") or {}).get("questions") or []
             q = qs[0] if qs else {}

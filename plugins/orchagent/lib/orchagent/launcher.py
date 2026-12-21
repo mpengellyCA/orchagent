@@ -15,8 +15,9 @@ PERMS = ("auto", "acceptEdits", "plan", "default", "manual", "dontAsk")
 # Edits inside the project go through without a prompt; every command still reaches the gate (and the floor
 # still holds secrets and global config). Not auto: its classifier ignores approvals relayed by the master.
 DEFAULT_PERMISSION = "acceptEdits"
-NOT_TRUSTED = ("Folder not trusted yet: open it once in Claude Code (or the desktop app) and accept the trust "
-               "prompt, then retry.")
+NOT_TRUSTED = ("Folder not trusted yet: a background session can't answer Claude Code's trust prompt. Open it "
+               "once in Claude Code (or the desktop app) and accept the prompt, or let orchAgent trust folders "
+               "under a parent you choose: `orch setup --trust-root <folder>` (e.g. ~/Dev). Then retry.")
 _agents_cache = {"t": 0, "v": []}
 
 PREAMBLE = """[orchAgent] {user} launched this session from orchAgent Mission Control. You are a MANAGED session.
@@ -66,9 +67,17 @@ def project_dir(cfg, project) -> Path:
     raise ValueError(f"no such project: {project}")
 
 
+def _claude_json() -> Path:
+    """Claude Code's global config, where folder trust is kept."""
+    d = os.environ.get("CLAUDE_CONFIG_DIR")
+    if d and (Path(d) / ".claude.json").exists():
+        return Path(d) / ".claude.json"
+    return Path.home() / ".claude.json"
+
+
 def is_trusted(directory) -> bool:
     try:
-        data = json.loads((Path.home() / ".claude.json").read_text())
+        data = json.loads(_claude_json().read_text())
     except Exception:
         return False
     projects = data.get("projects") or {}
@@ -77,6 +86,51 @@ def is_trusted(directory) -> bool:
         if (projects.get(str(p)) or {}).get("hasTrustDialogAccepted"):
             return True
     return False
+
+
+def may_trust(cfg, directory) -> bool:
+    """Is the folder inside one of the user's trust_roots (orchAgent's config)? Never home itself or above."""
+    p = os.path.realpath(str(directory))
+    home = os.path.realpath(str(Path.home()))
+    if p == home or home.startswith(p.rstrip("/") + "/") or p == "/":
+        return False
+    for r in cfg.trust_roots:
+        r = os.path.realpath(str(r))
+        if r not in ("/", home) and (p == r or p.startswith(r.rstrip("/") + "/")):
+            return True
+    return False
+
+
+def ensure_trusted(cfg, directory) -> bool:
+    """Trusted in Claude Code, or made so: a folder under one of the user's trust_roots is marked trusted
+    (that folder only) in Claude Code's config, as accepting its trust prompt would. The user opted in by
+    listing the root; a managed session can't (writing orchAgent's config is a floor)."""
+    if is_trusted(directory):
+        return True
+    if not may_trust(cfg, directory):
+        return False
+    path = _claude_json()
+    try:
+        text = path.read_text()
+        data = json.loads(text)
+        backup = path.with_name(path.name + ".orchagent-backup")
+        if not backup.exists():  # once, before orchAgent first changes it (it holds tokens: owner-only)
+            fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(text)
+        key = os.path.realpath(str(directory))
+        proj = data.setdefault("projects", {}).setdefault(key, {})
+        proj["hasTrustDialogAccepted"] = True
+        tmp = path.with_name(f".{path.name}.orchagent.{os.getpid()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+        with open(cfg.state_dir / "trusted.log", "a") as fh:
+            fh.write(f"{store.now()} marked trusted in Claude Code: {key}\n")
+    except Exception:
+        return False
+    return is_trusted(directory)
 
 
 def agents(cfg, max_age=4):
@@ -133,7 +187,7 @@ def _start_bg(cfg, cwd, name, prompt, permission, model, rc, resume=None):
 
 def launch_bg(cfg, project, prompt, name=None, permission=DEFAULT_PERMISSION, model=None, rc=True):
     cwd = project_dir(cfg, project)
-    if not is_trusted(cwd):
+    if not ensure_trusted(cfg, cwd):
         raise NotTrusted(NOT_TRUSTED)
     permission = permission if permission in PERMS else DEFAULT_PERMISSION
     name = re.sub(r"[^\w .:-]", "", (name or f"{Path(project).name} task"))[:60] or "orchAgent task"
@@ -206,7 +260,7 @@ def _recent_cwds(transcript, tail=262144):
     return seen
 
 
-def resume_dir(session_id, saved_cwd, roots=()):
+def resume_dir(session_id, saved_cwd, roots=(), trusted=None):
     """The folder `claude --resume` must run in to find this conversation: the one its transcript is filed
     under. A session that moved into a worktree is filed under the worktree, not the folder it was launched
     from. Only the saved folder or one inside `roots` (the project's directory), and trusted, qualifies: a
@@ -219,7 +273,7 @@ def resume_dir(session_id, saved_cwd, roots=()):
 
     def ok(cwd):
         p = os.path.realpath(cwd)
-        return os.path.isdir(p) and is_trusted(p) and \
+        return os.path.isdir(p) and (trusted or is_trusted)(p) and \
             any(p == b or p.startswith(b.rstrip("/") + "/") for b in bases)
     hits = sorted((_claude_home() / "projects").glob(f"*/{session_id}.jsonl"),
                   key=lambda p: p.stat().st_mtime, reverse=True)
@@ -260,7 +314,7 @@ def message(cfg, key, text, kind="message", sender="user", interrupt=False):
         roots = [project_dir(cfg, e.get("project"))]
     except ValueError:
         roots = []
-    cwd = resume_dir(e["sessionId"], e["cwd"], roots)
+    cwd = resume_dir(e["sessionId"], e["cwd"], roots, trusted=lambda p: ensure_trusted(cfg, p))
     if not cwd:
         # resuming from the wrong folder starts a blank session and the message is lost: leave it queued
         return {"delivery": "left in its mailbox: can't find this session's conversation to resume it "
