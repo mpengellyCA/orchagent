@@ -93,6 +93,15 @@ category = "floor"
 tool = "Edit|Write|MultiEdit|NotebookEdit"
 pattern = '''^{home}/(\.claude(/|\.json$)|\.config/claude/)'''
 
+# files that make something run later: git internals and hooks, hook managers, direnv, MCP servers, Claude
+# and editor settings (also a worktree's own). acceptEdits would write these without asking; this floor
+# holds in every mode
+[[rule]]
+name = "floor:runs-later"
+category = "floor"
+tool = "Edit|Write|MultiEdit|NotebookEdit"
+pattern = '''/(\.git|\.husky|\.githooks|\.vscode|\.idea)(/|$)|/(\.envrc|\.mcp\.json|\.pre-commit-config\.yaml)$|/\.claude/(settings[^/]*\.json|hooks|commands|agents|skills)(/|$)'''
+
 [[rule]]
 name = "floor:global-config"
 category = "floor"

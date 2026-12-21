@@ -344,7 +344,7 @@ _WRAPPERS = [
     re.compile(r"^timeout(\s+(-[sk]\s*\S+|--[\w-]+(=\S+)?|-v))*\s+\S+\s+"),
     re.compile(r"^stdbuf(\s+-\S+)*\s+"),
     re.compile(r"^(?:unbuffer|chronic)\s+"),
-    re.compile(r"^flock(?:\s+(?:-[wE]|--(?:wait|timeout|conflict-exit-code))(?:\s+|=)\S+|\s+-[sxunoFv]+|\s+--(?:shared|exclusive|unlock|nonblock|nb|close|no-fork|verbose))*+\s+(?!-)\S+\s+(?!-c\b|--command\b)"),
+    re.compile(r"^flock(?:\s+-[sxeunoFv]*[wE](?:\s+|=)?\S+|\s+--(?:wait|timeout|conflict-exit-code)(?:\s+|=)\S+|\s+-[sxeunoFv]+|\s+--(?:shared|exclusive|unlock|nonblock|nb|close|no-fork|verbose))*+\s+(?!-)\S+\s+(?!-c\b|--command\b)"),
 ]
 _XARGS = re.compile(r"^xargs(\s+(-[0rtpx]+|-[nIPLdEsa]\s*\S+|--[\w-]+(=\S+)?))*\s+")
 _WATCH = re.compile(r"^watch(\s+(-[ndgq]\s*\S+|-\w+|--[\w-]+(=\S+)?))*\s+")
@@ -363,7 +363,7 @@ def _strip_trailers(seg):
             return seg
         seg = seg[:m.start()].rstrip()
 _SHELL_C = re.compile(r"^(?:(?:ba|z|da|k)?sh\s+(?:(?:[-+]o\s+\w+|[-+]O\s+\w+|--[\w-]+|[-+]\w+)\s+)*-\w*c\w*"
-                      r"|flock(?:\s+(?:-[wE]|--(?:wait|timeout|conflict-exit-code))(?:\s+|=)\S+|\s+-[sxunoFv]+|\s+--(?:shared|exclusive|unlock|nonblock|nb|close|no-fork|verbose))*+\s+(?!-)\S+\s+(?:-c|--command))\s+(?:--\s+)?(.+)$", re.S)
+                      r"|flock(?:\s+-[sxeunoFv]*[wE](?:\s+|=)?\S+|\s+--(?:wait|timeout|conflict-exit-code)(?:\s+|=)\S+|\s+-[sxeunoFv]+|\s+--(?:shared|exclusive|unlock|nonblock|nb|close|no-fork|verbose))*+\s+(?!-)\S+\s+(?:-c|--command))\s+(?:--\s+)?(.+)$", re.S)
 _SUDO = re.compile(r"^(sudo|doas|run0)(\s+-\S+(\s+\S+)?)*?\s+(?=[^-\s])")
 # shell syntax that runs nothing by itself: a loop or case header (its words are data), a block's closing word
 # with only redirections after it
@@ -412,8 +412,6 @@ def _strip(seg, notes=None):
         if i:
             new = seg[i:]
         else:
-            if notes is not None and re.match(r"flock(\s|$)", seg):
-                notes["ok"] = False  # flock's own argument parsing is easy to misread: never auto-allowed
             new = _first_word(seg, notes)
             new = _KEYWORDS.sub("", new, count=1)
             f = _FUNC.match(new)
@@ -422,6 +420,8 @@ def _strip(seg, notes=None):
                     notes["ok"] = False
                 new = new[f.end():]
             for w in _WRAPPERS:
+                if notes is not None and re.match(r"flock(\s|$)", new):
+                    notes["ok"] = False  # flock's own argument parsing is easy to misread: never auto-allowed
                 new = w.sub("", new, count=1)
         new = new.strip()
         if new == seg:
@@ -586,6 +586,14 @@ def _segments(command, depth, notes):
             out.append(seg)
             out.extend(_segments(inner, depth + 1, notes))
             continue
+        if re.match(r"flock(\s|$)", seg):
+            # flock with options this parser doesn't know: show the floors every tail of its words, so the
+            # command it runs is seen wherever it starts
+            notes["ok"] = False
+            w = _words(seg) or seg.split()
+            out.append(seg)
+            out.extend(" ".join(w[k:]) for k in range(1, min(len(w), 12)))
+            continue
         if _ORCH_REPORT.match(seg):
             seg = _blank_quoted(seg)  # a status message is prose; its substitutions were checked above
         out.append(seg)
@@ -696,10 +704,30 @@ def _layer(base, over):
     return out
 
 
+# the first line of the template that `orch setup` 0.2.0–0.2.7 copied whole into the user's policy.toml
+LEGACY_HEADER = "# orchAgent policy. `orch setup` copies this to <policy_dir>/policy.toml"
+
+
+def is_legacy_copy(path):
+    """An edited full copy of an old template: the user may have removed shipped rules on purpose, and layering
+    would bring them back. Such a file stays the whole policy, as before 0.2.8, until the user migrates it."""
+    try:
+        with open(path) as f:
+            return f.readline().startswith(LEGACY_HEADER) and not is_untouched_copy(path)
+    except OSError:
+        return False
+
+
 def rules(cfg):
-    """The shipped policy, layered with the user's <policy_dir>/policy.toml."""
+    """The shipped policy, layered with the user's <policy_dir>/policy.toml (or, for an edited full copy of an
+    old template, that file alone)."""
+    path = cfg.policy_dir / "policy.toml"
+    if is_legacy_copy(path):
+        own = rules_from(cfg, path)
+        if own:
+            return own
     base = rules_from(cfg, TEMPLATE) or []
-    over = rules_from(cfg, cfg.policy_dir / "policy.toml", layer=True)
+    over = rules_from(cfg, path, layer=True)
     return _layer(base, over) if over else base
 
 
@@ -1027,6 +1055,13 @@ def _make_ok(args):
 def _gh_ok(args):
     if _short_hit(args, "w") or _long_hit(args, ("web",)):
         return False  # opens a browser: a program from the environment
+    if _long_hit(args, ("hostname",)) or any("://" in w for w in args):
+        return False  # another host: whatever is in the request goes there
+    for k, w in enumerate(args):
+        repo = args[k + 1] if w in ("-R", "--repo") and k + 1 < len(args) else w[2:] if w.startswith("-R") and \
+            len(w) > 2 else w.split("=", 1)[1] if w.startswith("--repo=") else None
+        if repo is not None and repo.count("/") > 1:
+            return False  # HOST/OWNER/REPO
     if not args or args[0] != "api":
         return True
     rest = args[1:]

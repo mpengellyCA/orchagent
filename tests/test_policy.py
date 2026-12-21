@@ -78,9 +78,10 @@ class PolicyTest(unittest.TestCase):
         v = policy.evaluate(self.cfg, "demo-app", "Edit", {"file_path": str(Path.home() / ".claude/settings.json")},
                             str(self.repo), "feat")
         self.assertEqual(v.rule, "floor:global-config")
+        # a project's Claude settings can add hooks and allow rules: the user sees it (0.2.8)
         v = policy.evaluate(self.cfg, "demo-app", "Edit", {"file_path": str(self.repo / ".claude/settings.json")},
                             str(self.repo), "feat")
-        self.assertEqual(v.category, "judge")
+        self.assertEqual(v.rule, "floor:runs-later")
 
     def test_read_anywhere_but_secrets(self):
         self.assertEqual(policy.evaluate(self.cfg, None, "Read", {"file_path": "/etc/hosts"}, "/", None).rule,

@@ -431,6 +431,10 @@ def cmd_setup(a):
         shutil.copyfile(PLUGIN_ROOT / "templates" / "policy.local.toml", pol)
     print(f"orchAgent config written to {path}\n  user: {cfg.user_name}\n  workspaces: "
           f"{', '.join(map(str, cfg.workspace_roots))}\n  state: {cfg.state_dir}\n  policy: {pol}")
+    if policy.is_legacy_copy(pol):
+        print(f"  note: {pol} is an edited copy of an older template, so it is still the whole policy and new\n"
+              f"  shipped rules don't apply. To get them, keep only your changes in it (see\n"
+              f"  {PLUGIN_ROOT / 'templates' / 'policy.local.toml'}); the shipped rules then layer underneath.")
 
 
 # ---------------------------------------------------------------- parser

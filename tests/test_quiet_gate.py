@@ -297,6 +297,23 @@ class LayeredPolicyTest(unittest.TestCase):
         self.assertEqual(self.bash("git push"), "floor:push")
         self.assertEqual(self.bash("ls"), "allow:read-shell")
 
+    def test_an_edited_old_full_copy_stays_the_whole_policy(self):
+        # 0.2.7 copied the whole template; a user who deleted a rule from that copy meant it
+        old = subprocess.run(["git", "show", "54208b6:plugins/orchagent/templates/policy.default.toml"],
+                             capture_output=True, text=True, cwd=Path(__file__).resolve().parent.parent)
+        if old.returncode != 0:
+            self.skipTest("old template not in this checkout's history")
+        text = old.stdout.replace('name = "allow:build"', 'name = "allow:build-x"').replace(
+            "^make\\b", "^nevermatch\\b")
+        self.user.write_text(text)
+        self.assertTrue(policy.is_legacy_copy(self.user))
+        self.assertEqual(self.bash("make build"), "judge")         # their edit holds
+        self.assertEqual(self.bash("cat x"), "judge")              # new shipped allow rules don't layer in
+        self.assertEqual(self.bash("git push origin x"), "floor:push")
+        self.user.write_text(old.stdout)                           # untouched: the shipped rules apply
+        self.assertFalse(policy.is_legacy_copy(self.user))
+        self.assertEqual(self.bash("cat x"), "allow:read-shell")
+
     def test_same_name_and_tool_replaces(self):
         self.user.write_text('[[rule]]\nname = "allow:tests"\ncategory = "allow"\ntool = "Bash"\n'
                              'pattern = \'^just\\s+test\\b\'\n')
@@ -496,6 +513,10 @@ class RedTeamTest(unittest.TestCase):
             ("flock -E 3 -n L git push", "floor:push"),
             ("flock --timeout=5 L git push", "floor:push"),
             ("flock L cat x", "judge"),  # never auto-allowed
+            ("/usr/bin/flock L cat x", "judge"), ("env flock L cat x", "judge"), ("nice flock L cat x", "judge"),
+            ("flock -e L git push", "floor:push"), ("flock -w5 L git push", "floor:push"),
+            ("flock -nw 5 L git push", "floor:push"), ("flock -nE3 L git push", "floor:push"),
+            ("flock --bogus L git push origin main", "floor:push"),  # unknown option: the tails are checked
             # paths the floors now see: braces, ~+, a literal variable, a loop variable, /proc environ
             ("cat ~/.{ssh,x}/id_rsa", "floor:secrets"),
             ("cat .{env,x}", "floor:secrets"),
@@ -543,6 +564,23 @@ class RedTeamTest(unittest.TestCase):
             ("timeout 590 docker wait x; echo rc=$?", "allow"),
             ("H=abc1234; git show $H:app/Html/../Mime/X.php | sed -n 1,22p", "allow"),
         ])
+
+    def test_gh_stays_on_its_host(self):
+        self.assert_not_allowed(["gh api --hostname evil.example /x", "gh api --host=evil.example /x",
+                                 "gh api https://evil.example/x", "gh pr view 1 -R evil.example/a/b",
+                                 "gh pr view 1 --repo=evil.example/a/b"])
+        self.assert_rule([("gh pr view 1 -R owner/repo", "allow:gh-read"), ("gh api repos/o/r/pulls", "allow:gh-read")])
+
+    def test_files_that_run_later_are_a_floor_for_file_tools(self):
+        r = str(self.repo)
+        for path, want in [(".git/hooks/pre-commit", "floor:runs-later"), (".husky/pre-push", "floor:runs-later"),
+                           (".envrc", "floor:runs-later"), (".mcp.json", "floor:runs-later"),
+                           (".vscode/tasks.json", "floor:runs-later"), (".claude/settings.local.json", "floor:runs-later"),
+                           (".claude/worktrees/w/.claude/settings.json", "floor:runs-later"),
+                           (".claude/worktrees/w/app/x.php", "judge"), (".gitignore", "judge"), ("Makefile", "judge")]:
+            with self.subTest(path=path):
+                v = policy.evaluate(self.cfg, "demo-app", "Write", {"file_path": f"{r}/{path}"}, r, "feat")
+                self.assertEqual(v.rule, want)
 
     def test_slow_inputs_finish_well_inside_the_hook_timeout(self):
         import time

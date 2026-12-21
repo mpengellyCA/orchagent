@@ -60,6 +60,7 @@
     Never into files that run commands later: `.husky/`, `.githooks/`, `.envrc`, `.mcp.json`,
     `.pre-commit-config.yaml`, `.vscode/`, `.idea/`. `>&file` and `<>file` count as writes.
     `echo x > /etc/hosts` or `cat a > ../other/a` goes to the master.
+  - `gh` stays on its host: no `--hostname`, full URL or `-R HOST/OWNER/REPO`.
   - `allow:git-local` only covers the session's repo (`local_only = true`): a `git -C` elsewhere, or a worktree
     outside the repo, `/tmp` and a new sibling directory (`../app-review`), goes to the master.
 - **Floors see through spelling.** Deny and floor rules also match the unquoted words and the words as the
@@ -78,11 +79,17 @@
   stay linear. At most 24 globs are expanded per command and none under `/proc`, `/sys` or `/dev`; past that,
   or if checking takes over 4 s, the command goes to the master instead of being allowed.
 - `.env.example`, `.env.sample`, `.env.template` and `.env.dist` aren't secrets. Every other `.env*` still is.
+- **New floor `runs-later`** for file tools: edits to files that make something run later (`.git/`, `.husky/`,
+  `.githooks/`, `.envrc`, `.mcp.json`, `.pre-commit-config.yaml`, `.vscode/`, `.idea/`, and a project's or
+  worktree's `.claude/settings*.json`, hooks, commands, agents and skills). It holds in every mode, so
+  acceptEdits can't write these without the user.
 - **The shipped policy is layered under yours.** Before, `orch setup` copied the template to
   `<policy_dir>/policy.toml` and only that copy was read, so upgrades never brought new rules. Now the shipped
   rules always load, and your file holds only your changes: same name and tool replaces, a new name adds,
   `disabled = true` removes. An untouched copy written by an earlier setup is ignored, and `orch setup` replaces
-  it with the override stub. An edited copy keeps working: its rules override the shipped ones by name.
+  it with the override stub. An edited full copy of an old template stays the whole policy, as before (you may
+  have removed shipped rules on purpose); `orch setup` says so, and keeping only your changes in it switches
+  it to layering.
 - **Background sessions launch in `acceptEdits`** (CLI, dashboard, `orch launch`). Edits inside the project go
   through, every command still reaches the gate, and the floor still holds secrets and global config. The
   master switches a desktop session out of auto mode to `acceptEdits`.
