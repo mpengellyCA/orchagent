@@ -122,7 +122,14 @@ tool = "Bash"
 # everything but what a managed session itself needs (status … ask, whoami, join, pending, snapshot): leave,
 # launch, send, watch, retire, decide … are the master's or the user's. Also orch run as a script and
 # anything that talks to the dashboard's port
-pattern = '''^orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b)[\w-]|^python[\d.]*\s+(?:-\S+\s+)*\S*(?:bin/orch|orchagent/cli\.py)\b|^python[\d.]*\s+(?:-\S+\s+)*-m\s+orchagent\b|\b(?:curl|wget|https?|xh|nc|ncat|socat)\b.*:{port}\b'''
+pattern = '''^orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b)[\w-]|^python[\d.]*\s+(?:-\S+\s+)*\S*(?:bin/orch|orchagent/cli\.py)\b|^python[\d.]*\s+(?:-\S+\s+)*-m\s+orchagent\b|\b(?:curl|wget|https?|xh|nc|ncat|socat)\b.*:{port}\b|\b(?:nc|ncat|socat|telnet)\b.*\b{port}\b'''
+
+[[rule]]
+name = "floor:orch-control"
+category = "floor"
+tool = "Bash"
+# an interpreter one-liner or script naming orchAgent's files (`python3 -c "open('…/delegations.json','w')"`)
+pattern = '''^(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua)\b.*({state_dir}|{policy_dir}|{config_path})'''
 
 [[rule]]
 name = "floor:orch-control"

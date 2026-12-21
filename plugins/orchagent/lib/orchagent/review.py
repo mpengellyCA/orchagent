@@ -28,8 +28,16 @@ RUNNER_RULES = {"allow:tests", "allow:build", "allow:dev-deps"}
 
 
 def runs_code(v):
-    """Does an allowed command run the repo's code? Any of its segments may (`cd x && pytest`, `ls; make`)."""
-    return v.category == "allow" and bool(RUNNER_RULES & ({v.rule} | set(v.allows)))
+    """Does a command the gate may let through (allowed, or for the master/judge) run a test or build? Any of
+    its segments may (`cd x && pytest`, `pytest | tee log`)."""
+    return v.category in ("allow", "judge") and bool(RUNNER_RULES & ({v.rule} | set(v.allows)))
+
+
+def runner_only(v):
+    """Allowed, and nothing in it but runs, cd and shell syntax: what it writes came from checked code.
+    (`pytest --version && cat > node_modules/x.js` writes a file that no run produced.)"""
+    rules = {v.rule} | set(v.allows)
+    return v.category == "allow" and rules <= RUNNER_RULES | {"allow:nav", "allow:shell-syntax"}
 RULE = "judge:unreviewed-code"
 BUDGET = 3.0            # seconds for one check; past it the run goes to the master
 MAX_TEXT = 2_000_000    # bytes of added code to scan
@@ -39,10 +47,17 @@ EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 CODE = re.compile(
     r"\.(py|pyi|pyx|pth|js|mjs|cjs|jsx|ts|tsx|mts|cts|vue|svelte|go|rs|rb|rake|php|phpt|inc|sh|bash|zsh|fish|pl|pm|"
     r"t|lua|java|kt|kts|scala|groovy|gradle|c|cc|cpp|cxx|h|hh|hpp|cs|fs|swift|m|mm|ex|exs|erl|r|jl|dart|zig|nim|"
-    r"ps1|psm1|bat|cmd|mk|cmake|toml|cfg|ini|json|jsonc|ya?ml|xml|dist|lock|env)$"
+    r"ps1|psm1|bat|cmd|mk|cmake|ninja|toml|cfg|ini|json|jsonc|ya?ml|xml|dist|lock|env)$"
     r"|(^|/)(Makefile|GNUmakefile|makefile|Dockerfile|Containerfile|Rakefile|Gemfile|Justfile|justfile|Taskfile|"
     r"CMakeLists\.txt|BUILD|BUILD\.bazel|WORKSPACE|Vagrantfile|\.babelrc|\.npmrc|\.yarnrc|\.envrc|\.pre-commit\S*)$",
     re.I)
+MAKE_FILE = re.compile(r"(^|/)(Makefile|GNUmakefile|makefile)$|\.mk$", re.I)
+JUST_FILE = re.compile(r"(^|/)(Justfile|justfile|\.justfile)$")
+SHELL_FILE = re.compile(r"\.(sh|bash|zsh)$", re.I)
+# make/just run or expand these themselves, before any shell sees the line: they can't be read as bash
+MAKE_EXPANDS = re.compile(r"\$[^$]|\$$|!=|^\s*(-?include|sinclude|define|export|unexport|vpath|override)\b"
+                          r"|^\s*(SHELL|\.SHELLFLAGS|MAKESHELL|\.RECIPEPREFIX|MAKEFLAGS|\.ONESHELL)\b")
+JUST_EXPANDS = re.compile(r"\{\{|`|^\s*set\s|^\s*export\s|^\s*import\s|^\s*mod\s|^\s*!include")
 COMMAND_FILE = re.compile(r"(^|/)(Makefile|GNUmakefile|makefile|Justfile|justfile)$|\.(mk|sh|bash|zsh)$", re.I)
 SCRIPTS_FILE = re.compile(r"(^|/)(package|composer)\.json$")
 # loaded or run by a test/build run, and not text the scan can read
@@ -203,19 +218,34 @@ def note(cfg, sid, entry, cwd, tool, inp):
         sessions.live_update(cfg, sid, **changed)
 
 
+def _unquote(p):
+    """A path as git prints it in a diff header: C-quoted ("b/caf\\303\\251.py") when it has odd bytes."""
+    if not (len(p) >= 2 and p[0] == p[-1] == '"'):
+        return p
+    try:
+        raw = p[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1")
+        return raw.decode("utf-8", "surrogateescape")
+    except (UnicodeError, ValueError):
+        return None
+
+
 def _added(diff_text):
-    """{path: [(line number, text)]} from `git diff -U0` output."""
-    out, cur, n = {}, None, 0
+    """{path: [(line number, text)]} from `git diff -U0` output. A `+++` line is a file header only in a
+    header (after `diff --git`, before the first hunk): inside a hunk, `+++ 1` is an added line `++ 1`."""
+    out, cur, n, header = {}, None, 0, False
     for line in diff_text.split("\n"):
-        if line.startswith("+++ "):
-            p = line[4:]
-            cur = p[2:] if p.startswith("b/") else None
+        if line.startswith("diff --git "):
+            header, cur = True, None
+        elif header and line.startswith("+++ "):
+            p = _unquote(line[4:].rstrip("\t"))
+            cur = p[2:] if p and p.startswith("b/") else None
             if cur is not None:
                 out.setdefault(cur, [])
         elif line.startswith("@@"):
+            header = False
             m = re.search(r"\+(\d+)", line)
             n = int(m.group(1)) if m else 0
-        elif line.startswith("+") and cur is not None:
+        elif not header and line.startswith("+") and cur is not None:
             out[cur].append((n, line[1:]))
             n += 1
     return out
@@ -249,7 +279,18 @@ def _floor_hits(rules, text):
 def _scripts(text):
     try:
         s = json.loads(text).get("scripts") or {}
-        return {k: v for k, v in s.items() if isinstance(v, str)} if isinstance(s, dict) else {}
+        if not isinstance(s, dict):
+            return {}
+        out = {}
+        for k, v in s.items():
+            if isinstance(v, list):  # composer: a list of commands
+                if not all(isinstance(x, str) for x in v):
+                    return None
+                v = " && ".join(v)
+            if not isinstance(v, str):
+                return None
+            out[k] = v
+        return out
     except Exception:
         return None
 
@@ -338,7 +379,8 @@ def check(cfg, entry, cwd, project=None, branch=None):
                 continue  # deleted: nothing runs
             if os.path.getsize(p) > MAX_TEXT:
                 flag(n, "too large to check")
-                hashes[n] = None
+                st = os.stat(p)  # an approval covers it as it is now (never remembered: see accept)
+                hashes["@big:" + n] = f"{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
                 continue
             with open(p, "rb") as fh:
                 data = fh.read()
@@ -386,9 +428,20 @@ def check(cfg, entry, cwd, project=None, branch=None):
                 t = _code_part(n, t)
                 if not t.strip():
                     continue
+                if MAKE_FILE.search(n) and (MAKE_EXPANDS.search(t.replace("$$", "")) or
+                                            (not indented and re.match(r"[^#=]*?(?<!:):(?![=:])[^=]*;", t))):
+                    flag(n, "make expands or runs this itself (variables, $(shell), inline recipes): "
+                            "can't be checked as a command", ln, t)
+                    continue
+                if JUST_FILE.search(n) and JUST_EXPANDS.search(t):
+                    flag(n, "just expands or runs this itself: can't be checked as a command", ln, t)
+                    continue
+                if n.lower().endswith(".ninja") and re.match(r"\s*(command|rspfile_content|generator)\b", t):
+                    flag(n, "a ninja build command (can't be checked)", ln, t)
+                    continue
                 if COMMAND_FILE.search(n) or n in scripts_x:
                     cmd = t.strip()
-                    shell = n.endswith((".sh", ".bash", ".zsh")) or n in scripts_x
+                    shell = bool(SHELL_FILE.search(n)) or n in scripts_x
                     if shell or indented:
                         cmd = cmd.lstrip("@+-").strip() if not shell else cmd
                         if cmd and not cmd.startswith("#"):
@@ -418,7 +471,107 @@ def check(cfg, entry, cwd, project=None, branch=None):
     if not report:
         _save(cfg, entry, common, seen=started)  # everything changed before this was checked
         return None
-    return {"report": report[:40], "flagged": len(report), "hashes": hashes, "common": common, "at": started}
+    shown, per = [], {}
+    for r in report:  # up to 5 lines a file, so every flagged file is listed (an approval covers them all)
+        per[r["file"]] = per.get(r["file"], 0) + 1
+        if per[r["file"]] <= 5:
+            shown.append(r)
+    return {"report": shown[:200], "flagged": len(report), "files": sorted(per), "hashes": hashes,
+            "common": common, "at": started}
+
+
+RUN_CODE = re.compile(r"\.(py|pyx|js|mjs|cjs|jsx|ts|tsx|mts|cts|rb|php|go|rs|java|kt|scala|sh|bash|zsh|pl|"
+                      r"lua|ex|exs|jl|dart|swift|c|cc|cpp)$", re.I)
+MAX_OUTSIDE_FILES = 2000
+
+
+def _digest_tree(path):
+    """A fingerprint of a file or folder outside any repo, as it is now (paths, sizes, change times)."""
+    dig, n = hashlib.sha1(), 0
+    walk = [(path, [], [os.path.basename(path)])] if os.path.isfile(path) else os.walk(path)
+    for d, dirs, files in walk:
+        dirs[:] = sorted(x for x in dirs if x not in (".git", "node_modules", "__pycache__"))
+        for f in sorted(files):
+            fp = os.path.join(os.path.dirname(path), f) if os.path.isfile(path) else os.path.join(d, f)
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            dig.update(f"{fp}\0{st.st_size}\0{st.st_ctime_ns}\n".encode("utf-8", "surrogateescape"))
+            n += 1
+            if n > MAX_OUTSIDE_FILES:
+                return dig.hexdigest() + ":big"
+    return dig.hexdigest()
+
+
+def run_targets(cfg, cwd, command, project=None, branch=None):
+    """Where a command's test/build runs execute code: (repo folders other than cwd's checkout, folders or
+    files outside any repo, segments whose folder is unknown). From each runner segment's folder (after `cd`,
+    `git -C`) and the code files or folders its arguments name."""
+    here = _repo(cwd) if cwd and os.path.isdir(cwd) else None
+    repos, outside, unknown = {}, set(), []
+    for seg, d in policy.segment_dirs(command, cwd)[:32]:
+        v = policy.evaluate(cfg, project, "Bash", {"command": seg}, d or cwd, branch)
+        if not RUNNER_RULES & ({v.rule} | set(v.allows)):
+            continue
+        if d is None:
+            unknown.append(seg)
+            continue
+        places = [d]
+        for w in (policy._words(seg) or [])[1:64]:
+            w = w.split("=", 1)[1] if w.startswith("-") and "=" in w else w
+            if not w or w.startswith("-"):
+                continue
+            pth = os.path.realpath(os.path.join(d, os.path.expanduser(w)))
+            if os.path.isdir(pth) or (os.path.isfile(pth) and RUN_CODE.search(pth)):
+                places.append(pth)
+        for pl in places:
+            base = pl if os.path.isdir(pl) else os.path.dirname(pl)
+            r = _repo(base)
+            if not r:
+                outside.add(pl)
+            elif not here or r[1] != here[1]:
+                repos[r[1]] = base
+    return list(repos.values())[:3], sorted(outside)[:10], unknown
+
+
+def check_run(cfg, entry, cwd, command, project=None, branch=None):
+    """check() for every place this command's runs execute code (see run_targets), merged."""
+    try:
+        others, outside, unknown = run_targets(cfg, cwd, command, project, branch)
+    except Exception as e:
+        others, outside, unknown = [], [], [f"({type(e).__name__})"]
+    rv = check(cfg, entry, cwd, project, branch)
+    extra = []
+    for d in others:
+        sub = check(cfg, entry, d, project, branch)
+        if sub:
+            rel = os.path.relpath(_repo(d)[1], (_repo(cwd) or (None, cwd))[1]) if cwd else d
+            for r in sub["report"]:
+                extra.append(dict(r, file=f"{rel}/{r['file']}"))
+            rv = rv or {"report": [], "flagged": 0, "files": [], "hashes": {}, "common": sub["common"],
+                        "at": sub["at"]}
+            rv["hashes"].update({f"{rel}/{k}": v for k, v in sub["hashes"].items()})
+            rv["flagged"] += sub["flagged"]
+    for pl in outside:
+        extra.append({"file": pl, "line": None, "why": "a run executes code outside any git repo (can't be "
+                      "checked against a baseline)", "text": ""})
+    for seg in unknown:
+        extra.append({"file": ".", "line": None, "why": "a run in a folder that can't be known (cd $X)",
+                      "text": seg[:160]})
+    if not extra:
+        return rv
+    r0 = _repo(cwd) if cwd and os.path.isdir(cwd) else None
+    rv = rv or {"report": [], "flagged": 0, "files": [], "hashes": {}, "common": r0[0] if r0 else None,
+                "at": time.time()}
+    rv["report"] = rv["report"] + extra
+    rv["flagged"] += len(extra)
+    rv["files"] = sorted(set(rv.get("files") or []) | {x["file"] for x in extra})
+    for pl in outside:
+        rv["hashes"]["@outside-run:" + pl] = _digest_tree(pl)
+    for seg in unknown:
+        rv["hashes"]["@unknown-run:" + seg[:200]] = hashlib.sha1(seg.encode("utf-8", "replace")).hexdigest()
+    return rv
 
 
 def started(cfg, sid, cwd, fp, call_id=None):
@@ -475,7 +628,8 @@ def covers(item, rv):
 
 def summary(rv):
     """One line for the queue item and the master."""
-    files = sorted({r["file"] for r in rv["report"]})
-    whys = sorted({r["why"].split(" (")[0] for r in rv["report"]})
-    return f"{rv['flagged']} flagged line(s) in {', '.join(files[:5])}{' …' if len(files) > 5 else ''}: " \
-           f"{'; '.join(whys[:4])}"
+    files = rv.get("files") or sorted({r["file"] for r in rv["report"]})
+    whys = sorted({r["why"].split(" (")[0].split(":")[0] for r in rv["report"]})
+    named = ", ".join(files[:12]) + (f" and {len(files) - 12} more file(s): see orch pending" if len(files) > 12
+                                     else "")
+    return f"{rv['flagged']} flagged line(s) in {len(files)} file(s) ({named}): {'; '.join(whys[:5])}"

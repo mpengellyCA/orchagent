@@ -106,7 +106,7 @@ function renderOverview() {
   items.sort((a, b) => (sevRank[a.severity] ?? 3) - (sevRank[b.severity] ?? 3));
   const icon = { critical: "!", serious: "!", warning: "!", info: "i", good: "✓" };
   $("#attention").innerHTML = items.map((i) => { const sev = icon[i.severity] ? i.severity : "info"; return `<li><span class="sev ${sev}" title="${sev}">${icon[sev]}</span>
-    <div><div class="t">${i.project ? `<a href="#" data-proj="${esc(i.project)}">${esc(i.project)}</a> · ` : ""}${esc(i.title)}</div>${i.detail ? `<div class="d">${esc(i.detail)}</div>` : ""}</div></li>`).join("") || `<li class="empty">Nothing flagged.</li>`;
+    <div><div class="t">${i.project ? `<a href="#" data-proj="${esc(i.project)}">${esc(i.project)}</a> · ` : ""}${esc(i.title)}</div>${i.detail ? `<div class="d">${esc(i.detail)}</div>` : ""}</div></li>`; }).join("") || `<li class="empty">Nothing flagged.</li>`;
   $("#attnCount").textContent = `${items.length} items`;
 
   // live
@@ -847,6 +847,7 @@ function sessName(it) {
 }
 function pendingCard(it) {
   const floor = it.category === "floor";
+  const unreviewed = it.rule === "judge:unreviewed-code";  // approves code as it is now: once only
   const q = it.type === "question";
   const opts = (it.options || []).map((o) => `<button class="ghost" data-qa="answer-opt" data-id="${esc(it.id)}" data-v="${esc(o)}">${esc(o)}${o === it.recommend ? " ★" : ""}</button>`).join(" ");
   const sev = floor ? "critical" : it.status === "escalated" ? "serious" : "info";
@@ -857,11 +858,13 @@ function pendingCard(it) {
       <span class="pill st-${esc(it.status)}">${esc(it.status)}</span>
       <span class="tert" title="${esc(it.createdAt)}">waiting ${ago(it.createdAt)}</span></div>
     <div class="pw">${itemWhat(it)}</div>
+    ${unreviewed && it.reviewSummary ? `<div class="small">changed code: ${esc(it.reviewSummary)}</div>
+      <ul class="small tert">${(it.review || []).slice(0, 40).map((r) => `<li>${esc(r.file)}${r.line ? ":" + esc(String(r.line)) : ""} — ${esc(r.why)}${r.text ? ` <code>${esc(r.text)}</code>` : ""}</li>`).join("")}</ul>` : ""}
     ${it.meanwhile ? `<div class="tert small">meanwhile: ${esc(it.meanwhile)}</div>` : ""}
     ${it.escalation ? `<div class="small">why it's yours: ${esc(it.escalation.why)}</div>` : ""}
     <div class="pa">${q ? `${opts} <button class="primary" data-qa="answer" data-id="${esc(it.id)}">Answer…</button>`
       : `<button class="primary" data-qa="once" data-id="${esc(it.id)}">Approve once</button>
-         ${floor ? "" : `<button class="ghost" data-qa="session" data-id="${esc(it.id)}" title="Allow this exact call for the rest of the session">Approve for session</button>`}
+         ${floor || unreviewed ? "" : `<button class="ghost" data-qa="session" data-id="${esc(it.id)}" title="Allow this exact call for the rest of the session">Approve for session</button>`}
          <button class="ghost danger" data-qa="deny" data-id="${esc(it.id)}">Deny…</button>`}
       <span class="small qmsg"></span></div>
   </div>`;

@@ -158,6 +158,33 @@
   and the session's first hook call claims the entry. Before, it ran ungated until `claude agents` reported its id,
   or for good if that never happened. A session is woken by one process at a time, and `orch` finds a background
   session through the process tree.
+- **Fixes from the final review of 0.2.8:**
+  - **A new file named after a `cd` meets the floors.** `cd ~/.local/share/orchagent && echo x > delegations.json`
+    was allowed, because a bare name was only resolved when the file already existed. Bare names are now read
+    in the current folder either way. The read-only inbox agent, which runs in the state folder, writes no files
+    at all (no redirection, `tee`, `cp` …).
+  - **The dashboard works again.** `dfa90c8` left a callback unclosed in app.js, so its script didn't load. A
+    test now parses the dashboard's scripts.
+  - **More of what a test or build run executes is checked:**
+    - Changed Makefile lines that make itself expands or runs (variables, `$(shell …)`, `!=`, inline recipes,
+      `SHELL`, `include`) go to review: they can't be read as shell commands. So do justfile interpolations
+      and build.ninja commands. Composer's list-form scripts are checked like package.json scripts.
+    - A run is checked in every folder it executes code in: after `cd`, in another worktree, or a path it is
+      given. Code outside any git repo (`pytest /tmp/x.py`) goes to review.
+    - A run inside a command the master or judge decides (`pytest | tee log`) is checked too; flagged code
+      skips the offline judge.
+    - A file over 2 MB can be approved (it's fingerprinted by size and times); changed code can only be
+      approved once (the dashboard no longer offers "for session" there, and shows what was flagged); every
+      flagged file is named in the request, not just the first 40 lines.
+    - Only a command made of runs alone marks what it wrote as seen.
+    - The diff reader no longer mistakes an added `++ 1` line, or a quoted path, for a file header.
+  - **A launched or woken session's entry is claimed only by a session that started after it**, once: not by
+    the master or another session working in the same folder.
+  - `orch join` takes over a namesake's entry only when that session has ended (or been quiet for 10 minutes).
+  - A background session whose permission request times out gets a deny to retry later, not a dialog nobody sees.
+  - Trust is checked by real path (as Claude Code records it); marking a folder trusted is locked against
+    concurrent writes; a session that moved into a sibling worktree can be woken.
+  - Interpreter one-liners naming orchAgent's files, and `nc` to the dashboard's port, are floors.
 - **Quick messages to an idle background session no longer cancel each other.** Each message to an idle
   session restarted it with that message, and a session restarted seconds earlier still looked idle (its
   turn hadn't started), so the next message stopped it and its message was lost. A session that was just

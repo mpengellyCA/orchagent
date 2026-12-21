@@ -1323,6 +1323,13 @@ def _expand1_shell(w, cwd):
         return " ".join(_literal(h) for h in hits) if hits else w  # hits are literal paths, not patterns
     if os.path.isabs(w) or (cwd and ("/" in w or w.startswith("."))):
         return _literal(os.path.join(cwd or "/", w))  # a symlink to a secret directory resolves too
+    if cwd and w and not w.startswith("-") and len(w) < 4096:
+        if len(cwd) > 1024:  # `cd a; cd a; …` thousands deep: no real folder; don't build huge paths
+            _budget["over"] = True
+            return w
+        # a bare name is a file in the current folder too, whether or not it exists yet (`cd ~/.claude &&
+        # tee settings.json`): the floors see both readings
+        return w + " " + os.path.normpath(os.path.join(cwd, w))  # (an existing one is resolved above)
     return w
 
 
@@ -1917,6 +1924,26 @@ def _git_branch(d):
         except Exception:
             return None
     return None
+
+
+def segment_dirs(command, cwd):
+    """[(segment, the folder it runs in)] the way evaluate() tracks `cd` and `git -C`; None: unknown."""
+    try:
+        segs = _segments(command, 0, {"ok": True}) or []
+    except RecursionError:
+        return [(command, None)]
+    sub_or_pipe = re.search(r"(^|[^$<>(])\(|(?<![|>&])\|(?![|&])", command) is not None
+    lead_cd = re.match(r"\s*(cd|pushd)\s", command) is not None
+    out, cur, n_cd = [], cwd, 0
+    for seg in segs:
+        is_cd, new_dir = _cd_target(seg, cur)
+        if is_cd:
+            n_cd += 1
+            cur = None if sub_or_pipe and not (lead_cd and n_cd == 1) else new_dir
+            continue
+        moved, gd = _git_dir(seg, cur)
+        out.append((seg, gd if moved else cur))
+    return out
 
 
 def _cd_target(seg, cur_dir):

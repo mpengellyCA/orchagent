@@ -77,15 +77,20 @@ def _under(path, base):
     return p == b or p.startswith(b.rstrip("/") + "/")
 
 
-def _adopt(cfg, key, session_id, how):
-    """Write a session id into the entry it belongs to (the old id, if any, joins previousIds)."""
+def _adopt(cfg, key, session_id, how, launching=None):
+    """Write a session id into the entry it belongs to (the old id, if any, joins previousIds). With
+    `launching` (a launch/wake adoption), only if that launch is still waiting to be claimed: two sessions
+    racing for it can't both have it."""
     with registry(cfg) as reg:
         for x in reg:
             if x.get("key") == key:
+                if launching is not None and x.get("launchingAt") != launching:
+                    return None  # claimed meanwhile (or settled by `claude agents`)
                 if x.get("sessionId") and x["sessionId"] != session_id:
                     x.setdefault("previousIds", []).append(x["sessionId"])
                 x["sessionId"] = session_id
                 x.pop("launchingAt", None)
+                x.pop("launchingCwd", None)
                 x.setdefault("history", []).append({"ts": store.now(), "event": f"adopted ({how})"})
                 adopted = dict(x)
                 break
@@ -125,9 +130,19 @@ def managed_entry(cfg, session_id, cwd=None):
         pending = sorted((e for e in live if e.get("launchingAt") and now - e["launchingAt"] < ADOPT_SECONDS
                           and _under(cwd, e.get("launchingCwd") or e.get("cwd") or "/")),
                          key=lambda e: e["launchingAt"])
-        if pending and pending[0].get("key"):
-            return _adopt(cfg, pending[0]["key"], session_id, "launch")
+        if pending and pending[0].get("key") and _new_since(cfg, session_id, pending[0]["launchingAt"]):
+            return _adopt(cfg, pending[0]["key"], session_id, "launch", launching=pending[0]["launchingAt"])
     return None
+
+
+def _new_since(cfg, session_id, t):
+    """Did this session start after time t? Only such a session can be the one just launched or woken: the
+    master that ran `orch launch` in the same folder, or another session working there, is older."""
+    d = store.read(_live_path(cfg, session_id), {})
+    if not d:
+        return True  # its first hook call
+    first = d.get("firstSeenAt")
+    return isinstance(first, (int, float)) and first >= t - 2
 
 
 def inbox_agent_entry(session_id):
@@ -254,6 +269,7 @@ def live_update(cfg, session_id, **fields):
         d.update({k: v for k, v in fields.items() if v is not None})
         d["sessionId"] = session_id
         d["updatedAt"] = store.now()
+        d.setdefault("firstSeenAt", time.time())
         return dict(d)
 
 
@@ -288,8 +304,11 @@ def register(cfg, session_id, name, cwd, kind) -> dict:
     with registry(cfg) as reg:
         e = next((x for x in reg if x.get("sessionId") == session_id), None)
         if e is None:
+            # only a session that has gone (ended, or quiet for 10 minutes), and of the same kind: a running
+            # background session's entry (with its grants and reviewed code) isn't taken over by a namesake
             e = next((x for x in reg if x.get("status") == "active" and x.get("project") == project
-                      and x.get("name") == name and x.get("sessionId")), None)
+                      and x.get("name") == name and x.get("sessionId") and x.get("kind") == kind
+                      and _gone(cfg, x)), None)
             if e is not None:
                 e.setdefault("previousIds", []).append(e["sessionId"])
                 e["sessionId"] = session_id
@@ -302,6 +321,14 @@ def register(cfg, session_id, name, cwd, kind) -> dict:
         out = dict(e)
     live_update(cfg, session_id, managed=True, managedName=name, cwd=str(cwd))
     return out
+
+
+def _gone(cfg, entry, quiet=600):
+    d = store.read(_live_path(cfg, entry.get("sessionId")), {})
+    if d.get("state") == "ended":
+        return True
+    at = store.parse_ts(d.get("updatedAt"))
+    return not at or time.time() - at > quiet
 
 
 def unregister(cfg, session_id):

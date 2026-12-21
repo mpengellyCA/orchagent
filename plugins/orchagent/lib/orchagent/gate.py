@@ -87,7 +87,8 @@ def _review_current(cfg, item):
     if item.get("rule") != review.RULE:
         return True
     entry = sessions.managed_entry(cfg, item.get("sessionId"))
-    return review.covers(item, review.check(cfg, entry, item.get("cwd"), item.get("project"), item.get("branch")))
+    return review.covers(item, review.check_run(cfg, entry, item.get("cwd"), (item.get("input") or {}).get(
+        "command") or "", item.get("project"), item.get("branch")))
 
 
 CHANGED_AGAIN = ("orchAgent: request {id} approved the changed code as it was then, and it has changed since. "
@@ -170,7 +171,7 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
     extra = {}
     if review.runs_code(v) and \
             not review.just_checked(cfg, sid, fp, event.get("tool_use_id")):
-        rv = review.check(cfg, entry, cwd, project, branch)
+        rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch)
         if rv:  # it would run code the session changed that didn't pass the guards: the master decides
             extra = {"review": rv["report"], "reviewSummary": review.summary(rv), "reviewHashes": rv["hashes"],
                      "reviewRepo": rv["common"], "reviewAt": rv["at"],
@@ -319,6 +320,15 @@ def _inbox_read_only(cfg, tool, inp, cwd):
         v = policy.evaluate(cfg, None, "Bash", inp, cwd, None)
         if v.category != "allow" or not ({v.rule} | set(v.allows)) <= INBOX_READ_RULES:
             return f"isn't a read-only command ({v.rule})"
+        # it runs in the state folder, which the policy counts as its "repo": no file output at all
+        for seg in policy.segments(cmd) or [cmd]:
+            text = seg if isinstance(seg, str) else str(seg)
+            if any(t not in ("/dev/null", "/dev/stdout", "/dev/stderr") for t in policy._redirect_targets(text)):
+                return "writes a file (a redirection)"
+            words = policy._words(text) or []
+            if words and os.path.basename(words[0]) in ("tee", "sponge", "dd", "cp", "mv", "install", "ln",
+                                                        "touch", "mkdir", "rm", "truncate"):
+                return f"writes files ({words[0]})"
         return None
     if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
         p = next((inp.get(k) for k in policy.FILE_KEYS if isinstance(inp.get(k), str)), "")
@@ -355,9 +365,10 @@ def pre_tool_use(cfg, event):
         # then routes it to the master)
         return _ptu_out("ask", f"orchAgent couldn't check this call ({v.rule}); it goes to review")
     if review.runs_code(v):
-        rv = review.check(cfg, entry, cwd, project, branch)
+        rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch)
         if not rv:
-            review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
+            if review.runner_only(v):
+                review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
             return None
         review.forget_run(cfg, sid)  # an earlier clean check must not stand in for this one
         # only an approval of exactly this code (the files may have changed after it was given)
@@ -368,7 +379,8 @@ def pre_tool_use(cfg, event):
             d = hit["decision"]
             if d["behavior"] == "allow":
                 review.accept(cfg, hit)
-                review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
+                if review.runner_only(policy.Verdict("allow", v.rule, v.allows)):
+                    review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
                 return _ptu_out("allow", f"orchAgent: request {hit['id']} approved by {d.get('by')}")
             return _ptu_out("deny", f"orchAgent: request {hit['id']} was denied: {d.get('reason') or ''}")
         # an ask makes Claude Code raise a PermissionRequest (in every mode), where the gate queues it for the

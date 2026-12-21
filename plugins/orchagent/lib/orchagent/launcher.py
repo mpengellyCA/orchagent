@@ -81,7 +81,7 @@ def is_trusted(directory) -> bool:
     except Exception:
         return False
     projects = data.get("projects") or {}
-    d = Path(directory)
+    d = Path(os.path.realpath(os.path.expanduser(str(directory))))  # Claude Code runs in, and records, the real path
     for p in (d, *d.parents):
         if (projects.get(str(p)) or {}).get("hasTrustDialogAccepted"):
             return True
@@ -110,6 +110,17 @@ def ensure_trusted(cfg, directory) -> bool:
     if not may_trust(cfg, directory):
         return False
     path = _claude_json()
+    import fcntl
+    locks = cfg.state_dir / "locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    with open(locks / "claude-json.lock", "w") as lk:  # one writer at a time (dashboard threads, CLI)
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        return _mark_trusted(cfg, path, directory)
+
+
+def _mark_trusted(cfg, path, directory) -> bool:
+    if is_trusted(directory):
+        return True
     try:
         text = path.read_text()
         data = json.loads(text)
@@ -121,7 +132,7 @@ def ensure_trusted(cfg, directory) -> bool:
         key = os.path.realpath(str(directory))
         proj = data.setdefault("projects", {}).setdefault(key, {})
         proj["hasTrustDialogAccepted"] = True
-        tmp = path.with_name(f".{path.name}.orchagent.{os.getpid()}.tmp")
+        tmp = path.with_name(f".{path.name}.orchagent.{os.getpid()}.{threading.get_ident()}.{os.urandom(3).hex()}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as fh:
             json.dump(data, fh, indent=2, ensure_ascii=False)
@@ -285,6 +296,18 @@ def resume_dir(session_id, saved_cwd, roots=(), trusted=None):
     return None
 
 
+def _worktrees(repo):
+    """The folders of a repo's git worktrees (`git worktree list`), sibling ones included."""
+    if not repo or not os.path.isdir(str(repo)):
+        return []
+    try:
+        out = subprocess.run(["git", "-C", str(repo), "worktree", "list", "--porcelain"], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [Path(l[9:]) for l in out.splitlines() if l.startswith("worktree ")][:50]
+
+
 def find(cfg, key):
     with sessions.registry(cfg, write=False) as reg:
         return next((e for e in reg if e.get("key") == key), None)
@@ -355,6 +378,7 @@ def _deliver(cfg, key, interrupt):
         roots = [project_dir(cfg, e.get("project"))]
     except ValueError:
         roots = []
+    roots += _worktrees(roots[0] if roots else e.get("cwd"))  # a session may have moved into a sibling worktree
     cwd = resume_dir(e["sessionId"], e["cwd"], roots, trusted=lambda p: ensure_trusted(cfg, p))
     if not cwd:
         # resuming from the wrong folder starts a blank session and the message is lost: leave it queued

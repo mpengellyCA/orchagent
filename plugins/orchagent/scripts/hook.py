@@ -110,6 +110,7 @@ def main():
     cwd = data.get("cwd") or os.getcwd()
     managed = sessions.managed_entry(cfg, sid, cwd)
     _state["managed"] = bool(managed)
+    _state["background"] = bool(managed) and managed.get("kind") == "background"
     if not managed and not cfg.in_workspace(cwd):
         return
     base = {"cwd": cwd, "transcript": data.get("transcript_path"), "managed": bool(managed),
@@ -248,4 +249,9 @@ if __name__ == "__main__":
                 # the gate failed: a managed session's call is asked (and routed), not let through unchecked
                 out({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
                                             "permissionDecisionReason": "orchAgent couldn't check this call"}})
+            elif _state["event"] == "PermissionRequest" and _state.get("background"):
+                # nobody sits at a background session to answer the dialog that printing nothing would show
+                out({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {
+                    "behavior": "deny", "message": "orchAgent couldn't decide this in time; it stays queued for "
+                    "the master. Continue with other work and retry this call later."}}})
     sys.exit(0)

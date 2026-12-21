@@ -28,12 +28,20 @@ class SessionsTest(unittest.TestCase):
 
     def test_register_relinks_on_resume(self):
         sessions.register(self.cfg, "sid-1", "fix login", str(self.proj), "joined")
+        sessions.live_update(self.cfg, "sid-1", state="ended")  # the user quit it, then resumed it
         e = sessions.register(self.cfg, "sid-2", "fix login", str(self.proj), "joined")
         self.assertEqual(e["sessionId"], "sid-2")
         self.assertEqual(e["previousIds"], ["sid-1"])
         reg = store.read(self.cfg.state_dir / "managed.json", [])
         self.assertEqual(len([x for x in reg if x.get("status") == "active"]), 1)
         self.assertEqual(sessions.managed_entry(self.cfg, "sid-2")["name"], "fix login")
+
+    def test_a_running_namesake_is_not_taken_over(self):
+        sessions.register(self.cfg, "sid-1", "fix login", str(self.proj), "background")
+        sessions.live_update(self.cfg, "sid-1", state="busy")
+        e = sessions.register(self.cfg, "sid-2", "fix login", str(self.proj), "joined")
+        self.assertNotIn("sid-1", e.get("previousIds") or [])
+        self.assertEqual(sessions.managed_entry(self.cfg, "sid-1")["kind"], "background")
 
     def test_register_same_session_reactivates(self):
         sessions.register(self.cfg, "sid-1", "a", str(self.proj), "joined")

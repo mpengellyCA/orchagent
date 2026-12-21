@@ -118,6 +118,9 @@ def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
             raise ValueError(f"{item_id} is a question, not a permission request: answer it with `orch answer`")
         if item.get("status") in CLOSED_LOCALLY:
             raise ValueError(f"{item_id} was already answered in the session ({item['status']}); nothing to decide")
+        if scope == "session" and item.get("rule") == "judge:unreviewed-code":
+            raise ValueError(f"{item_id} approves changed code as it is now: it can only be approved once (the "
+                             "next change is checked again)")
         if item.get("status") == "decided":
             prev = item.get("decision") or {}
             if item.get("consumed"):
