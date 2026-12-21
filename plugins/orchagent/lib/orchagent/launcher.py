@@ -179,18 +179,27 @@ def _recent_cwds(transcript, tail=262144):
     return seen
 
 
-def resume_dir(session_id, saved_cwd):
+def resume_dir(session_id, saved_cwd, roots=()):
     """The folder `claude --resume` must run in to find this conversation: the one its transcript is filed
     under. A session that moved into a worktree is filed under the worktree, not the folder it was launched
-    from. None when the transcript can't be found (resuming would start a blank session)."""
+    from. Only the saved folder or one inside `roots` (the project's directory), and trusted, qualifies: a
+    project key is lossy and a transcript records wherever the session went. None when nothing qualifies
+    (resuming would start a blank session)."""
     if not session_id or not re.fullmatch(r"[\w-]+", session_id):
         return None
+    saved = os.path.realpath(str(saved_cwd))
+    bases = [saved] + [os.path.realpath(str(r)) for r in roots]
+
+    def ok(cwd):
+        p = os.path.realpath(cwd)
+        return os.path.isdir(p) and is_trusted(p) and \
+            any(p == b or p.startswith(b.rstrip("/") + "/") for b in bases)
     hits = sorted((_claude_home() / "projects").glob(f"*/{session_id}.jsonl"),
                   key=lambda p: p.stat().st_mtime, reverse=True)
     for t in hits:
         for cwd in _recent_cwds(t) + [str(saved_cwd)]:
-            if _project_key(cwd) == t.parent.name and os.path.isdir(cwd):
-                return cwd
+            if _project_key(cwd) == t.parent.name and ok(cwd):
+                return os.path.realpath(cwd)
     return None
 
 
@@ -220,7 +229,11 @@ def message(cfg, key, text, kind="message", sender="user", interrupt=False):
     state = sessions.live_get(cfg, e["sessionId"]).get("state") or (a or {}).get("status")
     if state == "busy" and not interrupt:
         return {"delivery": "queued; delivered when its current turn ends"}
-    cwd = resume_dir(e["sessionId"], e["cwd"])
+    try:
+        roots = [project_dir(cfg, e.get("project"))]
+    except ValueError:
+        roots = []
+    cwd = resume_dir(e["sessionId"], e["cwd"], roots)
     if not cwd:
         # resuming from the wrong folder starts a blank session and the message is lost: leave it queued
         return {"delivery": "left in its mailbox: can't find this session's conversation to resume it "

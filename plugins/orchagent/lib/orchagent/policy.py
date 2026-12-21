@@ -490,6 +490,10 @@ def _drop_text_heredocs(command):
     aren't matched as commands. A body stays when it goes to anything else (bash, ssh, python, sudo tee …) or
     when the line pipes onward (`cat <<EOF | bash`). Quoting is tracked the way bash does it: a `<<` inside
     quotes is text (and the lines after it are commands), but one inside `"$( … )"` is a real heredoc."""
+    if "\\\n" in command:
+        # bash joins backslash-newline in an unquoted body (and in the terminator search) but not in a quoted
+        # one; rather than model that, keep every body as commands: the floors see all of it, nothing is allowed
+        return command
     out, last, i, n = [], 0, 0, len(command)
     stack = ["n"]  # n: normal, s: '…', d: "…", c: $( … )
     skip_at = skip_to = None
@@ -607,7 +611,8 @@ def _segments(command, depth, notes):
         notes["ok"] = False
         return _flat(command)
     out = []
-    command, ok = _lex(_drop_text_heredocs(_join_lines(command or "")))
+    # heredocs first, on the text as written: a body is dropped only when no line continuation is anywhere
+    command, ok = _lex(_join_lines(_drop_text_heredocs(command or "")))
     if re.search(r"(^|[\s;&|(`])case\s", command):
         # a case pattern's `)` isn't modelled where groups are matched: no allow, and floors see the flat split
         ok = False
@@ -992,7 +997,12 @@ def _sed_read_only(seg, cwd=None, top=None):
     scripts, i = [], 1
     while i < len(words):
         w = words[i]
-        if w in ("-e", "--expression"):
+        m = re.fullmatch(r"-[nErusz]*e(.*)", w, re.S)
+        if w == "--expression" or m:
+            if m and m.group(1):
+                scripts.append(m.group(1))  # -ne'p' / -e'p': the script is attached
+                i += 1
+                continue
             if i + 1 >= len(words):
                 return False
             scripts.append(words[i + 1])
@@ -1196,7 +1206,8 @@ ARGV_CHECKS = {
     "gh": _gh_ok,
     # jq's env / $ENV print the environment (tokens live there)
     "jq": lambda a: not any(re.search(r"\benv\b|\$ENV\b|\$__prog_args", w) for w in a)
-    and not (_short_hit(a, "f") or _long_hit(a, ("from-file",))),  # -f: a filter we can't see
+    and not (_short_hit(a, "f") or _short_hit(a, "L") or _long_hit(a, ("from-file", "library-path")))
+    and not any(re.search(r"\b(import|include)\b", w) for w in a),  # a filter or module we can't see
     "xargs": lambda a: _xargs_ok(a),  # defined below
 }
 # tools whose options can write a file or run a program: their expanding arguments are checked too
@@ -1406,29 +1417,53 @@ _VALUE_OPTS = {
 }
 
 
-_SCRIPT_TOOLS = {"awk", "gawk", "mawk", "nawk", "sed", "jq"}
+_SCRIPT_TOOLS = {"awk", "gawk", "mawk", "nawk", "sed", "jq"}  # (see _program_words)
+
+
+def _program_words(cmd, args):
+    """The raw words awk, sed or jq read as program text (not option values, not input files)."""
+    progs, i = [], 0
+    while i < len(args):
+        w = _unquote(args[i])
+        if w == "--":
+            if not progs and cmd != "sed" or (cmd == "sed" and not progs):
+                progs += args[i + 1:i + 2]
+            break
+        if w.startswith("--"):
+            name, eq, val = w[2:].partition("=")
+            if cmd == "sed" and "expression".startswith(name) and name:
+                progs.append(val if eq else (args[i + 1] if i + 1 < len(args) else ""))
+                i += 1 if eq else 2
+                continue
+            two = cmd == "jq" and name in ("arg", "argjson", "slurpfile", "rawfile")
+            one = (cmd == "jq" and name in ("indent", "library-path")) or (cmd == "sed" and name == "line-length")
+            i += 1 + (0 if eq else 2 if two else 1 if one else 0)
+            continue
+        if w.startswith("-") and w != "-":
+            j = 1
+            while j < len(w):  # a cluster: letters until one that takes a value
+                ch = w[j]
+                if (cmd == "sed" and ch in "efl") or (cmd != "sed" and cmd != "jq" and ch in "Fvf") or \
+                        (cmd == "jq" and ch in "L"):
+                    val = w[j + 1:]
+                    if cmd == "sed" and ch == "e":
+                        progs.append(val if val else (args[i + 1] if i + 1 < len(args) else ""))
+                    i += 1 if val else 2
+                    break
+                j += 1
+            else:
+                i += 1
+            continue
+        if not progs:
+            progs.append(args[i])
+        break
+    return progs
 
 
 def _script_expands(seg, cmd):
-    """awk/sed/jq: does the program text (not an option's value, not a file) contain an expansion? Its checks
-    read the program as written, and `awk "BEGIN{}$X"` runs whatever X holds."""
-    args = _raw_args(seg)
-    i, scripts = 0, []
-    takes = {"sed": ("-l",), "jq": ("--arg", "--argjson", "--slurpfile", "--rawfile", "--indent", "--tab"),
-             }.get(cmd, ("-F", "-v"))
-    while i < len(args):
-        w = _unquote(args[i])
-        if w in ("-e", "--expression") and cmd == "sed":
-            scripts.append(args[i + 1] if i + 1 < len(args) else "")
-            i += 2
-            continue
-        if w.startswith("-") and w != "-":
-            i += (3 if w in ("--arg", "--argjson", "--slurpfile", "--rawfile") else 2) if w in takes else 1
-            continue
-        if not scripts:
-            scripts.append(args[i])
-        break
-    return any("$" in _unsingle(x) or "`" in _unsingle(x) for x in scripts)
+    """awk/sed/jq: does the program text contain an expansion? Their checks read the program as written,
+    and `awk "BEGIN{}$X"` runs whatever X holds."""
+    return any("$" in _unsingle(x) or "`" in _unsingle(x) for x in _program_words(cmd, _raw_args(seg)))
 
 
 def _args_expand_safely(seg, cmd, safe_vars):
@@ -1658,8 +1693,8 @@ def _xargs_ok(args):
     i = 0
     while i < len(args):
         w = args[i]
-        if w in ("-a", "--arg-file") or w.startswith("--arg-file="):
-            return False  # arguments from a file: not what the floors saw
+        if _long_hit([w], ("arg-file",)) or (re.match(r"-[^-]", w) and re.match(r"-[0oprtx]*a", w)):
+            return False  # arguments from a file (-a, -0a, --arg=…): not what the floors saw
         if w in ("-I", "-L", "-n", "-P", "-s", "-d", "-E", "--delimiter", "--max-args", "--max-procs",
                  "--max-lines"):
             i += 2

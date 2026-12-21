@@ -631,7 +631,13 @@ class RedTeamTest(unittest.TestCase):
             "GNUMAKEFLAGS=x make", "MFLAGS=x make", "ninja -f /tmp/build.ninja",
             "printf '.%s\\n' env | xargs cat", "ls | xargs -a list cat", "git merge -qs custom HEAD",
             "case $x in a) echo a ;; esac",
+            # follow-ups from the automated review
+            "X='w /tmp/x'; sed --expression=\"1$X\" f", "X='e id'; sed -ne\"1;$X\" f", "X='e id'; sed --expr \"1;$X\" f",
+            "X=env; jq --tab \"$X\" f", "jq -L /tmp 'include \"m\"; .' f",
+            "ls | xargs -0a list cat", "ls | xargs --arg=list cat", "ls | xargs --ar list cat",
         ])
+        self.assert_rule([("cat <<'EOF'\nx\\\nEOF\ngit push origin main\nEOF", "floor:push"),
+                          ('sed -n 1,80p -- "$f"', "allow"), ("sed -ne '1,5p' f", "allow")])
         self.assert_rule([
             ("git ls-files | xargs wc -l", "allow"), ("find . -name '*.php' | xargs grep -n foo", "allow"),
             ("awk -v n=\"$N\" '{print $n}' f", "allow"), ("jq --arg v \"$V\" '.x == $v' f.json", "allow"),
