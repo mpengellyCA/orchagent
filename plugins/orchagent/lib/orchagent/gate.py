@@ -115,7 +115,7 @@ def _decision_out(cfg, item, claimed=False):
                            "Try an alternative approach.")
 
 
-def _claim_decision(cfg, sid, entry, fp, accept=None, by=None):
+def _claim_decision(cfg, sid, entry, fp, accept=None, by=None, call=None):
     """The decision this retry may use, claimed atomically so a `once` grant serves exactly one call. Grants
     filed under the session's earlier ids count: a woken background session comes back under a new id."""
     lineage = sessions.lineage(entry) - {sid}
@@ -123,7 +123,7 @@ def _claim_decision(cfg, sid, entry, fp, accept=None, by=None):
         hit = queue.find_decision(cfg, sid, fp, lineage)
         if not hit or (accept and not accept(hit)):
             return None
-        if queue.claim(cfg, hit["id"], by=by):
+        if queue.claim(cfg, hit["id"], by=by, call=call):
             return hit
     return None
 
@@ -158,7 +158,7 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
 
     # 1. retry fast path
     hit = _claim_decision(cfg, sid, entry, fp) or \
-        queue.claim_follow_up(cfg, sid, fp, sessions.lineage(entry) - {sid})
+        queue.claim_follow_up(cfg, sid, fp, sessions.lineage(entry) - {sid}, call=event.get("tool_use_id"))
     if hit:
         return _decision_out(cfg, hit, claimed=True)
 
@@ -313,8 +313,9 @@ def _inbox_read_only(cfg, tool, inp, cwd):
     (`Bash(git log:*)` also allows `git log --output=…`), so the gate checks what it actually runs."""
     if tool == "Bash":
         cmd = str(inp.get("command") or "").strip()
-        if cmd == f"python3 {SCANNER}" or _BRANCH_LIST.fullmatch(cmd):
-            return None
+        if cmd == f"python3 {SCANNER}" or (not re.search(r"[;&|<>`$()\\'\"\n{}*?\[\]~!#]", cmd)
+                                           and _BRANCH_LIST.fullmatch(cmd)):
+            return None  # (no shell syntax at all: `--format=$(id)` would run id)
         v = policy.evaluate(cfg, None, "Bash", inp, cwd, None)
         if v.category != "allow" or not ({v.rule} | set(v.allows)) <= INBOX_READ_RULES:
             return f"isn't a read-only command ({v.rule})"
@@ -362,7 +363,7 @@ def pre_tool_use(cfg, event):
         # only an approval of exactly this code (the files may have changed after it was given)
         hit = _claim_decision(cfg, sid, entry, fp,
                               accept=lambda h: h.get("rule") == review.RULE and review.covers(h, rv),
-                              by="pre_tool_use")
+                              by="pre_tool_use", call=event.get("tool_use_id"))
         if hit:
             d = hit["decision"]
             if d["behavior"] == "allow":
@@ -379,7 +380,7 @@ def pre_tool_use(cfg, event):
     # only an approval given for a floor request unlocks a floor call: not a master/judge approval, and not a
     # user's approval of the same command when it wasn't a floor (the branch or a symlink changed since)
     hit = _claim_decision(cfg, sid, entry, fp, accept=lambda h: h.get("category") == "floor",
-                          by="pre_tool_use")
+                          by="pre_tool_use", call=event.get("tool_use_id"))
     if hit:
         d = hit["decision"]
         if d["behavior"] == "allow":

@@ -44,7 +44,8 @@ class InboxAgentTest(unittest.TestCase):
 
     def test_read_only_runs_only_read_only_commands(self):
         r = str(self.repo)
-        for cmd in [f"git -C {r} log -1 --output=/tmp/x", f"git -C {r} branch -D feat", f"git -C {r} branch -f x",
+        for cmd in ["git branch --format=$(id)", "git branch --sort=x;id", "git branch -a; touch x",
+                    f"git -C {r} log -1 --output=/tmp/x", f"git -C {r} branch -D feat", f"git -C {r} branch -f x",
                     "cat ~/.ssh/id_rsa", f"cd {r} && make", "rm -rf /tmp/x"]:
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.ptu("Bash", {"command": cmd}), "deny")
@@ -225,6 +226,19 @@ class LowerConfidenceTest(unittest.TestCase):
             self.assertEqual(len(queue.list(t.cfg)), 1)
             out = gate.permission_request(t.cfg, dict(ev, hook_event_name="PermissionRequest"), clock=ft.clock,
                                           sleep=ft.sleep, judge=no_judge)  # but only once
+            self.assertEqual(out["hookSpecificOutput"]["decision"]["behavior"], "deny")
+
+    def test_the_follow_up_must_be_the_same_call(self):
+        with TempConfig(hold_seconds=45) as t:
+            repo = self.setUp_gate(t)
+            ev = {"session_id": "s1", "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "git push"},
+                  "hook_event_name": "PreToolUse", "tool_use_id": "call-1"}
+            gate.pre_tool_use(t.cfg, ev)
+            queue.decide(t.cfg, queue.list(t.cfg)[0]["id"], "allow", "once", "user", "ok")
+            gate.pre_tool_use(t.cfg, ev)
+            ft = FakeTime()
+            out = gate.permission_request(t.cfg, dict(ev, hook_event_name="PermissionRequest", tool_use_id="call-2"),
+                                          clock=ft.clock, sleep=ft.sleep, judge=no_judge)
             self.assertEqual(out["hookSpecificOutput"]["decision"]["behavior"], "deny")
 
 

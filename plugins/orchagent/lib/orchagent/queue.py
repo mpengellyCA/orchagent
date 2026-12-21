@@ -204,9 +204,11 @@ def mark_answered_in_session(cfg, session_id, prompt_text) -> list:
     return changed
 
 
-def claim_follow_up(cfg, session_id, fp, lineage=(), within=30):
+def claim_follow_up(cfg, session_id, fp, lineage=(), within=30, call=None):
     """The PermissionRequest that follows a PreToolUse which used a `once` approval (the user's own `ask` rule
-    makes Claude Code ask anyway): that same call may use it, once, within a few seconds."""
+    makes Claude Code ask anyway): that same call may use it, once, within a few seconds. When both hooks
+    carry the tool call's id, it must be the same call. Only approvals PreToolUse itself used (it applied the
+    floor and changed-code checks) qualify, and the caller's decision output re-checks changed code."""
     ids = set(lineage) | {session_id}
     now = time.time()
     for it in reversed(list_items(cfg, "decided")):
@@ -214,6 +216,8 @@ def claim_follow_up(cfg, session_id, fp, lineage=(), within=30):
             continue
         if not it.get("consumed") or it.get("consumedBy") != "pre_tool_use" or it.get("followedUp"):
             continue
+        if (call or it.get("consumedCall")) and call != it.get("consumedCall"):
+            continue  # another tool call
         at = store.parse_ts(it.get("consumedAt"))
         if not at or now - at > within:
             continue
@@ -296,7 +300,7 @@ def sweep_dead_gates(cfg, session_id=None) -> list:
     return out
 
 
-def claim(cfg, item_id, by=None) -> bool:
+def claim(cfg, item_id, by=None, call=None) -> bool:
     """Atomically use a decision: True for a `session` grant or a `once` decision not yet consumed (which this
     call consumes); False when another call already consumed it."""
     won = []
@@ -309,6 +313,8 @@ def claim(cfg, item_id, by=None) -> bool:
             item["consumedAt"] = store.now()
             if by:
                 item["consumedBy"] = by
+            if call:
+                item["consumedCall"] = call
             won.append(True)
 
     _update(cfg, item_id, apply)
