@@ -489,6 +489,13 @@ class RedTeamTest(unittest.TestCase):
             ("coproc git push", "floor:push"),
             ("coproc X { git push; }", "floor:push"),
             ("flock L -c 'git push'", "floor:push"),
+            # flock's own options: only -w/-E (and long forms) take a value
+            ("flock -n L git push origin main", "floor:push"),
+            ("flock -n L -c 'git push'", "floor:push"),
+            ("flock -xn L git push", "floor:push"),
+            ("flock -E 3 -n L git push", "floor:push"),
+            ("flock --timeout=5 L git push", "floor:push"),
+            ("flock L cat x", "judge"),  # never auto-allowed
             # paths the floors now see: braces, ~+, a literal variable, a loop variable, /proc environ
             ("cat ~/.{ssh,x}/id_rsa", "floor:secrets"),
             ("cat .{env,x}", "floor:secrets"),
