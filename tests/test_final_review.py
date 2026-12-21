@@ -93,7 +93,10 @@ class FinalReviewTest(_review_tests.ReviewTest):
                     "pytest $DIR", "pytest `cat dirs`",
                     f"python3 -m unittest discover -vs{outside}",  # a short-option cluster
                     f"pytest {str(outside)[:-1]}?", f"pytest {outside}/{{test_x,nothing}}.py",  # glob, brace
-                    "pytest /nonexistent-xyz/../tmp-nothing"]:
+                    "pytest /nonexistent-xyz/../tmp-nothing",
+                    "pytest {" + ",".join(f"n{i}" for i in range(70)) + ",../elsewhere}/test_x.py",  # > 64 alternatives
+                    f"pytest --rootdir={outside}/missing-dir",  # an option value naming nothing outside
+                    f"pytest missing-xyz/../../elsewhere/test_x.py"]:  # Python's textual reading of ..
             with self.subTest(cmd=cmd[:60]):
                 self.assertEqual(self.ptu(cmd), "ask")
 
@@ -110,6 +113,16 @@ class FinalReviewTest(_review_tests.ReviewTest):
         a = review.check_run(self.cfg, e, str(self.repo), "ls; " * 40 + "pytest /tmp/a")  # past the cap
         b = review.check_run(self.cfg, e, str(self.repo), "ls; " * 40 + "pytest /tmp/b")
         self.assertFalse(review.covers({"reviewRepo": a["common"], "reviewHashes": a["hashes"]}, b))
+
+    def test_a_glob_with_too_many_matches_goes_to_review(self):
+        inside = [str(self.raw(f"tests/test_{i}.py", "x = 1\n")) for i in range(50)]
+        outside = self.t.root / "elsewhere"
+        outside.mkdir()
+        (outside / "test_x.py").write_text("x = 1\n")
+        self.assertIsNone(self.ptu("pytest"))  # the repo itself is clean
+        hits = inside + [str(outside / "test_x.py")]  # (the parser globs the same word too: a fresh list each call)
+        with mock.patch.object(review.glob, "iglob", side_effect=lambda *a, **k: iter(hits)):
+            self.assertEqual(self.ptu("pytest ../*/test_*.py"), "ask")
 
     def test_normal_runs_stay_quiet(self):
         self.write("tests/test_a.py", "def test_a():\n    pass\n")

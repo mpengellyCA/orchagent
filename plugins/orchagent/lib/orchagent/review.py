@@ -507,6 +507,11 @@ def _digest_tree(path):
     return dig.hexdigest()
 
 
+def _under(p, base):
+    p, base = os.path.normpath(str(p)), os.path.normpath(str(base))
+    return p == base or p.startswith(base.rstrip("/") + "/")
+
+
 def run_targets(cfg, cwd, command, project=None, branch=None):
     """Where a command's test/build runs execute code: (repo folders other than cwd's checkout, folders or
     files outside any repo, segments whose folder is unknown). From each runner segment's folder (after `cd`,
@@ -542,21 +547,31 @@ def run_targets(cfg, cwd, command, project=None, branch=None):
                 if not c:
                     continue
                 c = c.split("::", 1)[0]  # a pytest node id: tests/test_a.py::test_x
-                hits = []
-                for alt in (policy._braces(c) if "{" in c and len(c) <= 512 else [c]):
+                if "{" in c and (len(c) > 512 or len(policy._braces(c, limit=65)) > 64):
+                    unknown.append(f"{seg[:120]} (a brace expansion too large to check)")
+                    continue
+                for alt in (policy._braces(c) if "{" in c else [c]):
                     alt = os.path.expanduser(alt)  # ~ and ~user
-                    pat = os.path.join(d, alt)
+                    joined = os.path.join(d, alt)
+                    hits = []
                     if any(ch in alt for ch in "*?["):
-                        hits += [os.path.realpath(h) for h in itertools.islice(glob.iglob(pat), 50)]
-                    elif os.path.lexists(pat):
-                        hits.append(os.path.realpath(pat))
-                for pth in hits:
-                    if os.path.isdir(pth) or (os.path.isfile(pth) and RUN_CODE.search(pth)):
-                        places.append(pth)
-                escapes = os.path.isabs(c) or c.startswith("~") or ".." in c.split("/")
-                if not hits and escapes and not w.startswith("-"):
-                    # names a place outside the repo that can't be found as written: not taken on trust
-                    unknown.append(f"{seg[:120]} (a path that resolves to nothing here: {c[:60]})")
+                        found = list(itertools.islice(glob.iglob(joined), 51))
+                        if len(found) > 50:
+                            unknown.append(f"{seg[:120]} (a glob with more matches than are checked)")
+                        hits = [os.path.realpath(h) for h in found[:50]]
+                    else:
+                        # the kernel's reading and a runner's textual one (`missing/../x` is x to Python)
+                        for cand in {joined, os.path.normpath(joined)}:
+                            if os.path.lexists(cand):
+                                hits.append(os.path.realpath(cand))
+                    for pth in hits:
+                        if os.path.isdir(pth) or (os.path.isfile(pth) and RUN_CODE.search(pth)):
+                            places.append(pth)
+                    escapes = os.path.isabs(alt) or ".." in alt.split("/") or \
+                        not _under(os.path.normpath(joined), (here or (None, d))[1])
+                    if not hits and escapes:
+                        # names a place outside the repo that can't be found as written: not taken on trust
+                        unknown.append(f"{seg[:120]} (a path outside the repo that resolves to nothing: {alt[:60]})")
         for pl in places:
             base = pl if os.path.isdir(pl) else os.path.dirname(pl)
             r = _repo(base)
