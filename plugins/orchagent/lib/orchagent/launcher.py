@@ -242,8 +242,14 @@ def message(cfg, key, text, kind="message", sender="user", interrupt=False):
         run(cfg, ["stop", a["id"]], timeout=30)
         time.sleep(1.5)
     mail = mailbox.take(cfg, e["sessionId"])
-    bg, sid = _start_bg(cfg, cwd, e["name"], mailbox.format(cfg, mail), e.get("permission") or "default",
-                        e.get("model"), e.get("rc", True), resume=e["sessionId"])
+    try:
+        bg, sid = _start_bg(cfg, cwd, e["name"], mailbox.format(cfg, mail), e.get("permission") or "default",
+                            e.get("model"), e.get("rc", True), resume=e["sessionId"])
+    except Exception:
+        for m in mail:  # the resume failed: the messages go back, undelivered
+            mailbox.post(cfg, e["sessionId"], m.get("text", ""), sender=m.get("from") or m.get("sender") or "user",
+                         kind=m.get("kind") or "message")
+        raise
     old_ids = set()
     with sessions.registry(cfg) as reg:
         for x in reg:

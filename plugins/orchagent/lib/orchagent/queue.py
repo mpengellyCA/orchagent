@@ -44,6 +44,8 @@ def fingerprint(tool: str, tool_input: dict) -> str:
     runs of spaces/tabs are collapsed but newlines are kept (they separate commands)."""
     if tool == "Bash":
         inp = {"command": (tool_input or {}).get("command", "")}
+        if (tool_input or {}).get("dangerouslyDisableSandbox"):
+            inp["unsandboxed"] = True  # an approval of the sandboxed command doesn't cover running it outside
     else:
         inp = {k: v for k, v in (tool_input or {}).items() if k not in VOLATILE}
     canon = json.dumps({"tool": tool, "input": _norm(inp)}, sort_keys=True, ensure_ascii=False)

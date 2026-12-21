@@ -32,7 +32,8 @@ const tip = $("#tip");
 document.addEventListener("mousemove", (e) => {
   const t = e.target.closest("[data-tip]");
   if (!t) { tip.hidden = true; return; }
-  tip.innerHTML = t.dataset.tip;
+  // data-tip was escaped once, and the attribute decoded it again: escape all of it, then allow only <b>/<br>
+  tip.innerHTML = esc(t.dataset.tip).replace(/&lt;(\/?b|br)&gt;/g, "<$1>");
   tip.hidden = false;
   const r = tip.getBoundingClientRect();
   let x = e.clientX + 14, y = e.clientY + 14;
@@ -104,7 +105,7 @@ function renderOverview() {
   const sevRank = { critical: 0, serious: 1, warning: 2, info: 3, good: 4 };
   items.sort((a, b) => (sevRank[a.severity] ?? 3) - (sevRank[b.severity] ?? 3));
   const icon = { critical: "!", serious: "!", warning: "!", info: "i", good: "✓" };
-  $("#attention").innerHTML = items.map((i) => `<li><span class="sev ${i.severity}" title="${i.severity}">${icon[i.severity] || "i"}</span>
+  $("#attention").innerHTML = items.map((i) => { const sev = icon[i.severity] ? i.severity : "info"; return `<li><span class="sev ${sev}" title="${sev}">${icon[sev]}</span>
     <div><div class="t">${i.project ? `<a href="#" data-proj="${esc(i.project)}">${esc(i.project)}</a> · ` : ""}${esc(i.title)}</div>${i.detail ? `<div class="d">${esc(i.detail)}</div>` : ""}</div></li>`).join("") || `<li class="empty">Nothing flagged.</li>`;
   $("#attnCount").textContent = `${items.length} items`;
 

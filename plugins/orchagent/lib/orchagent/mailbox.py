@@ -5,7 +5,8 @@ MASTER_SENDERS = ("master", "agent", "orchAgent")
 
 
 def _path(cfg, session_id):
-    return cfg.state_dir / "mailbox" / f"{session_id}.json"
+    from .sessions import safe_id
+    return cfg.state_dir / "mailbox" / f"{safe_id(session_id)}.json"
 
 
 def post(cfg, session_id, text, sender="user", kind="message"):

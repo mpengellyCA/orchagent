@@ -47,8 +47,11 @@ def _branch(cwd):
 
 
 def _exact_rule(tool, tool_input):
+    """The Claude Code rule for a session grant, or None. In rule syntax `*` is a wildcard: a command holding one
+    would allow far more than was approved, so it gets no rule (each run comes back here instead)."""
     if tool == "Bash":
-        return tool_input.get("command", "")
+        c = tool_input.get("command", "")
+        return None if "*" in c else c
     for k in policy.FILE_KEYS:
         if tool_input.get(k):
             return tool_input[k]
@@ -259,9 +262,9 @@ def pre_tool_use(cfg, event):
     if v.category != "floor":
         return None
     fp = queue.fingerprint(tool, inp)
-    # a master/judge approval of a non-floor request never unlocks a floor call
-    hit = _claim_decision(cfg, sid, entry, fp, accept=lambda h: h.get("category") == "floor"
-                          or (h.get("decision") or {}).get("by") == "user")
+    # only an approval given for a floor request unlocks a floor call: not a master/judge approval, and not a
+    # user's approval of the same command when it wasn't a floor (the branch or a symlink changed since)
+    hit = _claim_decision(cfg, sid, entry, fp, accept=lambda h: h.get("category") == "floor")
     if hit:
         d = hit["decision"]
         if d["behavior"] == "allow":

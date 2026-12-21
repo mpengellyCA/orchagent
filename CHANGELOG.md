@@ -111,6 +111,24 @@
   `claude --resume` couldn't find the conversation: it started a blank session and the message was lost. If
   the conversation can't be found, the message now stays in the session's mailbox and nothing is restarted.
   (Reported by the orchAgent master.)
+- **Fixes from a full-repo review (Gemini Carbon):**
+  - A managed session can't act as the master. `orch leave`, `launch`, `send`, `watch`, `retire`, `expect`,
+    `decide` and the rest are a floor; only `status`, `waiting`, `blocked`, `done`, `report`, `ask`, `whoami`,
+    `join`, `pending` and `snapshot` aren't. `orch` run as a python script, and anything that talks to the
+    dashboard's port, is a floor too. To stop managing a session, the user types `! orch leave`.
+  - Setting `ORCH_*`, `CLAUDE_*` or `ANTHROPIC_*` in front of a command blocks an allow
+    (`ORCH_SESSION_ID=../queue/p1 orch status` rewrote a queue file). Session ids that aren't plain names
+    are refused as file names in `live/` and `mailbox/`.
+  - Claude Code's credentials (`~/.claude/.credentials.json`, `~/.claude.json`, `~/.config/claude/`) are a
+    `floor:secrets` for reads, as `~/.aws` is. Option values (`--to-file=../../.aws/credentials`) and
+    symlinks resolve to the path they name. `sed` `r`/`R` (read a file) no longer allows.
+  - A user's approval only unlocks a floor call if it was given for a floor. Approving `git push` on a
+    feature branch doesn't carry over once the session is on `main`. Running a command outside the sandbox
+    is a different request from running it inside. A session grant for a command containing `*` adds no
+    Claude Code rule, because `*` is a wildcard there.
+  - The dashboard refuses a GET whose Host isn't `127.0.0.1` or `localhost` on its port, so DNS rebinding
+    can't read it. Tooltips and attention severities can't carry markup (a session title could run script).
+  - A retired session is no longer gated. A failed wake puts the messages it took back in the mailbox.
 - **Background sessions launch in `acceptEdits`** (CLI, dashboard, `orch launch`). Edits inside the project go
   through, every command still reaches the gate, and the floor still holds secrets and global config. The
   master switches a desktop session out of auto mode to `acceptEdits`.

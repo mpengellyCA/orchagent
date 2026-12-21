@@ -120,13 +120,13 @@ _WORD_BREAK = " \t\n;|&("
 
 
 def _starts_word(command, i, esc):
-    """Does position i start a word, for `#`? Not right after an escape (`a\ #` is one word). Line
+    r"""Does position i start a word, for `#`? Not right after an escape (`a\ #` is one word). Line
     continuations are already gone (_join_lines)."""
     return i == 0 or (command[i - 1] in _WORD_BREAK and i != esc)
 
 
 def _join_lines(command):
-    """Remove backslash-newline outside single quotes, as bash does before it reads words (`gi\<newline>t` is
+    r"""Remove backslash-newline outside single quotes, as bash does before it reads words (`gi\<newline>t` is
     `git`). An escaped backslash (`\\`) is kept, and the newline after it is a real one."""
     if "\\\n" not in command:
         return command
@@ -307,7 +307,7 @@ _EXEC_VARS = re.compile(r"(PATH|HOME|IFS|ENV|BASH_ENV|BASH_FUNC_\w*|CDPATH|PS4|S
                         r"NODE_\w*|NPM_CONFIG_\w*|PERL\w*|RUBY\w*|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|XDG_\w*|"
                         r"ZDOTDIR|\w*ASKPASS|PHPRC|PHP_INI_SCAN_DIR|SSH_\w*|DOCKER_\w*|TMPDIR|SHELL|BASH_\w*|"
                         r"AWKPATH|RIPGREP_CONFIG_PATH|GREP_\w*|TAR_OPTIONS|GZIP|BZIP2|XZ_\w*|ZSTD_\w*|GH_\w*|GITHUB_\w*|"
-                        r"MAKE\w*|GNUMAKEFLAGS|MFLAGS|PYTEST_\w*|CARGO_\w*|RUSTC\w*|GO\w*|COMPOSER\w*|PHP\w*|JQ_\w*)$")
+                        r"ORCH_\w*|CLAUDE_\w*|ANTHROPIC_\w*|MAKE\w*|GNUMAKEFLAGS|MFLAGS|PYTEST_\w*|CARGO_\w*|RUSTC\w*|GO\w*|COMPOSER\w*|PHP\w*|JQ_\w*)$")
 
 
 def _sets_exec_var(seg):
@@ -979,7 +979,9 @@ def _sed_script_ok(script):
                 i = j
         elif c in "pPdDnNgGhHxlqQz=F":
             i += 1
-        elif c in "aic#rR:btT":  # text, a comment, a file to read, a label: to the end of the command
+        elif c in "rR":
+            return False  # read a file into the output: a path the floors don't see
+        elif c in "aic#:btT":  # text, a comment, a label: to the end of the command
             while i < n and script[i] != "\n" and not (c in ":btT" and script[i] == ";"):
                 i += 1
         else:
@@ -1263,6 +1265,9 @@ def _expand(w, cwd):
 
 
 def _expand1(w, cwd):
+    m = re.match(r"(-[\w-]*=|@)(.+)", w)
+    if m:  # --to-file=../x, --file=~/y, @file: the value is a path too
+        return w + " " + _expand1(m.group(2), cwd)
     home = str(Path.home())
     if w.startswith("~+") and cwd:
         w = cwd + w[2:]
@@ -1288,10 +1293,10 @@ def _expand1(w, cwd):
         except (OSError, RecursionError, ValueError):
             hits = []
         return " ".join(hits) if hits else w
-    if os.path.isabs(w):
-        return os.path.normpath(w)
-    if cwd and ("/" in w or w.startswith(".")):
-        return os.path.normpath(os.path.join(cwd, w))
+    if os.path.isabs(w) or (cwd and ("/" in w or w.startswith("."))):
+        p = os.path.normpath(os.path.join(cwd or "/", w))
+        real = os.path.realpath(p) if len(p) < 4096 else p
+        return p if real == p else p + " " + real  # a symlink to a secret directory resolves too
     return w
 
 

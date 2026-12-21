@@ -17,4 +17,4 @@ description: Use when the user says "join orchAgent", "let orchAgent manage this
 
 If `orch` says orchAgent isn't set up, use the `orchagent:setup` skill first.
 
-To leave: run `orch leave`, then tell the user the session is no longer managed (normal prompts again).
+To leave: ask the user to type `! orch leave` themselves (a session can't unenroll itself: `orch leave` from a tool call is a floor, so it goes to the master). Then tell the user the session is no longer managed (normal prompts again).

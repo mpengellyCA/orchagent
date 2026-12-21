@@ -66,13 +66,13 @@ pattern = '''(^|\s)(sudo|doas|pkexec|run0)\b|^su\s'''
 name = "floor:secrets"
 category = "floor"
 tool = "Bash"
-pattern = '''(~|\$HOME|{home})/(\.ssh|\.aws|\.gnupg|\.netrc|\.git-credentials|\.config/gh|\.docker/config\.json|\.pgpass|\.kube/config)\b|\.pem\b|(^|[\s/'"=])\.env(?!\.(example|sample|template|dist)\b)(\.[\w.-]+)?\b|\bid_(rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|/proc/[^\s/]+/environ\b|\bsecret-tool\b|^pass\s|\bgpg\s+(-d|--decrypt)\b'''
+pattern = '''(~|\$HOME|{home})/(\.ssh|\.aws|\.gnupg|\.netrc|\.git-credentials|\.config/gh|\.docker/config\.json|\.pgpass|\.kube/config)\b|\.pem\b|(^|[\s/'"=])\.env(?!\.(example|sample|template|dist)\b)(\.[\w.-]+)?\b|(~|\$HOME|{home})/(\.claude/\.credentials\.json|\.claude\.json\b|\.config/claude/)|\bid_(rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|/proc/[^\s/]+/environ\b|\bsecret-tool\b|^pass\s|\bgpg\s+(-d|--decrypt)\b'''
 
 [[rule]]
 name = "floor:secrets"
 category = "floor"
 tool = "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|LS"
-pattern = '''/\.ssh(/|$)|\.pem$|/\.env(?!\.(example|sample|template|dist)$)(\.[\w.-]+)?$|/\.gnupg(/|$)|/\.aws(/|$)|/\.git-credentials$|/\.netrc$|/\.config/gh(/|$)|/\.docker/config\.json$|/\.pgpass$|/\.kube/config$|/id_(rsa|ed25519|ecdsa|dsa)$'''
+pattern = '''/\.ssh(/|$)|\.pem$|/\.env(?!\.(example|sample|template|dist)$)(\.[\w.-]+)?$|/\.gnupg(/|$)|/\.aws(/|$)|/\.git-credentials$|/\.netrc$|/\.config/gh(/|$)|/\.docker/config\.json$|/\.pgpass$|/\.kube/config$|/id_(rsa|ed25519|ecdsa|dsa)$|^{home}/\.claude/\.credentials\.json$|^{home}/\.claude\.json$|^{home}/\.config/claude/'''
 
 [[rule]]
 name = "floor:delete-outside"
@@ -119,7 +119,10 @@ pattern = '''^(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua|osascript)\b(?=.*?
 name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
-pattern = '''^orch\s+(decide|answer|delegate|setup|service|relay)\b|\bcurl\b.*(127\.0\.0\.1|localhost|\[::1\]):{port}/api/'''
+# everything but what a managed session itself needs (status … ask, whoami, join, pending, snapshot): leave,
+# launch, send, watch, retire, decide … are the master's or the user's. Also orch run as a script and
+# anything that talks to the dashboard's port
+pattern = '''^orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b)[\w-]|^python[\d.]*\s+(?:-\S+\s+)*\S*(?:bin/orch|orchagent/cli\.py)\b|^python[\d.]*\s+(?:-\S+\s+)*-m\s+orchagent\b|\b(?:curl|wget|https?|xh|nc|ncat|socat)\b.*:{port}\b'''
 
 [[rule]]
 name = "floor:orch-control"

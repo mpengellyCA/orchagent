@@ -1,6 +1,7 @@
 """Managed-session registry, live state, process → session lookup and the master heartbeat."""
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -11,8 +12,16 @@ def _registry_path(cfg):
     return cfg.state_dir / "managed.json"
 
 
+def safe_id(session_id) -> str:
+    """A session id as a file name: Claude Code's are UUIDs. Anything else (../queue/p1, a slash) is refused."""
+    s = str(session_id or "")
+    if not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,127}", s) or ".." in s:
+        raise ValueError(f"bad session id: {s!r}")
+    return s
+
+
 def _live_path(cfg, session_id):
-    return cfg.state_dir / "live" / f"{session_id}.json"
+    return cfg.state_dir / "live" / f"{safe_id(session_id)}.json"
 
 
 def _desktop_meta():
@@ -66,7 +75,7 @@ def managed_entry(cfg, session_id):
     if not session_id:
         return None
     reg = store.read(_registry_path(cfg), [])
-    live = [e for e in reg if e.get("status") not in ("removed", "stopped")]
+    live = [e for e in reg if e.get("status") not in ("removed", "stopped", "retired")]
     for e in live:
         if e.get("sessionId") == session_id:
             return e
@@ -85,6 +94,8 @@ def session_id_from_process():
     """The Claude Code session that owns this process, found by walking up the process tree.
     $ORCH_SESSION_ID overrides it (tests, scripts)."""
     env = os.environ.get("ORCH_SESSION_ID")
+    if env and not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,127}", env):
+        env = None
     if env:
         return env, None
     pid = os.getppid()
