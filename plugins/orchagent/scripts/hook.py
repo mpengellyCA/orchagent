@@ -10,6 +10,7 @@ import json
 import os
 import signal
 import sys
+import time
 from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parent.parent
@@ -19,6 +20,8 @@ _cfg = None
 _state = {"printed": False, "managed": False, "event": ""}
 # Claude Code kills a hook at its timeout (hooks.json) and then runs the tool call unchecked. Stop short of it.
 WATCHDOG = {"PreToolUse": 8.0, "PermissionRequest": 85.0}
+HOLD_WATCHDOG = 85.0  # PreToolUse while the gate waits for a decision, counted from the hook's start
+CLEANUP_SECONDS = 3.0  # what that wait's cleanup gets once the watchdog has answered
 
 
 class HookTimeout(BaseException):
@@ -39,7 +42,11 @@ def _on_alarm(signum, frame):
         # PermissionRequest, which routes it to the master)
         if _state["managed"]:
             out(_unchecked("orchAgent couldn't check this call in time"))
-        os._exit(0)
+        if not _state.get("holding") or _state.get("late"):
+            os._exit(0)
+        # answered; now unwind the hold, so that a decision that just landed is still announced
+        _state["late"] = True
+        signal.setitimer(signal.ITIMER_REAL, CLEANUP_SECONDS)
     raise HookTimeout()  # PermissionRequest: unwind the hold (its cleanup runs); printing nothing shows the dialog
 
 
@@ -54,6 +61,7 @@ def _unchecked(why):
 
 
 def _arm(event):
+    _state["armedAt"] = time.monotonic()
     secs = WATCHDOG.get(event)
     if secs:
         try:
@@ -61,6 +69,12 @@ def _arm(event):
             signal.setitimer(signal.ITIMER_REAL, secs)
         except (ValueError, OSError, AttributeError):
             pass
+
+
+def _arm_hold():
+    """The gate starts waiting for a decision: give it longer than a check gets."""
+    _state["holding"] = True
+    signal.setitimer(signal.ITIMER_REAL, max(1.0, HOLD_WATCHDOG - (time.monotonic() - _state["armedAt"])))
 
 
 def protocol(cfg):
@@ -121,7 +135,7 @@ def main():
     if managed and event == "SessionStart":
         managed = sessions.follow_switch(cfg, managed, sid)
     _state["managed"] = bool(managed)
-    _state["background"] = bool(managed) and managed.get("kind") == "background"
+    _state["background"] = bool(managed) and sessions.unattended(managed)
     if not managed and not cfg.in_workspace(cwd):
         return
     pid = sessions.claude_ancestor_pid() if event in ("SessionStart", "UserPromptSubmit") else None
@@ -167,14 +181,31 @@ def main():
     elif event == "PreToolUse":
         inp = data.get("tool_input") or {}
         hint = inp.get("description") or inp.get("command") or inp.get("file_path") or inp.get("pattern") or ""
+        tool_at = store.now()
+
+        def record():
+            sessions.live_update(cfg, sid, **base, state="busy", tool=f"{data.get('tool_name')}: {str(hint)[:120]}",
+                                 toolAt=tool_at, needs="")
+            sessions.note_tool(cfg, sid, f"{data.get('tool_name')}: {str(hint)[:80]}")
+
+        def on_hold():
+            _arm_hold()
+            record()
+
         if managed:  # the gate first: its answer must not wait behind live-state bookkeeping
             from orchagent import gate
-            res = gate.pre_tool_use(cfg, data)
-            if res:
-                out(res)
-        sessions.live_update(cfg, sid, **base, state="busy", tool=f"{data.get('tool_name')}: {str(hint)[:120]}",
-                             toolAt=store.now(), needs="")
-        sessions.note_tool(cfg, sid, f"{data.get('tool_name')}: {str(hint)[:80]}")
+            res = None
+            try:
+                res = gate.pre_tool_use(cfg, data, on_hold=on_hold)
+                if res:
+                    out(res)
+            finally:
+                # recorded when the hold began. Not again after it: the turn may have ended meanwhile
+                if _state.get("holding") and \
+                        (res or {}).get("hookSpecificOutput", {}).get("permissionDecision") != "allow":
+                    sessions.tool_refused(cfg, sid, tool_at)
+        if not _state.get("holding"):
+            record()
 
     elif event == "PermissionRequest":
         if managed:

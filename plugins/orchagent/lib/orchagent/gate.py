@@ -1,7 +1,8 @@
 """Permission gate for managed sessions (approach C: short hold, then queue).
 
 permission_request() handles the PermissionRequest hook; pre_tool_use() enforces the hard floor in every
-permission mode. Both return the full hook output object, or None for "print nothing" (the normal flow).
+permission mode, and for a session in orchAgent's tmux also holds what the master has to decide, before Claude
+Code raises its prompt. Both return the full hook output object, or None for "print nothing" (the normal flow).
 """
 import os
 import re
@@ -15,11 +16,21 @@ from . import mailbox, policy, queue, review, sessions, store
 
 POLL = 0.5
 PR_BUDGET = 80.0  # seconds: the PermissionRequest hook is killed at 90, and a killed gate can't clean up
+# the PreToolUse hold ends sooner: the call is checked once more after it, inside the hook's 85 s watchdog
+EARLY_BUDGET = 75.0
+# the tools (and mcp__*) and permission modes Claude Code raises prompts for: only these are held in PreToolUse
+EARLY_TOOLS = ("Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch")
+EARLY_MODES = ("acceptEdits", "default", "manual")
 # verdicts that mean "the check didn't finish": PreToolUse must not let these through unchecked
 UNFINISHED = ("judge:too-slow", "judge:error", "judge:too-many-globs", "judge:nul")
 QUEUED = ("orchAgent is reviewing this as request {id} ({rule}). Don't wait. Carry on with other work or try "
           "an alternative approach. You'll get an `[orchAgent]` message when it's decided; then retry the same call.")
-
+QUEUED_OFFLINE = ("orchAgent: this is queued as request {id} ({rule}). The master is offline, so it waits for the "
+                  "master or {user}. Don't wait: carry on with other work. You'll get an `[orchAgent]` message when "
+                  "it's decided; then retry the same call.")
+NOT_DECIDED = ("orchAgent: request {id} was closed or used by another call before this one could use it. Nothing ran. "
+               "If you still need it, retry the same call: it files a new request.")
+STOPPED = "orchAgent: the wait for request {id} was stopped. Nothing ran, and the request stays queued."
 
 FLOOR_QUEUED = ("orchAgent: this needs {user}'s approval: request {id} ({rule}). Don't wait, and don't try to get "
                 "the same effect another way: carry on with other work. You'll get an `[orchAgent]` message when "
@@ -30,7 +41,8 @@ FLOOR_OFFLINE = ("orchAgent: this needs {user}'s approval: request {id} ({rule})
 
 
 class GateKilled(Exception):
-    """Claude Code terminated the gate mid-hold: the human answered the dialog in the session."""
+    """Claude Code terminated the gate mid-hold. In PermissionRequest: the human answered the dialog in the
+    session. In PreToolUse there is no dialog: the turn was interrupted or the session closed."""
 
 
 def queued_message(item, cfg=None):
@@ -144,10 +156,23 @@ def _claim_decision(cfg, sid, entry, fp, accept=None, by=None, call=None):
 
 
 def is_interactive(entry):
-    """Background (`claude --bg`) and headless (`claude -p`) children aren't interactive."""
-    if (entry or {}).get("kind") == "background":
+    """Sessions orchAgent runs itself (background, tmux) and headless (`claude -p`) children aren't interactive."""
+    if sessions.unattended(entry):
         return False
     return not sessions.headless_claude_ancestor()
+
+
+def _in_tmux(entry):
+    """A session in orchAgent's tmux is never left at a prompt: what isn't decided is denied and stays queued."""
+    return entry.get("kind") == "tmux"
+
+
+def _user_present(cfg, sid):
+    """Did the user type in this session a moment ago, in a turn they started? (A turn the master relayed isn't
+    the user at the keyboard.)"""
+    live = sessions.live_get(cfg, sid)
+    last = store.parse_ts(live.get("lastPromptAt"))
+    return bool(last and time.time() - last < cfg.presence_seconds and live.get("turnBy") != "orch")
 
 
 def _context(cfg, event):
@@ -194,14 +219,9 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
         return _pr_out("allow")
 
     # 3. presence: the user is at this session, so judge items get the normal prompt
-    if v.category == "judge":
-        live = sessions.live_get(cfg, sid)
-        last = store.parse_ts(live.get("lastPromptAt"))
-        # only in a turn the user started: a turn the master relayed isn't the user at the keyboard
-        if last and time.time() - last < cfg.presence_seconds and live.get("turnBy") != "orch":
-            sessions.live_update(cfg, sid, needs=f"permission prompt shown to the user: {tool}",
-                                 needsAt=store.now())
-            return None
+    if v.category == "judge" and _user_present(cfg, sid):
+        sessions.live_update(cfg, sid, needs=f"permission prompt shown to the user: {tool}", needsAt=store.now())
+        return None
 
     # 4. queue it (one open item per fingerprint)
     item = queue.find_open(cfg, sid, fp, sessions.lineage(entry))
@@ -216,6 +236,8 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
             item = queue.escalate(cfg, item["id"], f"floor: {v.rule}")
         if sessions.master_alive(cfg):
             return _pr_out("deny", queued_message(item, cfg))
+        if _in_tmux(entry):
+            return _pr_out("deny", FLOOR_OFFLINE.format(user=cfg.user_name, id=item["id"], rule=v.rule))
         queue.mark_prompted(cfg, item["id"])
         return None
 
@@ -231,8 +253,11 @@ def _on_term(cfg, item_id):
     return handler
 
 
-def _hold(cfg, item, entry, clock, sleep, judge, interactive, started=None):
-    queue._update(cfg, item["id"], lambda it: it.__setitem__("gatePid", os.getpid()))
+def _hold(cfg, item, entry, clock, sleep, judge, interactive, started=None, settle=None):
+    """Wait for the item's decision and return the hook's answer. PreToolUse passes `settle`, which turns a
+    decided item into (its output, whether the decision was used)."""
+    early = settle is not None
+    queue._update(cfg, item["id"], lambda it: it.update(gatePid=os.getpid(), gateEarly=early))
     old = {}
     for sig in (signal.SIGTERM, signal.SIGHUP):
         try:
@@ -242,22 +267,27 @@ def _hold(cfg, item, entry, clock, sleep, judge, interactive, started=None):
     track = {"delivered": False, "killed": False}
     try:
         return _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track,
-                          clock() if started is None else started)
+                          clock() if started is None else started, settle)
     except GateKilled:
         track["killed"] = True
         for sig in old:
             signal.signal(sig, signal.SIG_IGN)
+        if early:  # nobody answered it: it stays open, and a decision that did land is announced below
+            return _ptu_out("deny", STOPPED.format(id=item["id"]))
         queue.mark_answered_locally(cfg, item["id"])
         raise SystemExit(0)
     finally:
         for sig, h in old.items():
-            signal.signal(sig, h)
+            signal.signal(sig, signal.SIG_IGN if early else h)  # a second signal must not cut the notice short
         try:
-            queue._update(cfg, item["id"], lambda it: it.pop("gatePid", None))
+            queue._update(cfg, item["id"], lambda it: (it.pop("gatePid", None), it.pop("gateEarly", None)))
         except KeyError:
             pass
-        if not track["killed"] and not track["delivered"]:
+        if not track["delivered"] and (early or not track["killed"]):
             _notify_late_decision(cfg, item["id"])
+        if early:
+            for sig, h in old.items():
+                signal.signal(sig, h)
 
 
 def _notify_late_decision(cfg, item_id):
@@ -273,30 +303,53 @@ def _notify_late_decision(cfg, item_id):
         pass
 
 
-def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, started):
+def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, started, settle):
     if interactive is None:
         interactive = is_interactive(entry)
     hold = cfg.interactive_hold_seconds if interactive else cfg.hold_seconds
-    deadline = min(clock() + hold, started + PR_BUDGET - 10)
+    budget = EARLY_BUDGET if settle else PR_BUDGET
+    deadline = min(clock() + hold, started + budget - 10)
+    tmux = _in_tmux(entry)
+
+    def deny(text):
+        return _ptu_out("deny", text) if settle else _pr_out("deny", text)
+
+    def decided(cur):
+        if settle:
+            res, track["delivered"] = settle(cur)
+            return res
+        track["delivered"] = True
+        if tmux:
+            if not queue.claim(cfg, cur["id"]):  # a parallel identical call used it
+                return deny(NOT_DECIDED.format(id=cur["id"]))
+            return _decision_out(cfg, queue.get(cfg, cur["id"]) or cur, claimed=True)
+        return _decision_out(cfg, cur)
+
     alive = sessions.master_alive(cfg)
     while alive and clock() < deadline:
         sleep(POLL)
         cur = queue.get(cfg, item["id"]) or item
         if cur.get("status") == "decided":
-            track["delivered"] = True
-            return _decision_out(cfg, cur)
+            return decided(cur)
         if cur.get("status") in queue.CLOSED_LOCALLY:
-            return None
+            return deny(NOT_DECIDED.format(id=cur["id"])) if tmux else None
         alive = sessions.master_alive(cfg)
 
     cur = queue.get(cfg, item["id"]) or item
     if cur.get("status") == "decided":
-        track["delivered"] = True
-        return _decision_out(cfg, cur)
+        return decided(cur)
 
-    # 6. master offline: the judge, then the human prompt
+    # 6. master offline: the judge, then the human prompt (for a tmux session: denied, and it stays queued)
     if not alive:
-        left = started + PR_BUDGET - clock()
+        left = started + budget - clock()
+        if tmux:
+            # not what the master passed on to the user, and not a second time (see _ask_judge)
+            if left >= 8 and cur.get("rule") != review.RULE and cur.get("status") == "pending" and \
+                    not cur.get("judged"):
+                cur = _ask_judge(cfg, cur, judge, min(40, left - 5))
+                if cur.get("status") == "decided":
+                    return decided(cur)
+            return deny(QUEUED_OFFLINE.format(user=cfg.user_name, id=cur["id"], rule=cur.get("rule")))
         if left < 8 or cur.get("rule") == review.RULE:
             # no time for the judge before the hook is killed (or changed code: not for a one-line judge)
             queue.mark_prompted(cfg, cur["id"])
@@ -309,7 +362,20 @@ def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, starte
         return None
 
     # 7. master live but undecided: queue and carry on
-    return _pr_out("deny", queued_message(cur, cfg))
+    return deny(queued_message(cur, cfg))
+
+
+def _ask_judge(cfg, item, judge, timeout):
+    """The item after the offline judge has seen it. It is asked once per item: a session that keeps retrying must
+    not get a new chance of a yes each time."""
+    if judge(cfg, item, timeout=timeout) == "allow":
+        try:
+            return queue.decide(cfg, item["id"], "allow", "once", "judge", "offline judge: routine", only_open=True)
+        except ValueError:
+            pass  # decided or closed while the judge ran: that stands
+    else:
+        queue._update(cfg, item["id"], lambda it: it.__setitem__("judged", True))
+    return queue.get(cfg, item["id"]) or item
 
 
 SCANNER = Path(__file__).resolve().parents[2] / "server" / "scanner.py"
@@ -357,8 +423,18 @@ def _inbox_read_only(cfg, tool, inp, cwd):
     return None
 
 
-def pre_tool_use(cfg, event):
-    """Hard floor in every permission mode: floor calls without a decision are queued and denied."""
+def _ptu_decision(item):
+    """PreToolUse output for a decision this call has claimed."""
+    d = item["decision"]
+    if d["behavior"] == "allow":
+        return _ptu_out("allow", f"orchAgent: request {item['id']} approved by {d.get('by')}")
+    return _ptu_out("deny", f"orchAgent: request {item['id']} was denied: {d.get('reason') or ''}")
+
+
+def pre_tool_use(cfg, event, *, clock=time.monotonic, sleep=time.sleep, judge=judge_mod.run, on_hold=None):
+    """Hard floor in every permission mode: floor calls without a decision are queued and denied. For a session in
+    orchAgent's tmux, a call for the master is held here too; `on_hold` is called when that wait starts."""
+    started = clock()
     ctx = _context(cfg, event)
     if not ctx:
         return None
@@ -370,6 +446,50 @@ def pre_tool_use(cfg, event):
         review.note(cfg, sid, entry, cwd, tool, inp)
     except Exception:
         pass  # bookkeeping: a later check takes its own baseline
+    v, res = _checked(cfg, event, ctx)
+    if res or v.category != "judge" or not _in_tmux(entry) or event.get("permission_mode") not in EARLY_MODES or \
+            not (tool in EARLY_TOOLS or tool.startswith("mcp__")):
+        return res
+    return _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started)
+
+
+def _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started):
+    """A `judge` call that passed the checks: use its decision, or queue it and hold."""
+    sid, entry, cwd, tool, inp, project = ctx
+    fp = queue.fingerprint(tool, inp)
+
+    def use():
+        hit = _claim_decision(cfg, sid, entry, fp, by="pre_tool_use", call=event.get("tool_use_id"))
+        return _ptu_decision(queue.get(cfg, hit["id"]) or hit) if hit else None
+
+    def settle(cur):
+        # the wait was long enough for the branch, a link or the code to change: an approval of this call doesn't
+        # cover what the checks would stop now
+        now, res = _checked(cfg, event, ctx)
+        if now.category == "deny":
+            res = _ptu_out("deny", f"orchAgent policy never allows this ({now.rule}). Find another way.")
+        if res:
+            return res, False
+        res = use()
+        return res or _ptu_out("deny", NOT_DECIDED.format(id=cur["id"])), bool(res)
+
+    res = use()
+    if res:
+        return res
+    if _user_present(cfg, sid):
+        return None  # the normal prompt, if Claude Code's own rules call for one
+    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry)) or \
+        queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=_branch(cwd),
+                     fingerprint=fp, category=v.category, rule=v.rule)
+    if on_hold:
+        on_hold()
+    return _hold(cfg, item, entry, clock, sleep, judge, None, started, settle)
+
+
+def _checked(cfg, event, ctx):
+    """The policy's verdict on a call and, when it may not simply go on, the hook output: the floor, checks that
+    didn't finish, and runs of changed code."""
+    sid, entry, cwd, tool, inp, project = ctx
     branch = _branch(cwd) if tool == "Bash" else None
     v = policy.evaluate(cfg, project, tool, inp, cwd, branch)
     fp = queue.fingerprint(tool, inp)
@@ -377,27 +497,25 @@ def pre_tool_use(cfg, event):
         # the floor check didn't finish: never let it through unchecked. Claude Code answers a PreToolUse ask
         # with its own dialog (no PermissionRequest follows), which only helps where someone sits at it
         if is_interactive(entry):
-            return _ptu_out("ask", f"orchAgent couldn't check this call ({v.rule})")
-        return _ptu_out("deny", UNCHECKED_BG.format(why=v.rule))
+            return v, _ptu_out("ask", f"orchAgent couldn't check this call ({v.rule})")
+        return v, _ptu_out("deny", UNCHECKED_BG.format(why=v.rule))
     if review.runs_code(v):
         rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch)
         if not rv:
             if review.runner_only(v):
                 review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
-            return None
+            return v, None
         review.forget_run(cfg, sid)  # an earlier clean check must not stand in for this one
         # only an approval of exactly this code (the files may have changed after it was given)
         hit = _claim_decision(cfg, sid, entry, fp,
                               accept=lambda h: h.get("rule") == review.RULE and review.covers(h, rv),
                               by="pre_tool_use", call=event.get("tool_use_id"))
         if hit:
-            d = hit["decision"]
-            if d["behavior"] == "allow":
+            if hit["decision"]["behavior"] == "allow":
                 review.accept(cfg, hit)
                 if review.runner_only(policy.Verdict("allow", v.rule, v.allows)):
                     review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
-                return _ptu_out("allow", f"orchAgent: request {hit['id']} approved by {d.get('by')}")
-            return _ptu_out("deny", f"orchAgent: request {hit['id']} was denied: {d.get('reason') or ''}")
+            return v, _ptu_decision(hit)
         # queued here, as a floor request is: Claude Code answers a PreToolUse ask with its own dialog and no
         # PermissionRequest (seen in auto mode, 2026-12-21), so asking would leave a background session
         # waiting on a prompt nobody sees and the master never told
@@ -409,24 +527,21 @@ def pre_tool_use(cfg, event):
         item = item or queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd,
                                     branch=branch, fingerprint=fp, category="judge", rule=review.RULE, **extra)
         if sessions.master_alive(cfg):
-            return _ptu_out("deny", queued_message(item, cfg))
+            return v, _ptu_out("deny", queued_message(item, cfg))
         if is_interactive(entry):
             queue.mark_prompted(cfg, item["id"], "master offline: asked in the session")
-            return _ptu_out("ask", f"orchAgent: this runs code the session changed that needs review "
-                                   f"({review.summary(rv)})")
-        return _ptu_out("deny", REVIEW_OFFLINE.format(summary=review.summary(rv), id=item["id"],
-                                                      user=cfg.user_name))
+            return v, _ptu_out("ask", f"orchAgent: this runs code the session changed that needs review "
+                                      f"({review.summary(rv)})")
+        return v, _ptu_out("deny", REVIEW_OFFLINE.format(summary=review.summary(rv), id=item["id"],
+                                                         user=cfg.user_name))
     if v.category != "floor":
-        return None
+        return v, None
     # only an approval given for a floor request unlocks a floor call: not a master/judge approval, and not a
     # user's approval of the same command when it wasn't a floor (the branch or a symlink changed since)
     hit = _claim_decision(cfg, sid, entry, fp, accept=lambda h: h.get("category") == "floor",
                           by="pre_tool_use", call=event.get("tool_use_id"))
     if hit:
-        d = hit["decision"]
-        if d["behavior"] == "allow":
-            return _ptu_out("allow", f"orchAgent: request {hit['id']} approved by {d.get('by')}")
-        return _ptu_out("deny", f"orchAgent: request {hit['id']} was denied: {d.get('reason') or ''}")
+        return v, _ptu_decision(hit)
     item = queue.find_open(cfg, sid, fp, sessions.lineage(entry))
     if not item:
         item = queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, fingerprint=fp,
@@ -434,12 +549,12 @@ def pre_tool_use(cfg, event):
     if item.get("status") != "escalated":
         item = queue.escalate(cfg, item["id"], f"floor: {v.rule}")
     if sessions.master_alive(cfg):
-        return _ptu_out("deny", queued_message(item, cfg))
+        return v, _ptu_out("deny", queued_message(item, cfg))
     if is_interactive(entry):
         # nobody to route it to: the floor holds by asking the human in this session
         queue.mark_prompted(cfg, item["id"], "master offline: asked in the session")
-        return _ptu_out("ask", f"orchAgent: {v.rule} needs {cfg.user_name}'s approval (master offline)")
-    return _ptu_out("deny", FLOOR_OFFLINE.format(user=cfg.user_name, id=item["id"], rule=v.rule))
+        return v, _ptu_out("ask", f"orchAgent: {v.rule} needs {cfg.user_name}'s approval (master offline)")
+    return v, _ptu_out("deny", FLOOR_OFFLINE.format(user=cfg.user_name, id=item["id"], rule=v.rule))
 
 
 def _safe(fn, cfg, event, **kw):

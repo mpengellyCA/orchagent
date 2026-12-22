@@ -352,6 +352,13 @@ def note_tool(cfg, session_id, call, keep=10):
         d["recentTools"] = ((d.get("recentTools") or []) + [call])[-keep:]
 
 
+def tool_refused(cfg, session_id, tool_at):
+    """The call recorded at `tool_at` won't run: it is no longer the current tool, unless another took its place."""
+    with store.locked(_live_path(cfg, session_id), {}) as d:
+        if d.get("toolAt") == tool_at:
+            d.update(tool="", updatedAt=store.now())
+
+
 def set_expect(cfg, session_id, what, by_epoch, now=None):
     """The master's expectation for a session ("phase 5 committed" by a time). When it falls due without a
     done report, the watcher sends a CHECKIN."""

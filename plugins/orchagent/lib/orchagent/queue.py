@@ -120,7 +120,8 @@ def update_open(cfg, item_id, fields) -> bool:
     return bool(done)
 
 
-def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
+def decide(cfg, item_id, behavior, scope, by, reason, only_open=False) -> dict:
+    """Record a decision. only_open=True refuses an item that already has one, instead of replacing it."""
     if behavior not in ("allow", "deny"):
         raise ValueError("behavior must be allow or deny")
     if scope not in ("once", "session"):
@@ -133,6 +134,8 @@ def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
             raise ValueError(f"{item_id} is a question, not a permission request: answer it with `orch answer`")
         if item.get("status") in CLOSED_LOCALLY:
             raise ValueError(f"{item_id} was already answered in the session ({item['status']}); nothing to decide")
+        if only_open and item.get("status") not in OPEN:
+            raise ValueError(f"{item_id} was already decided")
         if scope == "session" and item.get("rule") == "judge:unreviewed-code":
             raise ValueError(f"{item_id} approves changed code as it is now: it can only be approved once (the "
                              "next change is checked again)")
@@ -310,14 +313,19 @@ def mark_answered_locally(cfg, item_id, why="the user answered the permission di
 
 
 def sweep_dead_gates(cfg, session_id=None) -> list:
-    """Open permission items whose holding gate process died (killed by a local answer) → answered_locally."""
+    """Open permission items whose holding gate process died (killed by a local answer) → answered_locally. One
+    held in PreToolUse had no dialog to answer: it stays open, without its gate."""
     out = []
     for it in list_items(cfg, "open"):
         if it.get("type") != "permission" or not it.get("gatePid"):
             continue
         if session_id and it.get("sessionId") != session_id:
             continue
-        if not pid_alive(it["gatePid"]) and mark_answered_locally(cfg, it["id"]):
+        if pid_alive(it["gatePid"]):
+            continue
+        if it.get("gateEarly"):
+            _update(cfg, it["id"], lambda item, pid=it["gatePid"]: item.get("gatePid") == pid and item.pop("gatePid"))
+        elif mark_answered_locally(cfg, it["id"]):
             out.append(it["id"])
     return out
 
