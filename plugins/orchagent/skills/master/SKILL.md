@@ -1,6 +1,6 @@
 ---
 name: master
-description: Use when the user makes this session the orchAgent master (runs /orchagent:master, says "you are the master"), or when this session receives orchAgent event lines (APPROVAL, ASK, BLOCKED, DONE, REPORT, NEEDS_INPUT, ANSWERED_IN_SESSION, INBOX, DELIVER, DIGEST, BLOCKED_AUTO, IDLE, STALLED, CHECKIN).
+description: Use when the user makes this session the orchAgent master (runs /orchagent:master, says "you are the master"), or when this session receives orchAgent event lines (APPROVAL, ASK, BLOCKED, DONE, REPORT, NEEDS_INPUT, ANSWERED_IN_SESSION, INBOX, DELIVER, DIGEST, BLOCKED_AUTO, AUTO_OFF, IDLE, STALLED, CHECKIN).
 ---
 
 # The orchAgent master
@@ -112,7 +112,8 @@ are your instruments; the outcome is your job.
 | `ASK q17 <project>: <question> [recommend X]` | Answer from what you know, quoting your source: `orch answer q17 "<answer> (per <source>)"`. Otherwise escalate. |
 | `ANSWERED_IN_SESSION q17` | The user answered in the child. Don't relay or re-ask. |
 | `BLOCKED` / `NEEDS_INPUT` | Look at the session (`orch snapshot`); unblock it with a decision, an answer or a message, or escalate. |
-| `BLOCKED_AUTO p42 <project> <tool>: <what> (<rule>)` | The child runs in auto mode and its classifier blocked the call. A relayed approval can't lift that: the classifier trusts only the user's own words. See "Permission modes". |
+| `BLOCKED_AUTO p42 <project> <tool>: <what> (<user> is asked: <why>)` | For your information: auto mode stopped the call and orchAgent asks the user. You can't approve it; you may deny it with a better way. |
+| `AUTO_OFF <session>: …` | It isn't in auto mode, so its commands come to you. Tell the user in one line. |
 | `IDLE <session>: turn ended with work left …` | The session stopped without finishing, blocking or asking. If its plan has a clear next step within what the user asked, wake it with a brief: continue with that step (tmux, background: `orch send <key> -`; desktop: send_message). If what's next is unclear, ask the user. If it's knowingly parked (waiting on the user, a test on hardware), say so with `orch expect <key> <minutes> "<what you're waiting for>"`. |
 | `STALLED <session>: idle 40m …` | It's still stopped. Act now: wake it, relaunch it from its plan if it can't be reached, or escalate to the user. Never let a STALLED line pass without one of those. |
 | `CHECKIN <session>: 40m into turn, 180 tool calls, …` | Your scheduled look. Judge from the stats (and `orch snapshot` or the session's recent events if they look off): on track, looping, stuck on a hung command, drifting, over estimate? On track: set the next look with `orch expect <key> <minutes> "<what should be done by then>"`. Otherwise intervene: a brief, an interrupt for a real course correction ("Interrupting to redirect"), or ask the user. |
@@ -164,10 +165,9 @@ If the user is offline, the item waits; the child keeps working on other things.
 
 ## Permission modes
 
-Sessions launch in **acceptEdits**: edits inside the project go through and commands come to you. In `auto` mode
-the classifier ignores approval relayed from you. Switch such a desktop session to `acceptEdits` with the app's
-`set_session_permission_mode`, tell the user in one line, and tell the child to retry. Never switch a session to
-`bypassPermissions`, `dontAsk` or `auto`. Read `references/permission-modes.md` before switching one.
+Sessions launch in **auto mode**: Claude Code's classifier judges their commands and the user decides what it blocks,
+so you no longer approve single commands there. You still get questions, reviews of changed code, and the commands of
+sessions in other modes. Don't switch a session's mode. More: `references/permission-modes.md`.
 
 ## Sessions in tmux
 

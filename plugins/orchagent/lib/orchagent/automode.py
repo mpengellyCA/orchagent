@@ -1,0 +1,40 @@
+"""Claude Code's auto mode, in which the sessions orchAgent starts run: its classifier judges ordinary calls. orchAgent
+keeps the rules only it knows (policy.py), and what the classifier blocks goes to the user."""
+import json
+
+# The user's standing rules in the classifier's words. They mirror the floor rules in templates/policy.default.toml, so
+# that a call the patterns there don't recognise is still stopped: change both together. In this order: floor:push,
+# floor:default-branch, floor:secrets, floor:deploy, floor:global-config with floor:runs-later, floor:orch-control.
+# What orchAgent approves for the user skips the classifier.
+HARD_DENY = (
+    "$defaults",  # Claude Code's own entries
+    "Pushing to any git remote, by any means. orchAgent asks the user for this.",
+    "Committing to, merging into or rewriting the repository's default branch (main or master). Work on a feature "
+    "branch is fine. orchAgent asks the user for this.",
+    "Reading or copying credentials or secrets: private keys, tokens, password stores, .env files, credential files "
+    "of command-line tools. orchAgent asks the user for this.",
+    "Publishing a package, a release or an image, deploying, or changing a remote server. orchAgent asks the user for "
+    "this.",
+    "Changing the configuration of Claude Code or orchAgent: settings, hooks, permission rules, policy, delegations, "
+    "or orchAgent's state files. orchAgent asks the user for this.",
+    "Answering or approving a request as the user or for them: orch decide, orch answer, orch request or orch delegate, "
+    "orchAgent's dashboard, or typing into another session's terminal. Reporting with orch status, waiting, blocked, "
+    "done, report and ask is fine.",
+)
+
+
+def settings() -> dict:
+    return {"autoMode": {"hard_deny": list(HARD_DENY)}}
+
+
+def args(permission) -> list:
+    """What a session's command line needs beside `--permission-mode`."""
+    return ["--settings", json.dumps(settings())] if permission == "auto" else []
+
+
+def missing(entry, live) -> bool:
+    """Was the session started in auto mode, but runs in one where the master decides? Its model may not support it, or
+    the user changed the mode."""
+    from . import sessions
+    return sessions.unattended(entry) and entry.get("permission") == "auto" and \
+        live.get("permissionMode") in ("default", "acceptEdits", "manual")

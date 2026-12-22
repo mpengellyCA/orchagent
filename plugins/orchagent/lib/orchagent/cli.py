@@ -140,10 +140,12 @@ def cmd_join(cfg, a):
     print(f"orchAgent: session {sid[:8]} is now managed as '{name}'. Messages from {cfg.user_name} and the "
           f"master arrive at turn boundaries.\nTitle hint: rename this session to \"{title}\"")
     mode = sessions.live_get(cfg, sid).get("permissionMode")
-    if mode in ("auto", "bypassPermissions", "dontAsk"):
-        print(f"Permission mode: {mode}. The master can't approve prompts in this mode (auto's classifier "
-              f"ignores relayed approval). Tell {cfg.user_name} in one line; the master will switch it to "
-              f"acceptEdits.")
+    if mode == "auto":
+        print(f"Permission mode: auto. What auto mode blocks goes to {cfg.user_name}, not to the master. When it is "
+              "approved, retry the same call.")
+    elif mode in ("bypassPermissions", "dontAsk"):
+        print(f"Permission mode: {mode}. Claude Code raises no prompts in this mode, so the master can't approve any. "
+              f"Tell {cfg.user_name} in one line.")
 
 
 def cmd_leave(cfg, a):
@@ -230,6 +232,8 @@ def cmd_pending(cfg, a):
             what += f" (cut; full text: {cfg.state_dir / 'queue' / it['id']}.json)"
         print(f"{it['id']:<6} {it['status']:<9} {_age(it.get('createdAt')):>4}  {one_line(it.get('project') or '-')}  "
               f"[{one_line(it.get('rule') or it.get('type'))}]  {what}")
+        if it.get("category") == "auto":
+            print(f"         {shortened((it.get('escalation') or {}).get('why') or '', 400, prose=True)}")
         for r in it.get("review") or []:  # what the changed-code scan flagged, for the master to read
             where = f"{r.get('file')}:{r['line']}" if r.get("line") else r.get("file")
             text = (r.get("text") or "") + ("…" if r.get("length") else "")  # `length`: only its beginning was kept
@@ -394,7 +398,7 @@ def cmd_launch(cfg, a):
     from . import launcher
     try:
         e = launcher.launch(cfg, a.project, " ".join(a.task), name=a.name,
-                            permission=a.permission or launcher.DEFAULT_PERMISSION, model=a.model, rc=a.rc)
+                            permission=a.permission, model=a.model, rc=a.rc)
     except launcher.NotTrusted as ex:
         print(str(ex), file=sys.stderr)
         return 3
@@ -499,6 +503,7 @@ def cmd_setup(a):
             vals.update({k: v for k, v in (raw.get("gate") or {}).items() if k in config.GATE})
             vals.update({k: v for k, v in (raw.get("notify") or {}).items() if k in config.NOTIFY})
             vals.update({k: v for k, v in (raw.get("terminal") or {}).items() if k in config.TERMINAL})
+            vals.update({k: v for k, v in (raw.get("sessions") or {}).items() if k in config.SESSIONS})
         except Exception:
             pass
     old_state = config._p(vals["state_dir"]) if vals.get("state_dir") else None
@@ -604,7 +609,8 @@ def parser():
     s.add_argument("project")
     s.add_argument("task", nargs="+")
     s.add_argument("--name")
-    s.add_argument("--permission", default=None, help="permission mode (default: acceptEdits)")
+    s.add_argument("--permission", default=None,
+                   help="permission mode (default: the config's [sessions] permission, auto)")
     s.add_argument("--model")
     s.add_argument("--rc", action="store_true", default=None, help="turn on Remote Control (default: the "
                    "config's remote_control)")

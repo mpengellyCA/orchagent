@@ -13,7 +13,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import launcher, mailbox, queue, sessions, store, tmuxctl
+from . import automode, launcher, mailbox, queue, sessions, store, tmuxctl
 
 log = logging.getLogger(__name__)
 BUSY = ("busy", "needs_input")
@@ -45,7 +45,8 @@ def _start(cfg, e, cwd, args):
     claude = shutil.which(launcher._claude(cfg))
     if not claude:
         raise RuntimeError(f"{launcher._claude(cfg)} not found on PATH")
-    argv = [claude, "-n", e["name"], "--permission-mode", e.get("permission") or "default"]
+    argv = [claude, "-n", e["name"], "--permission-mode", e.get("permission") or "default",
+            *automode.args(e.get("permission"))]
     if e.get("rc"):
         argv += ["--remote-control", e["name"]]
     if e.get("model"):

@@ -1,0 +1,618 @@
+"""Managed sessions in Claude Code's auto mode: its classifier judges ordinary calls, what it blocks goes to the user,
+and orchAgent's own rules (floor, deny, changed code) never depend on it."""
+import json
+import os
+import subprocess
+import sys
+import threading
+import unittest
+from unittest import mock
+
+from tests.helpers import TempConfig
+from tests.test_cli import run_cli
+from tests.test_early_gate import HOOK, EarlyGateBase, judge_says
+from tests.test_gate import FakeTime
+from tests import test_attention, test_tmux_sessions
+from orchagent import automode, cli, config, events, gate, launcher, policy, queue, relay, review, sessions, store
+
+JUDGE, ALLOW, FLOOR, DENY = "touch x", "ls", "git push", "rm -rf /"
+REASON = "it changes a device"
+
+
+class AutoBase(EarlyGateBase):
+    def event(self, cmd=JUDGE, tool="Bash", mode="auto", **kw):
+        return super().event(cmd, tool, mode, **kw)
+
+    def block(self, ev=None, reason=REASON):
+        """The classifier blocks a call, after PreToolUse left it to it."""
+        gate.permission_denied(self.cfg, {**(ev or self.event()), "reason": reason})
+
+    def switch(self, new="s2"):
+        """What /clear does: the same managed session under a new id."""
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["previousIds"], reg[0]["sessionId"] = [reg[0]["sessionId"]], new
+
+    def categories(self):
+        return [(i["category"], i["status"]) for i in self.items()]
+
+
+class VerdictTest(AutoBase):
+    """Each verdict in each mode, for a call nobody has decided."""
+
+    def outcome(self, cmd, mode):
+        out = self.pre(self.event(cmd, mode=mode))
+        return self.verdict(out)[0] if out else None
+
+    def test_auto(self):
+        for cmd, outcome, items in ((ALLOW, None, []), (JUDGE, None, []), (DENY, "deny", []),
+                                    (FLOOR, "deny", [("floor", "escalated")])):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.outcome(cmd, "auto"), outcome)
+                self.assertEqual(self.categories(), items)
+
+    def test_other_modes_ask_the_master(self):
+        for mode in ("acceptEdits", "default"):
+            with self.subTest(mode=mode):
+                self.assertIsNone(self.outcome(ALLOW, mode))
+                self.assertEqual(self.outcome(DENY, mode), "deny")
+                self.assertEqual(self.outcome(JUDGE, mode), "deny")
+                self.assertEqual(self.outcome(FLOOR, mode), "deny")
+                self.assertEqual({i["category"] for i in self.items()}, {"judge", "floor"})
+
+    def test_unfinished_check_is_not_left_to_the_classifier(self):
+        for rule in gate.UNFINISHED:
+            with self.subTest(rule=rule), \
+                    mock.patch.object(policy, "evaluate", return_value=policy.Verdict("judge", rule)):
+                self.assertEqual(self.outcome(JUDGE, "auto"), "deny")
+
+    def test_a_masters_approval_is_no_way_past_the_classifier(self):
+        self.pre(self.event(mode="acceptEdits"))
+        self.decide()  # the master, for the mode it was in
+        self.assertIsNone(self.outcome(JUDGE, "auto"))
+        self.assertFalse(self.items()[0].get("consumed"))
+
+    def test_a_denial_counts_whoever_gave_it(self):
+        self.pre(self.event(mode="acceptEdits"))
+        self.decide("deny", reason="use make")
+        self.assertIn("use make", self.verdict(self.pre())[1])
+
+
+class JoinedVerdictTest(VerdictTest):
+    """A session the user started, in a terminal or the desktop app."""
+    kind = "joined"
+
+    def test_other_modes_ask_the_master(self):
+        self.assertIsNone(self.outcome(JUDGE, "acceptEdits"))  # PermissionRequest asks
+
+    def test_unfinished_check_is_not_left_to_the_classifier(self):
+        with mock.patch.object(policy, "evaluate", return_value=policy.Verdict("judge", gate.UNFINISHED[0])):
+            self.assertEqual(self.outcome(JUDGE, "auto"), "ask")
+
+    def test_a_masters_approval_is_no_way_past_the_classifier(self):
+        self.pr(self.event(mode="acceptEdits"))
+        self.decide()
+        self.assertIsNone(self.outcome(JUDGE, "auto"))
+
+    def test_a_denial_counts_whoever_gave_it(self):
+        self.pr(self.event(mode="acceptEdits"))
+        self.decide("deny", reason="use make")
+        self.assertIn("use make", self.verdict(self.pre())[1])
+
+
+class BackgroundVerdictTest(JoinedVerdictTest):
+    kind = "background"
+
+    def test_unfinished_check_is_not_left_to_the_classifier(self):
+        VerdictTest.test_unfinished_check_is_not_left_to_the_classifier(self)
+
+
+class BlockedTest(AutoBase):
+    def test_a_block_is_one_item_for_the_user(self):
+        self.assertIsNone(self.pre())
+        self.block()
+        self.block(self.event(description="again", timeout=5))
+        self.block({**self.event(), "tool_input": {"command": JUDGE, "description": "third"}})
+        item, = self.items()
+        self.assertEqual((item["category"], item["status"], item["tool"]), ("auto", "escalated", "Bash"))
+        self.assertEqual(item["escalation"]["by"], "auto")
+        self.assertIn(REASON, item["escalation"]["why"])
+        self.assertEqual(item["cwd"], str(self.repo))
+
+    def test_parallel_blocks_are_one_item(self):
+        ts = [threading.Thread(target=self.block) for _ in range(8)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(len(self.items()), 1)
+
+    def test_the_users_approval_is_used_once(self):
+        self.block()
+        self.decide(by="user")
+        self.assertEqual(self.notices, [f"[orchAgent] {self.items()[0]['id']} approved (once): retry it"])
+        self.assertIsNone(self.pre(self.event("touch y")))  # another call
+        self.assertEqual(self.verdict(self.pre())[0], "allow")
+        self.assertTrue(self.items()[0]["consumed"])
+        self.assertIsNone(self.pre())
+        self.block()
+        self.assertEqual(len(self.items()), 2)  # a new request
+
+    def test_a_block_that_comes_after_the_approval_adds_nothing(self):
+        self.block()
+        self.decide(by="user")
+        self.block()  # a parallel call
+        self.assertEqual(len(self.items()), 1)
+
+    def test_a_call_that_policy_allows(self):
+        self.block(self.event(ALLOW))
+        self.decide(by="user")
+        self.assertEqual(self.verdict(self.pre(self.event(ALLOW)))[0], "allow")
+
+    def test_only_the_user_can_approve(self):
+        self.block()
+        p = self.items()[0]["id"]
+        for by in ("master", "judge"):
+            with self.subTest(by=by), self.assertRaisesRegex(ValueError, "only the user|judge only decides"):
+                queue.decide(self.cfg, p, "allow", "once", by, "fine")
+        with self.assertRaisesRegex(ValueError, "once"):
+            queue.decide(self.cfg, p, "allow", "session", "user", "fine")
+        code, _, err = run_cli("decide", p, "allow", "routine", sid=None)
+        self.assertEqual(code, 1)
+        self.assertIn("only the user can approve it", err)
+        self.assertEqual(self.items()[0]["status"], "escalated")
+        self.assertIsNone(self.pre())
+
+    def test_the_master_may_deny_with_advice(self):
+        self.block()
+        self.decide("deny", reason="write to build/ instead")
+        self.assertIn("write to build/ instead", self.notices[0])
+        self.assertIn("write to build/ instead", self.verdict(self.pre())[1])
+
+    def test_the_reason_survives_an_escalation(self):
+        self.block()
+        queue.escalate(self.cfg, self.items()[0]["id"], "looks fine to me", by="master")
+        why = self.items()[0]["escalation"]["why"]
+        self.assertTrue("looks fine to me" in why and REASON in why, why)
+
+    def test_a_delegation_does_not_cover_it(self):
+        policy.add_delegation(self.cfg, "demo-app", "push yourself", allow_floor=["push"])
+        self.assertIsNone(self.pre(self.event(FLOOR)))  # not a floor call here: the classifier's
+        self.block(self.event(FLOOR))
+        with self.assertRaisesRegex(ValueError, "only the user"):
+            self.decide()
+
+    def test_clear_between_block_and_approval(self):
+        self.block()
+        self.switch()
+        ev = self.event(session_id="s2")
+        self.block(ev)
+        self.assertEqual(len(self.items()), 1)
+        self.decide(by="user")
+        self.assertEqual(self.verdict(self.pre(ev))[0], "allow")
+        self.assertIsNone(self.pre(ev))
+
+    def test_an_mcp_tool(self):
+        ev = self.event(tool="mcp__mail__send", tool_input={"to": "bob", "text": "hi"})
+        self.assertIsNone(self.pre(ev))
+        self.block(ev)
+        self.decide(by="user")
+        self.assertIsNone(self.pre({**ev, "tool_input": {"to": "eve", "text": "hi"}}))
+        self.assertEqual(self.verdict(self.pre(ev))[0], "allow")
+
+    def test_a_tool_that_no_other_mode_asks_about(self):
+        ev = self.event(tool="Skill", tool_input={"skill": "x"})
+        self.block(ev)
+        self.decide(by="user")
+        self.assertEqual(self.verdict(self.pre(ev))[0], "allow")
+
+    def test_another_session_cannot_use_it(self):
+        sessions.register(self.cfg, "s9", "other", str(self.repo), self.kind)
+        self.block()
+        self.decide(by="user")
+        self.assertIsNone(self.pre(self.event(session_id="s9")))
+
+    def test_the_item_closes_when_a_later_try_ran(self):
+        self.block()
+        self.assertEqual(self.hook("PostToolUse", self.event()), "")
+        self.assertEqual(self.items()[0]["status"], "answered_locally")
+
+    def hook(self, name, payload):
+        e = dict(os.environ, ORCH_CONFIG=str(self.t.path), ORCH_HEADLESS="0")
+        r = subprocess.run([sys.executable, str(HOOK), name], input=json.dumps(payload), capture_output=True, text=True,
+                           env=e, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_through_the_hook(self):
+        ev = self.event()
+        self.assertEqual(self.hook("PreToolUse", ev), "")
+        self.assertEqual(self.hook("PermissionDenied", {**ev, "reason": REASON}), "")
+        self.assertEqual(self.categories(), [("auto", "escalated")])
+        self.decide(by="user")
+        self.assertEqual(self.verdict(json.loads(self.hook("PreToolUse", ev)))[0], "allow")
+        self.assertEqual(self.hook("PreToolUse", ev), "")
+
+
+class OtherModeTest(AutoBase):
+    """The mode changed after a block: that must not take the call from the user to the master."""
+
+    def test_an_open_item_still_holds_the_call(self):
+        for kind in ("tmux", "joined"):
+            for cmd in (JUDGE, ALLOW):
+                with self.subTest(kind=kind, cmd=cmd):
+                    with sessions.registry(self.cfg) as reg:
+                        reg[0]["kind"] = kind
+                    self.block(self.event(cmd))
+                    n = len(self.items())
+                    d, why = self.verdict(self.pre(self.event(cmd, mode="acceptEdits")))
+                    self.assertEqual(d, "deny")
+                    self.assertIn("alice's approval", why)
+                    self.assertEqual(len(self.items()), n)
+
+    def test_the_approval_works_there_too(self):
+        self.block()
+        self.decide(by="user")
+        self.assertEqual(self.verdict(self.pre(self.event(mode="default")))[0], "allow")
+
+
+class FloorTest(AutoBase):
+    def verdict_is(self, category, rule="x"):
+        return mock.patch.object(policy, "evaluate", return_value=policy.Verdict(category, rule))
+
+    def test_an_auto_approval_never_unlocks_a_floor_call(self):
+        for mode in ("auto", "acceptEdits"):
+            with self.subTest(mode=mode):
+                ev = self.event(f"touch {mode}", mode=mode)
+                self.block(ev)
+                self.decide(by="user")
+                n = len(self.items())
+                with self.verdict_is("floor", "floor:push"):
+                    self.assertEqual(self.verdict(self.pre(ev))[0], "deny")
+                    self.assertEqual(self.pr_verdict(self.pr(ev))[0], "deny")
+                self.assertEqual([i["category"] for i in self.items()[n:]], ["floor"])
+                self.assertFalse(self.items()[n - 1].get("consumed"))
+
+    def test_an_open_auto_item_does_not_stand_in_for_a_floor_one(self):
+        self.block()
+        with self.verdict_is("floor", "floor:push"):
+            self.pre()
+            self.assertEqual([i["category"] for i in self.items()], ["auto", "floor"])
+            self.decide(by="user", which=0)
+            self.assertEqual(self.verdict(self.pre())[0], "deny")
+            self.decide(by="user", which=1)
+            self.assertEqual(self.verdict(self.pre())[0], "allow")
+
+    def test_a_floor_approval_never_unlocks_an_auto_call(self):
+        with self.verdict_is("floor", "floor:push"):
+            self.pre()
+        self.decide(by="user")
+        with self.verdict_is("judge"):
+            self.assertIsNone(self.pre())
+            self.block()
+        self.assertEqual([i["category"] for i in self.items()], ["floor", "auto"])
+        self.assertFalse(self.items()[0].get("consumed"))
+
+
+class ReviewTest(AutoBase):
+    """Changed code goes to the master, whose approval says that the code is fine: not that the call may skip the
+    classifier."""
+    RV = {"report": [{"file": "a.py", "line": 1, "why": "x", "text": "y"}], "flagged": 1, "hashes": {"a.py": "h1"},
+          "leftOut": {}, "common": "/r", "at": 1.0}
+
+    def setUp(self):
+        super().setUp()
+        self.flagged = True
+        for name, new in (("check_run", lambda *a, **k: self.RV if self.flagged else None),
+                          ("accept", lambda *a: setattr(self, "flagged", False))):
+            p = mock.patch.object(review, name, side_effect=new)
+            p.start()
+            self.addCleanup(p.stop)
+        self.call = self.event("pytest")
+
+    def test_the_master_reviews_then_the_classifier_decides(self):
+        self.assertEqual(self.verdict(self.pre(self.call))[0], "deny")
+        self.assertEqual(self.categories(), [("judge", "pending")])
+        self.decide()
+        self.assertIsNone(self.pre(self.call))
+        self.assertTrue(self.items()[0]["consumed"])
+        # the classifier pauses instead: the master's approval is not used for that
+        with mock.patch.object(gate, "is_interactive", return_value=False):
+            self.assertEqual(self.pr_verdict(self.pr(self.call))[0], "deny")
+        self.assertEqual(self.items()[-1]["category"], "auto")
+
+    def test_blocked_then_changed(self):
+        self.flagged = False
+        self.assertIsNone(self.pre(self.call))
+        self.block(self.call)
+        self.decide(by="user")
+        self.flagged = True
+        self.assertEqual(self.verdict(self.pre(self.call))[0], "deny")
+        self.assertEqual([i["category"] for i in self.items()], ["auto", "judge"])
+        self.decide()
+        self.assertEqual(self.verdict(self.pre(self.call))[0], "allow")  # reviewed, and approved by the user
+        self.assertTrue(all(i["consumed"] for i in self.items()))
+
+    def test_the_users_own_approval_is_enough(self):
+        self.pre(self.call)
+        self.decide(by="user")
+        self.assertEqual(self.verdict(self.pre(self.call))[0], "allow")
+
+    def test_changed_code_at_the_dialog_is_not_the_masters_to_allow(self):
+        ft = FakeTime(lambda n: self.decide())
+        self.assertEqual(self.pr_verdict(self.pr(self.call, ft))[0], "deny")
+        self.assertEqual((ft.ticks, self.categories()), (0, [("judge", "pending")]))
+
+
+class AskedTest(AutoBase):
+    """PermissionRequest in auto mode: it paused, or the path or the user's own rule needs a yes."""
+
+    def test_it_goes_to_the_user(self):
+        for cmd in (JUDGE, ALLOW):
+            with self.subTest(cmd=cmd):
+                b, why = self.pr_verdict(self.pr(self.event(cmd)))
+                self.assertEqual(b, "deny")
+                self.assertIn("alice's approval", why)
+                item = self.items()[-1]
+                self.assertEqual((item["category"], item["status"]), ("auto", "escalated"))
+                self.pr(self.event(cmd))
+        self.assertEqual(len(self.items()), 2)
+
+    def test_the_user_answers_during_the_hold(self):
+        self.assertEqual(self.pr_verdict(self.pr(ft=self.deciding(by="user")))[0], "allow")
+        self.assertEqual(self.notices, [])
+        self.assertIsNone(self.pre())
+
+    def test_the_offline_judge_is_not_asked(self):
+        self.offline()
+        calls = []
+        self.assertEqual(self.pr_verdict(self.pr(judge=judge_says("allow", calls)))[0], "deny")
+        self.assertEqual((calls, self.categories()), ([], [("auto", "escalated")]))
+
+    def test_a_block_and_a_pause_share_one_item(self):
+        self.block()
+        self.pr()
+        self.assertEqual(len(self.items()), 1)
+
+    def test_the_masters_approval_does_not_answer_it(self):
+        self.pre(self.event(mode="acceptEdits"))
+        self.decide()
+        self.assertEqual(self.pr_verdict(self.pr())[0], "deny")
+
+    def test_the_users_ask_rule_after_an_approved_retry(self):
+        self.block()
+        self.decide(by="user")
+        ev = self.event(prompt_id="t1")
+        self.assertEqual(self.verdict(self.pre(ev))[0], "allow")
+        self.assertEqual(self.pr_verdict(self.pr(ev))[0], "allow")  # the same call
+        self.assertEqual(self.pr_verdict(self.pr(ev))[0], "deny")
+
+    def test_deny_and_floor_as_ever(self):
+        self.assertEqual(self.pr_verdict(self.pr(self.event(DENY)))[0], "deny")
+        self.assertEqual(self.items(), [])
+        self.assertEqual(self.pr_verdict(self.pr(self.event(FLOOR)))[0], "deny")
+        self.assertEqual(self.categories(), [("floor", "escalated")])
+
+    def test_the_user_at_the_session_gets_the_dialog(self):
+        sessions.live_update(self.cfg, "s1", lastPromptAt=store.now(), turnBy="human")
+        self.assertIsNone(self.pr())
+        self.assertEqual(self.items(), [])
+
+
+class AskedJoinedTest(AutoBase):
+    kind = "joined"
+
+    def test_master_offline_leaves_it_to_the_dialog(self):
+        self.offline()
+        self.assertIsNone(self.pr(judge=judge_says("allow")))
+        self.assertEqual(self.categories(), [("auto", "prompted")])
+
+
+class OldQueueTest(AutoBase):
+    """Items from before 0.3.0, when a block had a status of its own and the policy's category."""
+
+    def old(self, category="judge"):
+        return queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": JUDGE},
+                            category=category, rule=category, status="blocked_auto", reason=REASON)["id"]
+
+    def test_loads_shows_and_escalates(self):
+        w = events.Watcher(self.cfg)
+        w.poll()
+        p = self.old()
+        self.assertTrue(w.poll()[0].startswith(f"BLOCKED_AUTO {p} "))
+        self.assertEqual(run_cli("decide", p, "escalate", "yours", sid=None)[0], 0)
+        self.assertIn(p, run_cli("pending", sid=None)[1])
+        self.assertEqual(self.categories(), [("auto", "escalated")])
+        self.decide(by="user")
+        self.assertEqual(self.verdict(self.pre())[0], "allow")
+
+    def test_the_master_cannot_approve_it(self):
+        self.old()
+        with self.assertRaisesRegex(ValueError, "only the user"):
+            self.decide()
+        self.assertEqual(self.categories(), [("judge", "blocked_auto")])
+        self.decide(by="user")
+        self.assertEqual(self.verdict(self.pre())[0], "allow")
+
+    def test_a_floor_one_stays_floor(self):
+        self.old("floor")
+        queue.escalate(self.cfg, self.items()[0]["id"], "x", by="master")
+        self.assertEqual(self.items()[0]["category"], "floor")
+
+
+class AttentionTest(test_attention.Base):
+    def test_the_user_is_told_once(self):
+        event = {"session_id": "sid-k1", "cwd": str(self.t.root), "tool_name": "Bash", "tool_input": {"command": "x"},
+                 "permission_mode": "auto", "tool_use_id": "c1", "reason": REASON}
+        for _ in range(2):
+            gate.permission_denied(self.cfg, event)
+            self.step()
+        self.step(300)
+        self.assertEqual((self.tabs, len(self.sent)), (["k1"], 1))
+        self.assertIn("p1", self.saved()["announced"])
+        queue.decide(self.cfg, "p1", "allow", "once", "user", "yes")
+        self.assertEqual(self.due(), [])
+
+    def test_a_question_at_the_dialog_too(self):
+        item = queue.create(self.cfg, "permission", "sid-k1", "demo-app", tool="Bash", input={}, category="auto",
+                            rule="auto:asked", gatePid=os.getpid())  # its gate waits meanwhile
+        queue.escalate(self.cfg, item["id"], "asked", by="auto")
+        self.assertEqual(self.due(), [item["id"]])
+
+
+class MasterLinesTest(AutoBase):
+    def test_one_informational_line(self):
+        w = events.Watcher(self.cfg, resume=True)
+        w.poll()
+        self.block()
+        self.block()
+        line, = w.poll()
+        self.assertTrue(line.startswith(f"BLOCKED_AUTO {self.items()[0]['id']} demo-app Bash: {JUDGE} "), line)
+        self.assertIn(REASON, line)
+        self.assertIn("alice", line)
+        self.assertEqual(w.poll(), [])
+        self.assertEqual(events.Watcher(self.cfg, resume=True).poll(), [])
+        self.assertEqual([l.split()[0] for l in events.Follower(self.cfg).intro], ["BLOCKED_AUTO"])
+
+    def fallback(self, mode, permission="auto", w=None):
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["permission"] = permission
+        sessions.live_update(self.cfg, "s1", permissionMode=mode)
+        return (w or events.Watcher(self.cfg, resume=True)).poll()
+
+    def test_auto_mode_not_active_is_said_once(self):
+        self.assertEqual(self.fallback("auto"), [])
+        events.Watcher(self.cfg).poll()  # a new master's look at what is open doesn't use it up
+        line, = self.fallback("default")
+        self.assertTrue(line.startswith("AUTO_OFF task (demo-app): auto mode isn't active in task"), line)
+        self.assertEqual(self.fallback("acceptEdits"), [])  # also not after a restart
+        self.assertEqual(self.fallback("default"), [])
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["kind"] = "background"
+        with mock.patch.object(launcher, "agent_state", return_value=None):
+            self.assertTrue(launcher.overview(self.cfg)[0]["autoOff"])
+
+    def test_no_word_about_a_session_that_never_was_in_it(self):
+        self.assertEqual(self.fallback("acceptEdits", permission="acceptEdits"), [])
+        self.assertEqual(self.fallback("plan"), [])
+
+
+def settings(argv):
+    return json.loads(argv[argv.index("--settings") + 1])
+
+
+class SettingsTest(unittest.TestCase):
+    def test_hard_deny(self):
+        rules = automode.settings()["autoMode"]["hard_deny"]
+        self.assertEqual(rules[0], "$defaults")
+        text = " ".join(rules[1:]).lower()
+        for word in ("push", "default branch", "secrets", "publish", "deploy", "configuration", "approv", "orchagent"):
+            self.assertIn(word, text)
+        self.assertEqual(automode.args("acceptEdits"), [])
+
+    def test_config(self):
+        with TempConfig() as t:
+            self.assertEqual((t.cfg.session_permission, launcher.DEFAULT_PERMISSION), ("auto", "auto"))
+            p = config.write_default(t.root / "c.toml", permission="acceptEdits")
+            self.assertEqual(config.load(p).session_permission, "acceptEdits")
+            self.assertIn("[sessions]\npermission", p.read_text())
+            for bad in ('"plan"', '"bypassPermissions"', "1", '""'):
+                p.write_text(f"[sessions]\npermission = {bad}\n")
+                with self.subTest(bad=bad), self.assertRaisesRegex(config.NotConfigured, "sessions.permission"):
+                    config.load(p)
+
+    def test_setup_keeps_it(self):
+        with TempConfig() as t:
+            config.write_default(t.path, permission="acceptEdits", state_dir=str(t.root / "state"))
+            self.assertEqual(run_cli("setup", "--no-command", sid=None)[0], 0)
+            self.assertEqual(config.load(t.path).session_permission, "acceptEdits")
+
+
+class BackgroundLaunchTest(unittest.TestCase):
+    def setUp(self):
+        self.t = TempConfig().__enter__()
+        self.addCleanup(self.t.__exit__)
+        (self.t.root / "Projects" / "demo-app").mkdir()
+        self.ran = []
+
+        def run(cfg, args, cwd=None, timeout=60):
+            self.ran.append(args)
+            return 0, "backgrounded · abc123"
+        for name, new in (("run", run), ("ensure_trusted", lambda *a: True),
+                          ("agents", lambda *a, **k: [{"id": "abc123", "sessionId": "s1"}])):
+            p = mock.patch.object(launcher, name, side_effect=new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_launch_and_wake(self):
+        e = launcher.launch_bg(self.t.cfg, "demo-app", "do it")
+        argv = self.ran[-1]
+        self.assertEqual((e["permission"], argv[argv.index("--permission-mode") + 1]), ("auto", "auto"))
+        self.assertEqual(settings(argv), automode.settings())
+        self.assertTrue(argv[-1].endswith("do it"))
+        launcher._wake(self.t.cfg, e["key"], e, e["cwd"], None, "idle")
+        self.assertIn("--resume", self.ran[-1])
+        self.assertEqual(settings(self.ran[-1]), automode.settings())
+
+    def test_an_entry_from_before_keeps_its_mode(self):
+        e = launcher.launch_bg(self.t.cfg, "demo-app", "do it", permission="acceptEdits")
+        launcher._wake(self.t.cfg, e["key"], e, e["cwd"], None, "idle")
+        for argv in self.ran:
+            self.assertEqual(argv[argv.index("--permission-mode") + 1], "acceptEdits")
+            self.assertNotIn("--settings", argv)
+
+
+class TmuxLaunchTest(test_tmux_sessions.Base):
+    def mode(self):
+        argv = self.started_argv()
+        return argv[argv.index("--permission-mode") + 1], "--settings" in argv
+
+    def test_launch(self):
+        launcher.launch(self.cfg, "demo-app", "do it")
+        self.assertEqual(self.mode(), ("auto", True))
+        self.assertEqual(settings(self.started_argv()), automode.settings())
+
+    def test_config_and_option(self):
+        with mock.patch.object(config, "load", return_value=test_tmux_sessions._with(
+                self.cfg, session_permission="acceptEdits")):
+            self.assertEqual(run_cli("launch", "demo-app", "x", sid=None)[0], 0)
+            self.assertEqual(self.mode(), ("acceptEdits", False))
+            self.assertEqual(run_cli("launch", "demo-app", "x", "--permission", "auto", sid=None)[0], 0)
+            self.assertEqual(self.mode(), ("auto", True))
+
+
+class TmuxResumeTest(test_tmux_sessions.SessionBase):
+    def test_keeps_the_entrys_mode(self):
+        for permission in ("acceptEdits", "auto"):
+            with self.subTest(permission=permission):
+                with sessions.registry(self.cfg) as reg:
+                    reg[0]["permission"] = permission
+                self.tmux.kill(test_tmux_sessions.NAME)
+                self.assertTrue(test_tmux_sessions.tmux_sessions.reopen(self.cfg, test_tmux_sessions.KEY, False))
+                argv = self.started_argv()
+                self.assertEqual(argv[argv.index("--permission-mode") + 1], permission)
+                self.assertEqual("--settings" in argv, permission == "auto")
+
+
+class TextTest(unittest.TestCase):
+    def test_the_child_is_told(self):
+        with TempConfig() as t:
+            for text in (launcher.preamble(t.cfg),
+                         relay.body(t.cfg, {"kind": "launch_desktop", "text": "x"}),
+                         (cli.PLUGIN_ROOT / "skills/managed-session/protocol.md").read_text(),
+                         (cli.PLUGIN_ROOT / "skills/managed-session/SKILL.md").read_text()):
+                self.assertTrue("auto mode" in text and "retry the same call" in text, text[:60])
+
+    def test_join_in_auto_mode(self):
+        with TempConfig() as t:
+            sessions.live_update(t.cfg, "s1", permissionMode="auto")
+            out = run_cli("join", "x", sid="s1")[1]
+            self.assertNotIn("acceptEdits", out)
+            self.assertIn("auto mode blocks", out)
+
+    def test_nothing_switches_a_session_to_accept_edits_any_more(self):
+        for f in ("master/SKILL.md", "master/references/permission-modes.md", "managed-session/SKILL.md",
+                  "join/SKILL.md"):
+            text = (cli.PLUGIN_ROOT / "skills" / f).read_text()
+            self.assertFalse("witch such" in text or "will switch" in text, f)
+
+
+if __name__ == "__main__":
+    unittest.main()

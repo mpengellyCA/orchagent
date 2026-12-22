@@ -1,14 +1,20 @@
 # Permission modes
 
-Background sessions launch in **acceptEdits** mode: edits inside the project go through, and every command
-prompt comes to you (`APPROVAL`). `default` works too (edits come to you as well). In auto mode the classifier
-decides instead, and it refuses approval relayed from you, so the user ends up typing it.
+orchAgent starts sessions in Claude Code's **auto mode**, unless the config (`[sessions] permission = "acceptEdits"`)
+or `orch launch --permission` says otherwise. Joined and desktop sessions keep the mode they have. `orch snapshot`
+shows each session's `permissionMode`.
 
-- `orch snapshot` shows each session's `permissionMode` and, for desktop sessions, `desktopId`.
-- A managed desktop session in `auto` (or `BLOCKED_AUTO` from one): switch it with the app's
-  `set_session_permission_mode` (`desktopId`, mode `acceptEdits`), then tell the user in one line
-  ("Switched FireTV to acceptEdits so I can approve its commands"). The user allowed this. Never switch a
-  session to `bypassPermissions`, `dontAsk` or `auto` yourself.
-- After switching, tell the child in one line to retry the blocked step; its next attempt reaches you as
-  `APPROVAL`. Judge it as usual: switching modes doesn't approve anything.
-- If you can't switch a session, escalate the blocked item.
+| | In auto mode | In `acceptEdits` or `default` |
+|---|---|---|
+| Floor (push, deploy, secrets, the default branch …) | the user | the user |
+| Changed code that a test or build would run | you (`APPROVAL … judge:unreviewed-code`) | you |
+| Other commands | the classifier; what it blocks goes to the user (`BLOCKED_AUTO`) | you (`APPROVAL`) |
+
+- **`BLOCKED_AUTO` is information.** `orch decide <id> allow` refuses, and no delegation covers it. Deny it with advice
+  when you know a better way. When the user tells you their decision, record it with `--by user`.
+- The user's approval lets that exact call through once; the session is told to retry it. Don't tell it to try
+  something equivalent, and don't pass on an approval in a message: only the recorded decision counts.
+- Your approval of changed code says that the code is fine. The classifier still judges the call.
+- `AUTO_OFF`: the session was started in auto mode but runs in another one, as its model doesn't support auto mode or
+  the user changed it. Its commands come to you.
+- Never switch a session's mode yourself. A call that auto mode blocked stays the user's in any mode.

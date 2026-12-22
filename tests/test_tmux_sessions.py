@@ -162,7 +162,7 @@ class LaunchTest(Base):
         self.assertNotIn("launchingAt", e)
         self.assertEqual(argv[0], str(self.claude))
         self.assertEqual(argv[argv.index("-n") + 1], "Fix login")
-        self.assertEqual(argv[argv.index("--permission-mode") + 1], "acceptEdits")
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "auto")
         _, name, cwd, cmd, _, _ = self.tmux.did("start")[0]
         self.assertEqual((name, cwd), (e["tmux"], str(self.proj)))
         self.assertEqual(cmd[-2:], ["_exec", e["key"]])

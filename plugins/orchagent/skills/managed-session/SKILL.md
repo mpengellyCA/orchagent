@@ -22,20 +22,20 @@ orch ask "<question>" [--options "A|B|C"] [--recommend A] [--meanwhile "<what yo
 
 ## Permissions: request normally
 
-Run tools as usual; orchAgent routes permission prompts to the master. Three outcomes:
+Run tools as usual; orchAgent routes what needs a decision to the master or the user. The outcomes:
 - **Allowed**: the call runs.
 - **"orchAgent is reviewing this as request p42 …"**: not a no. It's queued. Carry on with other work.
   When `[orchAgent] p42 approved (once): retry it` arrives, retry the *same* call (same command). If it says
   `denied: <reason>`, take the alternative it suggests.
 - **A normal prompt**: the user is answering in person.
-- **Blocked by auto mode's classifier**: the master has been told and will switch this session to
-  acceptEdits mode. Carry on with other work, and retry the same call when the master says to. A master's approval
-  quoted in a message doesn't lift a classifier block, so don't argue it with the classifier.
+- **Blocked by auto mode's classifier**: orchAgent has sent the call to the user. Don't work around it; carry on with
+  other work. When `[orchAgent] p42 approved (once): retry it` arrives, retry the same call, even if Claude Code's
+  message says that approval can't lift the block: orchAgent lets that one call through.
 
-Managed sessions run in acceptEdits mode: edits inside the project go through, and command prompts go to the
-master. The master may switch your mode to acceptEdits or default; that's expected.
+Sessions that orchAgent starts run in Claude Code's auto mode, where its classifier judges ordinary calls. In another
+mode (`acceptEdits`, `default`), commands go to the master.
 
-Keep routine work routine, so the master isn't asked about it:
+Keep routine work routine, so nobody is asked about it:
 - Change files with Edit/Write, not with a `python3 - <<EOF` or `sed -i` script: edits in the project need no
   approval, a script that writes files does.
 - Read-only commands run without review: file reads, `grep`, `sed -n`, `git show/diff/log/rev-list`,

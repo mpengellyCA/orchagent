@@ -647,7 +647,7 @@ function renderManaged() {
     return `<div class="livecard mcard" data-mkey="${esc(e.key)}">
       <div class="row">${pill(st)}<span class="muted small">${["background", "tmux", "desktop"].includes(e.kind) ? e.kind : "joined"} · ${ago(lv.updatedAt || e.createdAt)}</span></div>
       <div class="title">${esc(e.name)}</div>
-      <div class="muted small"><a href="#" class="fam" data-proj="${esc(e.project || "")}"><i style="background:${famColor(fam)}"></i>${esc(e.project || e.cwd)}</a> · ${esc(e.permission || "")}${e.model ? ` · ${esc(e.model)}` : ""}${e.pendingMail ? ` · <b>${e.pendingMail} message${e.pendingMail > 1 ? "s" : ""} queued</b>` : ""}</div>
+      <div class="muted small"><a href="#" class="fam" data-proj="${esc(e.project || "")}"><i style="background:${famColor(fam)}"></i>${esc(e.project || e.cwd)}</a> · ${esc(e.permission || "")}${e.autoOff ? ` · <b>auto mode isn't active: the master decides its calls</b>` : ""}${e.model ? ` · ${esc(e.model)}` : ""}${e.pendingMail ? ` · <b>${e.pendingMail} message${e.pendingMail > 1 ? "s" : ""} queued</b>` : ""}</div>
       ${lv.tool && st === "working" ? `<div class="snip">⚙ ${esc(lv.tool)}</div>` : ""}
       ${lv.needs && st === "needs_input" ? `<div class="snip">⏳ ${esc(lv.needs)}</div>` : ""}
       ${lv.orchStatus ? `<div class="orch"><span class="sev ${os ? os[0] : "info"}" style="width:8px;height:8px;display:inline-block;margin-right:6px"></span><b>${os ? os[1] : "Status"}</b> · ${esc(lv.orchStatus)} <span class="tert">${ago(lv.orchStatusAt)}</span></div>` : `<div class="snip tert">No report yet${e.prompt ? `. Task: ${esc(e.prompt.slice(0, 140))}` : ""}</div>`}
@@ -853,7 +853,7 @@ function reviewNotListed(it) { // the card lists 40; the check itself left out t
 }
 
 function pendingCard(it) {
-  const floor = it.category === "floor";
+  const floor = ["floor", "auto"].includes(it.category);  // only the user approves it, and only once
   const unreviewed = it.rule === "judge:unreviewed-code";  // approves code as it is now: once only
   const q = it.type === "question";
   const opts = (it.options || []).map((o) => `<button class="ghost" data-qa="answer-opt" data-id="${esc(it.id)}" data-v="${esc(o)}">${esc(o)}${o === it.recommend ? " ★" : ""}</button>`).join(" ");

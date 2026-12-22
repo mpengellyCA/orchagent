@@ -1,6 +1,6 @@
 """The master's event stream: one line per actionable event, deduplicated, with digests.
 
-Lines start with their type: APPROVAL, ASK, ANSWERED_IN_SESSION, BLOCKED, BLOCKED_AUTO, DONE, REPORT,
+Lines start with their type: APPROVAL, ASK, ANSWERED_IN_SESSION, BLOCKED, BLOCKED_AUTO, AUTO_OFF, DONE, REPORT,
 NEEDS_INPUT, IDLE, STALLED, CHECKIN, INBOX, DELIVER, DIGEST. Non-urgent status reports are folded into DIGEST
 lines every 10 min. Oversight lines are never folded: IDLE when a managed session's turn ends with work left
 (no done/blocked report, no open question), STALLED while it stays that way, CHECKIN at regular intervals while
@@ -20,7 +20,7 @@ import json
 import re
 import time
 
-from . import store
+from . import automode, store
 
 DIGEST_SECONDS = 600
 SUMMARY = 160
@@ -120,13 +120,18 @@ class Watcher:
                     what, rv = _one(what, 120), _one(it.get("reviewSummary"), 200)
                     cut = " (cut; full text: orch pending)" if what.endswith("…") or rv.endswith("…") or "..." in rv \
                         else ""
+                    if it.get("category") == "auto":  # for the master to know, not to decide
+                        why = _said((it.get("escalation") or {}).get("why"), 200)
+                        out.append(f"BLOCKED_AUTO {iid} {_name(proj)} {_name(it.get('tool'))}: {what} "
+                                   f"({self.cfg.user_name} is asked: {why})")
+                        continue
                     out.append(f"APPROVAL {iid} {_name(proj)} {_name(it.get('tool'))}: {what} "
                                f"({_name(it.get('rule'))}){cut}" + (f" review: {rv}" if rv else ""))
                 else:
                     rec = f" [recommend {_said(it['recommend'], 4000)}]" if it.get("recommend") else ""
                     urg = " URGENT" if it.get("urgent") else ""
                     out.append(f"ASK {iid} {_name(proj)}:{urg} {_said(it.get('question'), 140)}{rec}")
-            elif st == "blocked_auto":
+            elif st == "blocked_auto":  # from before 0.3.0
                 self.seen.add(("open", iid))  # escalating it opens it: the master knows it already
                 self.announced.add(iid)
                 inp = it.get("input") or {}
@@ -151,6 +156,7 @@ class Watcher:
                 continue
             live = sessions.live_get(self.cfg, sid)
             label = f"{_name(e.get('name'))} ({_name(e.get('project'))})"
+            self._auto_off(out, e, live, label)
             turn_start = live.get("turnStartedAt") or ""
             reported_this_turn = False
             for r in live.get("reports") or []:
@@ -184,6 +190,18 @@ class Watcher:
             elif sid not in self.turn_end:
                 self.turn_end[sid] = ""
             self._oversee(e, sid, live, label)
+
+    def _auto_off(self, out, e, live, label):
+        """Say once, also over restarts, that a session isn't in the auto mode it was started in."""
+        if not self.resume or e.get("autoOffSaid") or not automode.missing(e, live):
+            return  # not resumed: a new master's look at what is open, whose other lines are dropped
+        from . import sessions
+        with sessions.registry(self.cfg) as reg:
+            for x in reg:
+                if x.get("key") == e.get("key"):
+                    x["autoOffSaid"] = store.now()
+        out.append(f"AUTO_OFF {label}: auto mode isn't active in {_name(e.get('name'))} (it runs in "
+                   f"{_name(live.get('permissionMode'))}): you decide its calls, as APPROVAL lines")
 
     # ------------------------------------------------------------ oversight: stopped, stalled, check-ins
     def _oversee(self, e, sid, live, label):
@@ -367,7 +385,7 @@ class Follower:
             if not resume:  # a fresh master: tell it what is already open
                 w = Watcher(cfg)
                 w.first = True
-                self.intro = [l for l in w.poll() if l.startswith(("APPROVAL", "ASK", "STALLED"))]
+                self.intro = [l for l in w.poll() if l.startswith(("APPROVAL", "BLOCKED_AUTO", "ASK", "STALLED"))]
         self._save()
 
     def _unread_rotated(self, saved):

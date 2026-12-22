@@ -101,8 +101,8 @@ def is_orch_prompt(prompt):
 REMINDER = ("[orchAgent] You are the orchAgent master. By default, hand the work in this message to a session: a new "
             "one, unless it depends on a session's unfinished work. Do it yourself only when the user asks you to do it "
             "yourself.")
-EVENT_LINE = re.compile(r"(APPROVAL|ASK|ANSWERED_IN_SESSION|BLOCKED|BLOCKED_AUTO|DONE|REPORT|NEEDS_INPUT|IDLE|STALLED|"
-                        r"CHECKIN|INBOX|DELIVER|DIGEST|WATCHING|WATCH_BUSY|WATCH_ERROR) ")
+EVENT_LINE = re.compile(r"(APPROVAL|ASK|ANSWERED_IN_SESSION|BLOCKED|BLOCKED_AUTO|AUTO_OFF|DONE|REPORT|NEEDS_INPUT|IDLE|"
+                        r"STALLED|CHECKIN|INBOX|DELIVER|DIGEST|WATCHING|WATCH_BUSY|WATCH_ERROR) ")
 
 
 def remind_master(cfg, sessions, sid, prompt):
@@ -234,21 +234,17 @@ def main():
                 out(res)
 
     elif event == "PermissionDenied":
-        # auto mode's classifier blocked a call. It trusts only the human's own words, so a relayed approval
-        # can't lift it: tell the master (it can switch the session to acceptEdits, or ask the user).
+        # auto mode's classifier blocked a call: the user decides, and PreToolUse lets the retry past the classifier
         if managed:
-            from orchagent import gate, policy
-            inp = data.get("tool_input") or {}
-            v = policy.evaluate(cfg, managed.get("project"), data.get("tool_name") or "", inp, cwd,
-                                gate._branch(cwd))
-            queue.create(cfg, "permission", sid, managed.get("project"), tool=data.get("tool_name"), input=inp,
-                         category=v.category, rule=v.rule, status="blocked_auto",
-                         reason=str(data.get("reason") or "")[:300])
+            from orchagent import gate
+            gate.permission_denied(cfg, data)
             sessions.live_update(cfg, sid, **base, needs="blocked by auto mode", needsAt=store.now())
 
     elif event == "PostToolUse":
         if managed:
             queue.sweep_dead_gates(cfg, sid)
+            from orchagent import gate
+            gate.ran(cfg, data)
             if data.get("tool_name") == "Bash":
                 from orchagent import review
                 review.finished(cfg, sid, managed, queue.fingerprint("Bash", data.get("tool_input") or {}))

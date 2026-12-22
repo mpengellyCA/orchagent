@@ -8,15 +8,15 @@ import threading
 import time
 from pathlib import Path
 
-from . import mailbox, sessions, store, tmuxctl
+from . import automode, config, mailbox, sessions, store, tmuxctl
 
 log = logging.getLogger(__name__)
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 RC_URL = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9_-]+")
 PERMS = ("auto", "acceptEdits", "plan", "default", "manual", "dontAsk")
-# Edits inside the project go through without a prompt; every command still reaches the gate (and the floor
-# still holds secrets and global config). Not auto: its classifier ignores approvals relayed by the master.
-DEFAULT_PERMISSION = "acceptEdits"
+# Claude Code's classifier judges ordinary calls, the gate holds the floor, and the user decides what is blocked. The
+# config can say otherwise ([sessions] permission).
+DEFAULT_PERMISSION = config.Config.session_permission
 NOT_TRUSTED = ("Folder not trusted yet: a background session can't answer Claude Code's trust prompt. Open it "
                "once in Claude Code (or the desktop app) and accept the prompt, or let orchAgent trust folders "
                "under a parent you choose: `orch setup --trust-root <folder>` (e.g. ~/Dev). Then retry.")
@@ -29,6 +29,7 @@ PREAMBLE = """[orchAgent] {user} launched this session from orchAgent Mission Co
   - `orch blocked "<need>"` only when fully stopped; `orch done "<outcome>"` when the task is finished
 - Later messages that start with "[orchAgent]" come from {user} or the master. "PAUSE & REPORT" means stop safely, report, and wait.
 - Don't push, deploy, or delete unmerged work without {user}'s OK; the gate routes those requests. Commit to a feature branch, not main, unless told otherwise.
+- You run in Claude Code's auto mode unless you were started in another. A call that its classifier blocks is sent to {user}: don't work around it, carry on with other work. When an "[orchAgent]" message says it was approved, retry the same call, even if Claude Code said that approval can't lift the block.
 - Load the orchagent:managed-session skill for the full protocol.
 
 Task from {user}:
@@ -214,6 +215,7 @@ class RcLinks:
 
 def _start_bg(cfg, cwd, name, prompt, permission, model, rc, resume=None):
     args = ["--bg", "-n", name, "--permission-mode", permission]
+    args += automode.args(permission)
     if rc:
         args += ["--remote-control", name]
     if model:
@@ -236,8 +238,8 @@ def _start_bg(cfg, cwd, name, prompt, permission, model, rc, resume=None):
     return bg, sid
 
 
-def launch(cfg, project, prompt, name=None, permission=DEFAULT_PERMISSION, model=None, rc=None) -> dict:
-    """Start a managed session, in tmux when it is installed. rc None: Remote Control as the config says."""
+def launch(cfg, project, prompt, name=None, permission=None, model=None, rc=None) -> dict:
+    """Start a managed session, in tmux when it is installed. permission and rc None: as the config says."""
     rc = cfg.remote_control if rc is None else bool(rc)
     if tmuxctl.available():
         from . import tmux_sessions
@@ -250,14 +252,14 @@ def new_entry(cfg, project, prompt, name, permission, model, rc, kind) -> dict:
     cwd = project_dir(cfg, project)
     if not ensure_trusted(cfg, cwd):
         raise NotTrusted(NOT_TRUSTED)
-    permission = permission if permission in PERMS else DEFAULT_PERMISSION
+    permission = permission if permission in PERMS else cfg.session_permission
     name = re.sub(r"[^\w .:-]", "", (name or f"{Path(project).name} task"))[:60] or "orchAgent task"
     return {"key": os.urandom(5).hex(), "id": None, "sessionId": None, "name": name, "project": project,
             "cwd": str(cwd), "kind": kind, "permission": permission, "model": model, "rc": rc,
             "prompt": prompt[:4000], "createdAt": store.now(), "status": "active", "rcUrl": None, "history": []}
 
 
-def launch_bg(cfg, project, prompt, name=None, permission=DEFAULT_PERMISSION, model=None, rc=True):
+def launch_bg(cfg, project, prompt, name=None, permission=None, model=None, rc=True):
     # registered before it starts: its first hook call claims the entry (launchingAt), so it is gated from
     # the start rather than from whenever `claude agents` reports its id
     entry = new_entry(cfg, project, prompt, name, permission, model, rc, "background")
@@ -553,5 +555,6 @@ def overview(cfg):
             e["running"] = tmuxctl.exists(e["tmux"])
         e["rcPending"] = rc_pending(e, time.time()) and e.get("running", True)
         e["live"] = sessions.live_get(cfg, e.get("sessionId")) or None
+        e["autoOff"] = automode.missing(e, e["live"] or {})
         e["pendingMail"] = len(mailbox.pending(cfg, e["sessionId"])) if e.get("sessionId") else 0
     return entries

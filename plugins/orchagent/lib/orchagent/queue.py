@@ -8,6 +8,8 @@ import re
 from . import store
 
 OPEN = ("pending", "escalated")
+# only the user approves these. "auto": Claude Code's auto mode blocked the call, or asked about it
+USER_ONLY = ("floor", "auto")
 CLOSED_LOCALLY = ("answered_locally", "answered_in_session", "prompted")
 _ID = re.compile(r"^[pq]\d+$")
 
@@ -134,6 +136,12 @@ def _check_shown(item, shown):
         raise Changed(f"{item['id']} changed since it was shown")
 
 
+def _from_blocked_auto(item):
+    """Before 0.3.0 a call that auto mode blocked had a status of its own, and the policy's category."""
+    if item.get("status") == "blocked_auto" and item.get("category") != "floor":
+        item["category"] = "auto"
+
+
 def decide(cfg, item_id, behavior, scope, by, reason, shown=None) -> dict:
     """`shown`: the item as the user saw it. Changed is raised unless it is still open and the same."""
     if behavior not in ("allow", "deny"):
@@ -146,6 +154,7 @@ def decide(cfg, item_id, behavior, scope, by, reason, shown=None) -> dict:
     def apply(item):
         if shown is not None:
             _check_shown(item, shown)
+        _from_blocked_auto(item)
         if item.get("type") != "permission":
             raise ValueError(f"{item_id} is a question, not a permission request: answer it with `orch answer`")
         if item.get("status") in CLOSED_LOCALLY:
@@ -167,6 +176,11 @@ def decide(cfg, item_id, behavior, scope, by, reason, shown=None) -> dict:
         if behavior == "allow" and item.get("category") == "floor" and by != "user":
             raise ValueError(f"{item_id} is a floor item ({item.get('rule')}): only the user can approve it "
                              "(or a delegation that lifts that floor category)")
+        if behavior == "allow" and item.get("category") == "auto" and by != "user":
+            raise ValueError(f"{item_id} was stopped by Claude Code's auto mode: only the user can approve it, and no "
+                             "delegation covers it. You can deny it, with advice for the session")
+        if scope == "session" and item.get("category") == "auto":
+            raise ValueError(f"{item_id} was stopped by Claude Code's auto mode: it can only be decided once")
         if scope == "session" and item.get("category") == "floor":
             raise ValueError(f"{item_id} is a floor item ({item.get('rule')}); session scope never covers the floor")
         if scope == "session" and item.get("type") != "permission":
@@ -187,16 +201,20 @@ def decide(cfg, item_id, behavior, scope, by, reason, shown=None) -> dict:
 
 def escalate(cfg, item_id, why, by="gate") -> dict:
     """Pass an item on to the user. `by`: "master" decided that; the "gate" does it with every floor item, which the
-    master may still settle. A settled item stays as it is; ValueError tells the master so."""
+    master may still settle; "auto" with what auto mode stopped, which is the user's at once. A settled
+    item stays as it is; ValueError tells the master so."""
     def apply(item):
         if item.get("status") not in (*OPEN, "blocked_auto"):
-            if by != "gate":
+            if by == "master":
                 status = str(item.get("status")).replace("_", " ")
                 raise ValueError(f"{item_id} was already {status}: there is nothing to escalate, and the user is not "
                                  "notified")
             return
+        _from_blocked_auto(item)
         item["status"] = "escalated"
-        item["escalation"] = {"why": why, "by": by, "at": store.now()}
+        before = (item.get("escalation") or {}).get("why")
+        both = f"{why} ({before})" if item.get("category") == "auto" and before else why  # what auto mode said counts
+        item["escalation"] = {"why": both, "by": by, "at": store.now()}
 
     item = _update(cfg, item_id, apply)
     if item.get("status") != "escalated":
@@ -258,19 +276,22 @@ def mark_answered_in_session(cfg, session_id, prompt_text) -> list:
     return changed
 
 
-def claim_follow_up(cfg, session_id, fp, lineage=(), within=30, call=None, prompt=None, last=None):
+def claim_follow_up(cfg, session_id, fp, lineage=(), within=30, call=None, prompt=None, last=None, accept=None):
     """The PermissionRequest that follows a PreToolUse which used a `once` approval (the user's own `ask` rule
     makes Claude Code ask anyway): that same call may use it, once, within a few seconds. When both hooks
     carry the tool call's id, it must be the same call. Claude Code 2.1.355 sends none with a PermissionRequest:
     then it must come from the same `prompt` as `last` ({item, prompt}), the approval used by the last call
     PreToolUse let through in this session. Only approvals PreToolUse itself used (it applied the
-    floor and changed-code checks) qualify, and the caller's decision output re-checks changed code."""
+    floor and changed-code checks) qualify, and the caller's decision output re-checks changed code. `accept`: a
+    further test of the item."""
     ids = set(lineage) | {session_id}
     now = time.time()
     for it in reversed(list_items(cfg, "decided")):
         if it.get("type") != "permission" or it.get("fingerprint") != fp or it.get("sessionId") not in ids:
             continue
         if not it.get("consumed") or it.get("consumedBy") != "pre_tool_use" or it.get("followedUp"):
+            continue
+        if accept and not accept(it):
             continue
         if call:
             if call != it.get("consumedCall"):
@@ -311,11 +332,13 @@ def find_decision(cfg, session_id, fp, lineage=()):
     return None
 
 
-def find_open(cfg, session_id, fp, lineage=()):
+def find_open(cfg, session_id, fp, lineage=(), category=None):
+    """`category`: only an item of this one. A call can have one for the user and one for the master."""
     ids = {session_id, *lineage}
     for it in list_items(cfg):
         if (it.get("status") in OPEN and it.get("sessionId") in ids
-                and it.get("type") == "permission" and it.get("fingerprint") == fp):
+                and it.get("type") == "permission" and it.get("fingerprint") == fp
+                and category in (None, it.get("category"))):
             return it
     return None
 
