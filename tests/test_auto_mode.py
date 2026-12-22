@@ -247,6 +247,34 @@ class OtherModeTest(AutoBase):
                     self.assertIn("alice's approval", why)
                     self.assertEqual(len(self.items()), n)
 
+    def test_no_approval_of_the_masters_passes_the_open_item(self):
+        self.pre(self.event(mode="acceptEdits"))
+        self.block()
+        self.decide(which=0)  # the master's own, older request
+        for kind in ("tmux", "joined"):
+            with self.subTest(kind):
+                with sessions.registry(self.cfg) as reg:
+                    reg[0]["kind"] = kind
+                for out in (self.verdict(self.pre(self.event(mode="acceptEdits"))),
+                            self.pr_verdict(self.pr(self.event(mode="acceptEdits")))):
+                    self.assertEqual(out[0], "deny")
+                    self.assertIn("alice's approval", out[1])
+        self.block(self.event(ALLOW))
+        self.assertEqual(self.pr_verdict(self.pr(self.event(ALLOW, mode="acceptEdits")))[0], "deny")
+
+    def test_blocked_while_the_master_decides(self):
+        """A parallel call was blocked and the mode changed while this one was held for the master."""
+        def now():
+            self.block()
+            queue.decide(self.cfg, self.items()[0]["id"], "allow", "once", "master", "fine")
+        for hook, verdict in ((self.pre, self.verdict), (self.pr, self.pr_verdict)):
+            with self.subTest(hook.__name__):
+                ev = self.event(mode="acceptEdits")
+                ft = FakeTime(lambda n: now() if n == 2 else None)
+                self.assertEqual(verdict(hook(ev, ft))[0], "deny")
+                for i in self.items():
+                    (self.cfg.state_dir / "queue" / f"{i['id']}.json").unlink()
+
     def test_the_approval_works_there_too(self):
         self.block()
         self.decide(by="user")
@@ -330,6 +358,29 @@ class ReviewTest(AutoBase):
         self.assertEqual(self.verdict(self.pre(self.call))[0], "allow")  # reviewed, and approved by the user
         self.assertTrue(all(i["consumed"] for i in self.items()))
 
+    def test_blocked_then_another_mode_then_reviewed(self):
+        self.flagged = False
+        self.block(self.call)
+        self.flagged = True
+        for mode in ("acceptEdits", "bypassPermissions"):
+            with self.subTest(mode):
+                ev = {**self.call, "permission_mode": mode}
+                self.assertEqual(self.verdict(self.pre(ev))[0], "deny")
+                self.decide()  # the master, on the code
+                d, why = self.verdict(self.pre(ev))
+                self.assertEqual(d, "deny")
+                self.assertIn("alice's approval", why)
+                self.assertEqual(self.pr_verdict(self.pr(ev))[0], "deny")
+                self.flagged = True
+        self.flagged = False
+        self.decide(by="user", which=0)
+        self.assertEqual(self.pr_verdict(self.pr({**self.call, "permission_mode": "acceptEdits"}))[0], "allow")
+
+    def test_the_users_approval_of_changed_code_in_another_folder(self):
+        self.pre(self.call)
+        self.decide(by="user")
+        self.assertIsNone(self.pre({**self.call, "cwd": str(self.t.root)}))  # reviewed; the classifier's
+
     def test_the_users_own_approval_is_enough(self):
         self.pre(self.call)
         self.decide(by="user")
@@ -405,6 +456,99 @@ class AskedJoinedTest(AutoBase):
         self.assertEqual(self.categories(), [("auto", "prompted")])
 
 
+class SameCallTest(AutoBase):
+    """The user's approval covers the call they saw: its folder, its branch and all of its input."""
+
+    def variants(self):
+        sub = self.repo / "sub"
+        sub.mkdir(exist_ok=True)
+        yield "folder", {"cwd": str(sub)}
+        yield "background", {"tool_input": {"command": JUDGE, "run_in_background": True}}
+        yield "unsandboxed", {"tool_input": {"command": JUDGE, "dangerouslyDisableSandbox": True}}
+        yield "spaces", {"tool_input": {"command": JUDGE.replace(" ", "  ")}}
+
+    def test_auto_approval(self):
+        self.block()
+        self.decide(by="user")
+        for name, change in self.variants():
+            for mode in ("auto", "acceptEdits"):
+                with self.subTest(name, mode=mode):
+                    ev = self.event(mode=mode, **change)
+                    self.assertNotEqual((self.pre(ev) or {}).get("hookSpecificOutput", {}).get("permissionDecision"),
+                                        "allow")
+                    self.assertEqual(self.pr_verdict(self.pr(ev))[0], "deny")
+                    self.assertFalse(self.items()[0].get("consumed"))
+        same = self.event(tool_input={"command": JUDGE, "description": "again", "timeout": 9, "run_in_background": False})
+        self.assertEqual(self.verdict(self.pre(same))[0], "allow")
+
+    def test_a_link_to_the_same_folder(self):
+        self.block()
+        self.decide(by="user")
+        link = self.t.root / "Projects" / "link"
+        link.symlink_to(self.repo)
+        self.assertEqual(self.verdict(self.pre(self.event(cwd=str(link))))[0], "allow")
+
+    def test_another_call_files_its_own_request(self):
+        self.block()
+        for n, (name, change) in enumerate(self.variants(), 2):
+            with self.subTest(name):
+                self.block(self.event(**change))
+                self.block(self.event(**change))
+                self.assertEqual(len(self.items()), n)
+
+    def test_two_open_approvals_each_serve_their_own(self):
+        other = self.event(cwd=str(self.t.root))
+        self.block()
+        self.block(other)
+        self.decide(by="user", which=0)
+        self.decide(by="user", which=1)
+        self.assertEqual(self.verdict(self.pre())[0], "allow")
+        self.assertEqual(self.verdict(self.pre(other))[0], "allow")
+
+    def test_an_mcp_tools_input_counts_in_full(self):
+        def ev(**extra):
+            return self.event(tool="mcp__x__run", tool_input={"to": "bob", **extra})
+        self.block(ev(description="one", timeout=1))
+        self.decide(by="user")
+        for change in ({"description": "two", "timeout": 1}, {"description": "one", "timeout": 2}, {}):
+            with self.subTest(change):
+                self.assertIsNone(self.pre(ev(**change)))
+        self.assertEqual(self.verdict(self.pre(ev(description="one", timeout=1)))[0], "allow")
+
+    def branch(self, name):
+        subprocess.run(["git", "-C", str(self.repo), "symbolic-ref", "HEAD", f"refs/heads/{name}"], check=True)
+
+    def test_branch(self):
+        self.block()
+        self.decide(by="user")
+        self.branch("other")
+        self.assertIsNone(self.pre())
+        self.branch("feat")
+        self.assertEqual(self.verdict(self.pre())[0], "allow")
+
+    def test_floor(self):
+        """In one folder and on one branch, as for `rm -r build`."""
+        for mode in ("auto", "acceptEdits"):
+            with self.subTest(mode):
+                self.pre(self.event(FLOOR, mode=mode))
+                n = len(self.items())
+                self.decide(by="user")
+                self.assertEqual(self.verdict(self.pre(self.event(FLOOR, mode=mode, cwd=str(self.t.root))))[0], "deny")
+                self.branch("other")
+                self.assertEqual(self.verdict(self.pre(self.event(FLOOR, mode=mode)))[0], "deny")
+                self.assertEqual([i["category"] for i in self.items()[n:]], ["floor"] * 2)
+                self.branch("feat")
+                self.assertEqual(self.verdict(self.pre(self.event(FLOOR, mode=mode)))[0], "allow")
+                for i in self.items()[n:]:
+                    queue.decide(self.cfg, i["id"], "deny", "once", "user", "no")
+                    queue.claim(self.cfg, i["id"])
+
+    def test_only_its_own_run_closes_an_item(self):
+        self.block()
+        gate.ran(self.cfg, self.event(cwd=str(self.t.root)))
+        self.assertEqual(self.items()[0]["status"], "escalated")
+
+
 class OldQueueTest(AutoBase):
     """Items from before 0.3.0, when a block had a status of its own and the policy's category."""
 
@@ -421,7 +565,9 @@ class OldQueueTest(AutoBase):
         self.assertIn(p, run_cli("pending", sid=None)[1])
         self.assertEqual(self.categories(), [("auto", "escalated")])
         self.decide(by="user")
-        self.assertEqual(self.verdict(self.pre())[0], "allow")
+        self.assertIsNone(self.pre())  # it doesn't say in which folder: the classifier, and then a new request
+        self.block()
+        self.assertEqual(self.categories(), [("auto", "decided"), ("auto", "escalated")])
 
     def test_the_master_cannot_approve_it(self):
         self.old()
@@ -429,7 +575,7 @@ class OldQueueTest(AutoBase):
             self.decide()
         self.assertEqual(self.categories(), [("judge", "blocked_auto")])
         self.decide(by="user")
-        self.assertEqual(self.verdict(self.pre())[0], "allow")
+        self.assertEqual(self.categories(), [("auto", "decided")])
 
     def test_a_floor_one_stays_floor(self):
         self.old("floor")

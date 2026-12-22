@@ -55,6 +55,19 @@ def fingerprint(tool: str, tool_input: dict) -> str:
     return hashlib.sha1(canon.encode()).hexdigest()
 
 
+def same_input(tool, a, b) -> bool:
+    """Is it the same input in full, as the user saw it? The fingerprint is looser. Only what can't change what a Bash
+    call does is left out: its description, and its timeout, which can only end it sooner. run_in_background counts: such
+    a call outlives the turn, and has no time limit."""
+    def seen(inp):
+        inp = dict(inp or {})
+        if tool == "Bash":
+            inp = {k: v for k, v in inp.items() if k not in ("description", "timeout")
+                   and not (k in ("run_in_background", "dangerouslyDisableSandbox") and not v)}
+        return json.dumps(inp, sort_keys=True)
+    return seen(a) == seen(b)
+
+
 def _next_id(cfg, prefix):
     with store.locked(_dir(cfg) / ".seq", {"n": 0}) as seq:
         seq["n"] = int(seq.get("n", 0)) + 1
@@ -312,32 +325,37 @@ def claim_follow_up(cfg, session_id, fp, lineage=(), within=30, call=None, promp
     return None
 
 
-def find_decision(cfg, session_id, fp, lineage=()):
+def find_decision(cfg, session_id, fp, lineage=(), accept=None):
     """A decided permission for this session and fingerprint that still applies: an unconsumed `once`
     decision or a `session` grant. Newest wins.
 
     `lineage` holds the session's earlier ids (a resumed session has a new id): an unconsumed `once` decision
     filed under one of them still applies, since the retry it was granted for arrives under the new id.
-    A `session` grant stays with the exact id it was given to."""
+    A `session` grant stays with the exact id it was given to. `accept`: a further test of the item. An approval that
+    fails it is passed over; a denial that does ends the search, as nothing older may outdo it."""
     for it in reversed(list_items(cfg, "decided")):
         if it.get("type") != "permission" or it.get("fingerprint") != fp:
             continue
         d = it.get("decision") or {}
         if it.get("sessionId") == session_id:
-            if d.get("scope") == "session" or not it.get("consumed"):
-                return it
-        elif it.get("sessionId") in lineage and d.get("scope") == "once" and not it.get("consumed"):
+            applies = d.get("scope") == "session" or not it.get("consumed")
+        else:
+            applies = it.get("sessionId") in lineage and d.get("scope") == "once" and not it.get("consumed")
+        if applies and (not accept or accept(it)):
             return it
+        if applies and d.get("behavior") != "allow":
+            return None
     return None
 
 
-def find_open(cfg, session_id, fp, lineage=(), category=None):
-    """`category`: only an item of this one. A call can have one for the user and one for the master."""
+def find_open(cfg, session_id, fp, lineage=(), category=None, accept=None):
+    """`category`: only an item of this one. A call can have one for the user and one for the master. `accept`: a further
+    test of the item."""
     ids = {session_id, *lineage}
     for it in list_items(cfg):
         if (it.get("status") in OPEN and it.get("sessionId") in ids
                 and it.get("type") == "permission" and it.get("fingerprint") == fp
-                and category in (None, it.get("category"))):
+                and category in (None, it.get("category")) and (not accept or accept(it))):
             return it
     return None
 

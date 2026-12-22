@@ -186,8 +186,10 @@ class GateTest(unittest.TestCase):
         self.assertIn("Don't wait", h["permissionDecisionReason"])
         self.assertEqual(item["status"], "escalated")
         self.assertEqual(item["escalation"]["why"], "floor: floor:push")
-        gate.pre_tool_use(self.cfg, self.event("cd sub &&  git push"))
+        gate.pre_tool_use(self.cfg, self.event("cd sub && git push"))
         self.assertEqual(len(queue.list(self.cfg)), 1)
+        gate.pre_tool_use(self.cfg, self.event("cd sub &&  git push"))  # not what the user is shown: spaces can count
+        self.assertEqual(len(queue.list(self.cfg)), 2)
 
     def test_pre_tool_use_non_floor_passes(self):
         self.assertIsNone(gate.pre_tool_use(self.cfg, self.event("touch x")))

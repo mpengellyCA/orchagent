@@ -118,6 +118,10 @@ def _decision_out(cfg, item):
     """PermissionRequest output for a decision this call has claimed."""
     d = item["decision"]
     if d["behavior"] == "allow":
+        held = None if d.get("by") == "user" else _held_for_user(
+            cfg, item["sessionId"], sessions.managed_entry(cfg, item["sessionId"]), item["fingerprint"])
+        if held:
+            return _pr_out("deny", queued_message(held, cfg))
         if item.get("rule") == review.RULE:
             if not _review_current(cfg, item):
                 return _pr_out("deny", CHANGED_AGAIN.format(id=item["id"]))
@@ -152,8 +156,8 @@ def _claim_decision(cfg, sid, entry, fp, accept=None, by=None, call=None):
     filed under the session's earlier ids count: a woken background session comes back under a new id."""
     lineage = sessions.lineage(entry) - {sid}
     for _ in range(8):
-        hit = queue.find_decision(cfg, sid, fp, lineage)
-        if not hit or (accept and not accept(hit)):
+        hit = queue.find_decision(cfg, sid, fp, lineage, accept)
+        if not hit:
             return None
         if queue.claim(cfg, hit["id"], by=by, call=call):
             return hit
@@ -164,11 +168,34 @@ def _auto(event):
     return event.get("permission_mode") == "auto"
 
 
-def _past_classifier(item):
-    """May this decision stand in for auto mode's classifier? Only the user's approval of a call it stopped may: not the
-    master's, given when the session was in another mode, nor one of a floor call. A denial counts whoever gave it."""
-    d = item.get("decision") or {}
-    return d.get("behavior") == "deny" or item.get("category") == "auto" and d.get("by") == "user"
+def _same_call(tool, inp, cwd):
+    """A test for queue items: is this the very call that the user was shown? The fingerprint says only that it reads
+    alike: the same text does something else in another folder or on another branch."""
+    branch = functools.cache(lambda: _branch(cwd))
+
+    def same(item):
+        return bool(item.get("cwd")) and os.path.realpath(item["cwd"]) == os.path.realpath(cwd) and \
+            queue.same_input(tool, item.get("input"), inp) and \
+            (tool != "Bash" or not item.get("branch") or item["branch"] == branch())
+    return same
+
+
+def _denied(item):
+    return (item.get("decision") or {}).get("behavior") == "deny"
+
+
+def _past_classifier(same):
+    """A test for decisions: may it stand in for auto mode's classifier? Only the user's approval of the very call it
+    stopped may: not the master's, given when the session was in another mode, nor one of a floor call. A denial counts
+    whoever gave it, for what."""
+    return lambda item: _denied(item) or \
+        item.get("category") == "auto" and item["decision"].get("by") == "user" and same(item)
+
+
+def _held_for_user(cfg, sid, entry, fp):
+    """The open item of a call that auto mode stopped. While there is one, only the user's approval carries the call on,
+    whatever mode the session is in now. By fingerprint: a small change to the call is no way around it."""
+    return queue.find_open(cfg, sid, fp, sessions.lineage(entry), "auto")
 
 
 def is_interactive(entry):
@@ -211,7 +238,11 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
     sid, entry, cwd, tool, inp, project = ctx
     fp = queue.fingerprint(tool, inp)
     started = clock()
-    auto = _auto(event)
+    auto, same = _auto(event), _same_call(tool, inp, cwd)
+    held = None if auto else _held_for_user(cfg, sid, entry, fp)
+
+    def users(hit):
+        return hit["decision"].get("by") == "user" and (hit.get("category") not in queue.USER_ONLY or same(hit))
 
     @functools.cache
     def check():
@@ -219,16 +250,19 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
         return branch, policy.evaluate(cfg, project, tool, inp, cwd, branch)
 
     def fits(hit):
+        if _denied(hit):
+            return True
         if hit.get("category") == "auto":  # the user approved it as an ordinary call
-            return check()[1].category not in ("floor", "deny")
-        return not auto or _past_classifier(hit) or \
-            hit.get("category") == "floor" and check()[1].category == "floor"
+            return same(hit) and check()[1].category not in ("floor", "deny")
+        if hit.get("category") == "floor":
+            return same(hit) and (not auto or check()[1].category == "floor")
+        return not auto and not held
 
     # 1. retry fast path
     hit = _claim_decision(cfg, sid, entry, fp, accept=fits) or \
         queue.claim_follow_up(cfg, sid, fp, sessions.lineage(entry) - {sid}, call=event.get("tool_use_id"),
                               prompt=event.get("prompt_id"), last=sessions.live_get(cfg, sid).get("followUp"),
-                              accept=(lambda h: h["decision"].get("by") == "user") if auto else None)
+                              accept=users if auto or held else None)
     if hit:
         return _decision_out(cfg, hit)
 
@@ -245,7 +279,12 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
             v = policy.Verdict("judge", review.RULE)
     if auto and v.category != "floor" and not extra:  # Claude Code wants a yes: from the user, also for routine calls
         v = policy.Verdict("auto", "auto:asked")
-    if v.category == "allow":
+    if held and v.category != "floor" and not _user_present(cfg, sid):
+        if sessions.master_alive(cfg) or _in_tmux(entry):
+            return _pr_out("deny", queued_message(held, cfg))
+        queue.mark_prompted(cfg, held["id"])
+        return None
+    if v.category == "allow" and not held:
         queue._log(cfg, "policy_allow", sessionId=sid, project=project, tool=tool, rule=v.rule, by="policy")
         return _pr_out("allow")
 
@@ -255,7 +294,8 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
         return None
 
     # 4. queue it (one open item per fingerprint)
-    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), v.category)
+    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), v.category,
+                           same if v.category in queue.USER_ONLY else None)
     if item and extra and item.get("reviewHashes") != extra["reviewHashes"] and \
             not queue.update_open(cfg, item["id"], extra):  # the code changed since it was queued
         item = None  # decided meanwhile: that decision was on the code as it was; this is a new request
@@ -498,11 +538,11 @@ def pre_tool_use(cfg, event, *, clock=time.monotonic, sleep=time.sleep, judge=ju
     v, res = _checked(cfg, event, ctx)
     fp = queue.fingerprint(tool, inp)
     if not res and _auto(event):
-        hit = _claim_early(cfg, event, sid, entry, fp, accept=_past_classifier)
+        hit = _claim_early(cfg, event, sid, entry, fp, accept=_past_classifier(_same_call(tool, inp, cwd)))
         res = _ptu_decision(hit) if hit else None
     elif not res:
         # blocked in auto mode, and the mode changed since: it stays the user's, whatever this mode would do
-        item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), "auto")
+        item = _held_for_user(cfg, sid, entry, fp)
         res = _ptu_out("deny", queued_message(item, cfg)) if item else None
     if not res and v.category == "judge" and _in_tmux(entry) and event.get("permission_mode") in EARLY_MODES and \
             (tool in EARLY_TOOLS or tool.startswith("mcp__")):
@@ -524,10 +564,11 @@ def _claim_early(cfg, event, sid, entry, fp, accept=None):
 def _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started):
     """A `judge` call that passed the checks: use its decision, or queue it and hold."""
     sid, entry, cwd, tool, inp, project = ctx
-    fp = queue.fingerprint(tool, inp)
+    fp, same = queue.fingerprint(tool, inp), _same_call(tool, inp, cwd)
 
     def use():
-        hit = _claim_early(cfg, event, sid, entry, fp)
+        hit = _claim_early(cfg, event, sid, entry, fp, accept=lambda h: _denied(h) or same(h)
+                           or h.get("category") not in queue.USER_ONLY)
         return _ptu_decision(hit) if hit else None
 
     def settle(cur):
@@ -536,6 +577,9 @@ def _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started):
         res = _checked(cfg, event, ctx)[1]
         if res:
             return res, False
+        held = _held_for_user(cfg, sid, entry, fp)  # a parallel call was blocked meanwhile
+        if held:
+            return _ptu_out("deny", queued_message(held, cfg)), False
         res = use()
         return res or _ptu_out("deny", NOT_DECIDED.format(id=cur["id"])), bool(res)
 
@@ -558,7 +602,7 @@ def _checked(cfg, event, ctx):
     sid, entry, cwd, tool, inp, project = ctx
     branch = _branch(cwd) if tool == "Bash" else None
     v = policy.evaluate(cfg, project, tool, inp, cwd, branch)
-    fp = queue.fingerprint(tool, inp)
+    fp, same = queue.fingerprint(tool, inp), _same_call(tool, inp, cwd)
     # for the others PermissionRequest says it, if Claude Code asks: in auto mode it doesn't
     if v.category == "deny" and (_in_tmux(entry) or _auto(event)):
         return v, _ptu_out("deny", f"orchAgent policy never allows this ({v.rule}). Find another way.")
@@ -583,8 +627,9 @@ def _checked(cfg, event, ctx):
                 review.accept(cfg, hit)
                 if review.runner_only(policy.Verdict("allow", v.rule, v.allows)):
                     review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
-                if _auto(event) and hit["decision"].get("by") != "user":
-                    return v, None  # the code is fine, says the master: whether the call is, the classifier judges
+                if not (hit["decision"].get("by") == "user" and same(hit)) and \
+                        (_auto(event) or _held_for_user(cfg, sid, entry, fp)):
+                    return v, None  # the code is fine, says the master: whether the call is, others decide
             return v, _ptu_decision(hit)
         # queued here, as a floor request is: Claude Code answers a PreToolUse ask with its own dialog and no
         # PermissionRequest (seen in auto mode, 2026-12-21), so asking would leave a background session
@@ -608,13 +653,13 @@ def _checked(cfg, event, ctx):
         return v, None
     # only an approval given for a floor request unlocks a floor call: not a master/judge approval, and not a
     # user's approval of the same command when it wasn't a floor (the branch or a symlink changed since)
-    hit = _claim_early(cfg, event, sid, entry, fp, accept=lambda h: h.get("category") == "floor")
+    hit = _claim_early(cfg, event, sid, entry, fp, accept=lambda h: h.get("category") == "floor" and (_denied(h) or same(h)))
     if hit:
         return v, _ptu_decision(hit)
-    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), "floor")
+    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), "floor", same)
     if not item:
-        item = queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, fingerprint=fp,
-                            category="floor", rule=v.rule)
+        item = queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch,
+                            fingerprint=fp, category="floor", rule=v.rule)
     if item.get("status") != "escalated":
         item = queue.escalate(cfg, item["id"], f"floor: {v.rule}")
     if sessions.master_alive(cfg):
@@ -633,10 +678,10 @@ def permission_denied(cfg, event):
         return
     sid, entry, cwd, tool, inp, project = ctx
     fp, lineage = queue.fingerprint(tool, inp), sessions.lineage(entry) - {sid}
-    branch = _branch(cwd)
+    branch, same = _branch(cwd), _same_call(tool, inp, cwd)
     with store.locked(cfg.state_dir / "locks" / "auto-blocked", None, write=False):  # parallel calls
-        hit = queue.find_decision(cfg, sid, fp, lineage)
-        if queue.find_open(cfg, sid, fp, lineage, "auto") or hit and _past_classifier(hit):
+        if queue.find_open(cfg, sid, fp, lineage, "auto", same) or \
+                queue.find_decision(cfg, sid, fp, lineage, _past_classifier(same)):
             return  # with the user, or decided while the classifier was at it: the retry uses that
         item = queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch,
                             fingerprint=fp, category="auto", rule="auto:blocked")
@@ -649,8 +694,9 @@ def ran(cfg, event):
     through, or the user said yes in the dialog)."""
     ctx = _context(cfg, event)
     if ctx:
-        sid, entry, _, tool, inp, _ = ctx
-        item = queue.find_open(cfg, sid, queue.fingerprint(tool, inp), sessions.lineage(entry), "auto")
+        sid, entry, cwd, tool, inp, _ = ctx
+        item = queue.find_open(cfg, sid, queue.fingerprint(tool, inp), sessions.lineage(entry), "auto",
+                               _same_call(tool, inp, cwd))
         if item:
             queue.mark_answered_locally(cfg, item["id"], "the call ran: a later try was let through")
 
