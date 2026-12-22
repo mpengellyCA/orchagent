@@ -2,7 +2,9 @@
 Kitty, notify-send and tmux are fakes, and the time is given: nothing is opened, sent or waited for."""
 import json
 import os
+import random
 import stat
+import string
 import threading
 import time
 import unittest
@@ -15,6 +17,7 @@ from tests.test_tmux_sessions import FakeTime, FakeTmux
 from orchagent import attention, events, kitty, launcher, mailbox, queue, sessions, store, tmux_sessions, tmuxctl
 
 SOCKET = "unix:@kitty-1"
+AWS = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"  # the example key of its documentation
 
 
 class Base(unittest.TestCase):
@@ -562,14 +565,25 @@ class TextTest(Base):
                        "AKIAIOSFODNN7EXAMPLE", "DB_PASSWORD='hunter2 x'", "password: Secret-hunter2", "password = Password:hunter2",
                        "token: token-hunter2", "password: token hunter2", "secret: token: hunter2", '"password": "hunter2"',
                        "password: bearer hunter2", "3f786850e387550fdab836ed7e6dc881de23001b",
-                       "550e8400-e29b-41d4-a716-446655440000", "aB3-xY9_kL2-pQ7rT", "x/aB3xY9kL2pQ7/y"):
+                       "550e8400-e29b-41d4-a716-446655440000", "aB3-xY9_kL2-pQ7rT", "x/aB3xY9kL2pQ7/y",
+                       f"NAME={AWS}", f"key={AWS}", f"--key={AWS}", f"{AWS}.", f"{AWS}, or not", "qWeRtYuIoPaSdFgHjK7l",
+                       "q83vEjRWeJCrzeSNFZkA==", "dQw4WgXcQabcdefghijk", "abcdefgh3jklmnopqrst"):
             with self.subTest(secret):
                 self.ask(f"Use {secret} for it?")
                 self.master(False)
                 text = attention.due(self.cfg, self.now)[-1][2]
                 self.assertNotIn("hunter2", text)
                 self.assertNotIn(secret, text)
+                self.assertNotIn(AWS, text)
                 self.assertIn("***", text)
+
+    def test_random_keys_are_masked(self):
+        rng = random.Random(1)
+        for chars, length, most in (("+/", 20, 5), ("+/", 32, 1.5), ("+/", 40, 0.5), ("-_", 20, 5), ("", 20, 5)):
+            keys = ["".join(rng.choices(string.ascii_letters + string.digits + chars, k=length)) for _ in range(2000)]
+            for text in ("Use %s now", "Use %s.", "key=%s"):
+                shown = sum(k in attention._said(text % k) for k in keys) / 20
+                self.assertLessEqual(shown, most, (chars, length, text))
 
     def test_a_huge_text_costs_nothing(self):
         for text in ("token" * 8_000, "password" * 5_000, "secret-" * 6_000, "token: " * 6_000, "token=token " * 4_000,
@@ -591,6 +605,9 @@ class TextTest(Base):
         for text in ("src/checkout/components/PaymentButton2.tsx", "database/migrations/2026_12_22_101500_create_x.php",
                      "tests/e2e/checkout.spec.ts", "resources/js/i18n/en.json", "public/images/hero-1920x1080.png",
                      "app/Http/Controllers/Api/V2Controller.php", "kubernetes/v1beta1/deployment.yaml",
+                     "tests/e2e/login-v2-e2e.spec.ts", "backup-20261222T101500Z.sql", "fix/i18n-e2e-tests",
+                     "src/components/Base64EncoderV2Test.php", "docs/README-for-Laravel13.md",
+                     "app/Http/Controllers/Api/V2/ReportV2Controllers.php", "k8s/overlays/prod/deployment-v1beta1.yaml",
                      "feature/2026-fix-checkout-flow", "docs/specs/2026-12-22-tmux-kitty-sessions-design.md"):
             self.assertEqual(attention._said(f"Delete {text}?"), f"Delete {text}?")
 

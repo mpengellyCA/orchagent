@@ -32,17 +32,24 @@ NAMED = rf"{KEYWORD}[\w-]*[\"']?"
 SECRET = re.compile(rf"://[^\s/@]+@"                                                  # user:password@host
                     # after "=" or ":" whatever follows; without one, the next word unless that is a keyword itself
                     rf"|{NAMED}(?:\s*[=:]\s*(?:{NAMED}[\s=:]+(?:is\s+)?)*|\s+(?!{KEYWORD})(?:is\s+)?){VALUE}"
-                    r"|\b(?:gh[opsu]|github_pat|glpat|sk|xox[a-z])[_-][\w-]{8,}|\b(?:AKIA|ASIA)[A-Z0-9]{12,}"
-                    r"|(?<![\w+/=.-])(?=\S*\d)(?=\S*[a-z])(?=\S*[A-Z])[A-Za-z0-9+/]{40}(?![\w+/.-])")  # an AWS secret key
+                    r"|\b(?:gh[opsu]|github_pat|glpat|sk|xox[a-z])[_-][\w-]{8,}|\b(?:AKIA|ASIA)[A-Z0-9]{12,}")
 LONG = re.compile(r"[\w+/=.-]{12,}")
-PART = re.compile(r"[\w+=-]{12,}")  # of a path or a file name
 SWITCH = re.compile(r"(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])")
+MIXED = re.compile(r"[A-Za-z]\d+[A-Za-z]|\d[A-Za-z]+\d")
+# what the names of files and branches are made of, between "/", ".", "-" and "_"
+PLAIN = re.compile(r"[a-z]*\d{0,4}|[A-Z]{1,12}\d{0,4}|\d+"
+                   r"|[a-z]*(?:[A-Z]{1,3}[a-z]{2,}\d{0,3}|V\d{1,2})+"  # camel case: Base64EncoderV2Test
+                   r"|[a-z]\d{1,2}[a-z]|\d{1,5}x\d{1,5}|v\d{1,2}(?:alpha|beta|rc)\d{1,2}|\d{8}T\d{4,6}Z?")  # e2e, i18n
 
 
 def _random(word):
-    """Does it hold a key or a hash: letters and digits that take turns, in one part of a path? Unlike V2Controller,
-    e2e or 1920x1080."""
-    return any(len(SWITCH.findall(part)) > 2 for part in PART.findall(word))
+    """Does it hold a key or a hash? Then letters and digits take turns, or a long word has capitals, small letters and
+    digits, and it isn't made of the parts of a file name."""
+    if len(word) >= 20:
+        mixed = MIXED.search(word) or all(re.search(chars, word) for chars in ("[a-z]", "[A-Z]", r"\d"))
+    else:
+        mixed = any(len(p) >= 12 and len(SWITCH.findall(p)) > 2 for p in re.split(r"[/.]", word))
+    return bool(mixed) and not all(PLAIN.fullmatch(p) for p in re.split(r"[/._-]", word))
 
 
 class Need(NamedTuple):

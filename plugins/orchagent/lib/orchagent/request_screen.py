@@ -18,6 +18,9 @@ GUARD_SECONDS = 1.0    # keys this soon after something new is drawn were meant 
 SETTLE_SECONDS = 0.05  # a key counts once nothing has followed it for this long,
 QUIET_SECONDS = 0.3    # and if nothing came this long before it: a held key repeats faster
 TYPING_SECONDS = 0.01  # the same in a typed line, where only text sent by a program comes this fast
+PAUSE_SECONDS = 1.0    # a message is closed by a key after a pause this long, not by someone who types on
+BRIEF_SECONDS = 4.0    # how long a message stays that only says why the screen closes,
+NOTICE_SECONDS = 60.0  # and any other: while it is open, nothing is typed into the session
 PASTE_SECONDS = 2.0    # how long the end of a paste may take to follow
 PASTE = (b"\x1b[200~", b"\x1b[201~")  # what a terminal puts around pasted text
 MODES = "\x1b[?7l\x1b[?2004h"       # no wrapping by the terminal; mark pasted text
@@ -188,6 +191,10 @@ def _keys(item, complete, more, back, width):
 
 # ---------------------------------------------------------------- the terminal
 
+class Settled(Exception):
+    """The item was settled somewhere else while the user typed: (what happened, what they had typed)."""
+
+
 class Term:
     """A terminal in single-key mode; made by terminal(). EOFError when it is gone."""
 
@@ -196,12 +203,13 @@ class Term:
         self.began = self.last = 0.0  # when the latest burst of input began, and when input last arrived
         self.on_input = None          # called once, at the first input
 
-    def read_key(self) -> str:
-        """The next key pressed by itself. "" for anything else: a held key, pasted text, an escape sequence
-        (arrows, mouse), or half a second without input, so that the caller sees a new window size."""
-        before = self.last
+    def read_key(self, quiet=None) -> str:
+        """The next key pressed by itself, `quiet` seconds after other input. "" for anything else: a held key, pasted
+        text, an escape sequence (arrows, mouse), or half a second without input, so that the caller sees a new window
+        size or a settled item."""
+        before, quiet = self.last, QUIET_SECONDS if quiet is None else quiet
         text = self._burst(0.5, SETTLE_SECONDS).decode("utf-8", "replace")
-        return text if len(text) == 1 and text != "\x1b" and self.began - before >= QUIET_SECONDS else ""
+        return text if len(text) == 1 and text != "\x1b" and self.began - before >= quiet else ""
 
     def _burst(self, timeout, settle):
         """What arrives together, with less than `settle` between its parts; a bracketed paste as a whole. b"" when
@@ -224,11 +232,13 @@ class Term:
             raise EOFError from None
         return data
 
-    def read_line(self, prompt: str) -> str:
+    def read_line(self, prompt: str, stop) -> str:
         """A line typed by the user; "" when they cancel it with Escape or Ctrl-C. Pasted text becomes part of the
-        line: only Enter by itself ends it."""
+        line: only Enter by itself ends it. Settled as soon as stop() returns what happened."""
         typed, data = "", b"."
         while True:
+            if what := stop():
+                raise Settled(what, typed)
             if data:  # the end of the line, as much as fits
                 left, tail = self.size()[0] - 1 - len(prompt), []
                 for cell in reversed(_cells(typed, prose=True)):
@@ -354,33 +364,77 @@ def _draw(term, rows):
     term.write("\x1b[2J\x1b[H" + "\r\n".join(rows) + "\r\n")
 
 
-def notice(term, text) -> None:
-    """Show a message until a key is pressed."""
-    _draw(term, _rows(text, max(term.size()[0] - 1, 12)) + ["", " Press any key."])
+def notice(term, text, seconds=NOTICE_SECONDS) -> None:
+    """Show a message until a key is pressed, or for so many seconds."""
+    width, height = term.size()
+    _draw(term, _rows(text, max(width - 1, 12))[:max(height - 3, 1)] + ["", " Press any key."])
     term.flush()
-    while not term.read_key():
-        pass
+    began = term.clock()
+    while term.clock() < began + seconds:
+        if term.read_key(PAUSE_SECONDS) and term.clock() >= began + PAUSE_SECONDS:
+            break
+
+
+def _settled(cfg, key, item_id):
+    """What happened to an item that no longer needs the user here, or ""."""
+    if ended := _ended(cfg, key):
+        return ended
+    item = queue.get(cfg, item_id)
+    if not item:
+        return f"{item_id} was withdrawn"
+    status, by = item.get("status"), item.get("answeredBy")
+    if status in queue.OPEN:
+        return ""
+    if status == "decided":
+        decision = item.get("decision") or {}
+        status, by = "approved" if decision.get("behavior") == "allow" else "denied", decision.get("by")
+    if status in ("answered", "approved", "denied"):
+        who = {"user": " by you elsewhere", "master": " by orchAgent", "judge": " by the offline judge"}.get(by, "")
+        return f"{item_id} was {status}{who}"
+    if status in ("answered_in_session", "answered_locally"):
+        return f"{item_id} was answered in the session"
+    if status == "prompted":
+        return f"{item_id} is now asked in the session"
+    return f"{item_id} is no longer open ({str(status).replace('_', ' ')})"
+
+
+def _ended(cfg, key):
+    return "" if any(e.get("key") == key for e in sessions.active_entries(cfg)) else "This session has ended"
 
 
 def run(cfg, entry, term) -> int:
     """Go through the session's open items. Returns the exit code."""
-    seen = set()
+    seen, said = set(), ""  # said: what happened to the last item, until the user is told
     while True:
+        entry = next((e for e in sessions.active_entries(cfg) if e.get("key") == entry["key"]), entry)  # a new id
+        if ended := _ended(cfg, entry["key"]):
+            notice(term, f"{ended}.", BRIEF_SECONDS)
+            return 0
         items = [i for i in items_for(cfg, entry) if i["id"] not in seen]
         if not items:
+            if said:
+                notice(term, f"{said}.", BRIEF_SECONDS)
+                said = ""
+                continue  # something may have come meanwhile
             if not seen:
                 notice(term, f"Nothing needs you in {entry.get('name') or entry['key']}.")
             return 0
         count = f"{len(seen) + 1} of {len(seen) + len(items)}" if len(seen) + len(items) > 1 else ""
-        if not _show(cfg, entry["key"], term, items[0], count):
+        left = _show(cfg, entry["key"], term, items[0], count, said)
+        if left is None:
             return 0
         seen.add(items[0]["id"])
+        said = left
 
 
-def _show(cfg, key, term, item, count):
-    """One item, until it is answered or left. False when the user wants the session instead of the next item."""
+def _show(cfg, key, term, item, count, changed):
+    """One item, until it is answered or left: "", or what happened to it elsewhere. None when the user wants the
+    session instead of the next item. `changed`: what to tell the user above the keys."""
+    def settled():
+        return _settled(cfg, key, item["id"])
+
     size = views = None      # None: (re)start at page 1
-    page, complete, draw, guarded, changed = 0, False, True, True, ""
+    page, complete, draw, guarded = 0, False, True, True
     ready = 0.0
     while True:
         if size != term.size():
@@ -394,7 +448,7 @@ def _show(cfg, key, term, item, count):
                 of = f"page {page + 1} of {len(views)}" if len(views) > 1 else ""
                 if page == len(views) - 1 and not complete:
                     complete = guarded = True  # now `a` works: not for a key meant to turn the page
-                status = " · ".join(filter(None, (changed, count, of)))
+                status = " · ".join(filter(None, (count, of, changed)))[:width - 1]
                 _draw(term, [*views[page].split("\n"), "", *([" " + status] if status else []),
                              *_keys(item, complete, page + 1 < len(views), page > 0, width)])
             else:
@@ -404,19 +458,28 @@ def _show(cfg, key, term, item, count):
             term.flush()
             ready, guarded = term.clock() + GUARD_SECONDS + SETTLE_SECONDS, False
         pressed = term.read_key()
+        if what := settled():
+            return what
         if not pressed or term.clock() < ready or size != term.size():
             continue
         if pressed in ("s", "\x03"):
-            return False
+            return None
         if pressed == "q":
-            return True
+            return ""
         if pressed == " " and page + 1 < len(views):
             page, draw = page + 1, True
             continue
         if pressed == "b" and page:
             page, draw = page - 1, True
             continue
-        act = _action(cfg, term, item, pressed, complete) if views else None
+        try:
+            act = _action(cfg, term, item, pressed, complete, settled) if views else None
+        except Settled as e:
+            what, typed = e.args
+            if not typed.strip():
+                return what
+            notice(term, [f"{what} while you were typing.\n\nNot sent: ", Prose(typed)])
+            return ""
         if act is None:
             continue
         if act:
@@ -425,26 +488,26 @@ def _show(cfg, key, term, item, count):
             if problem:
                 notice(term, problem)
             if not now:
-                return True
+                return ""
             item, size, changed = now, None, "changed, read it again"
         draw = guarded = True
 
 
-def _action(cfg, term, item, pressed, complete):
+def _action(cfg, term, item, pressed, complete, settled):
     """What a key does to the item, as a function to call; None for nothing, False when a prompt was left empty."""
     if item.get("type") != "question":
         if pressed == "a" and complete:
             return lambda: cli.apply_decision(cfg, item["id"], "allow", "once", "user", "", shown=item)
         if pressed != "d":
             return None
-        reason = term.read_line(" Reason (empty: back): ").strip()
+        reason = term.read_line(" Reason (empty: back): ", settled).strip()
         return bool(reason) and (lambda: cli.apply_decision(cfg, item["id"], "deny", "once", "user", reason,
                                                             shown=item))
     options = item.get("options") or []
     if not complete:
         return None
     if pressed == "t":
-        text = term.read_line(" Answer (empty: back): ").strip()
+        text = term.read_line(" Answer (empty: back): ", settled).strip()
     elif len(options) < 10 and _option(options, pressed):
         text = pressed
     else:
@@ -472,7 +535,7 @@ def _carry_out(cfg, key, item, act):
             now = queue.get(cfg, item["id"])
             if now and now.get("status") in queue.OPEN:
                 return now, ""
-            return None, f"{item['id']} was already decided. Nothing was changed."
+            return None, f"{_settled(cfg, key, item['id'])} just before your answer, which was not sent."
         except Exception as e:
             now = queue.get(cfg, item["id"]) or {}
             if now.get("status") in queue.OPEN:

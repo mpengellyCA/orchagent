@@ -41,7 +41,7 @@ class ScriptedTerm:
         self.out = ""
         self.prompts = []
 
-    def read_key(self):
+    def read_key(self, quiet=0):
         if self.ahead:
             return self.ahead.pop(0)
         if not self.keys:
@@ -54,9 +54,16 @@ class ScriptedTerm:
             return ""
         return key
 
-    def read_line(self, prompt):
+    def read_line(self, prompt, stop):
+        """A line, or (typed so far, function that is run before the next look at the item)."""
         self.prompts.append(prompt)
-        return self.lines.pop(0)
+        line = self.lines.pop(0)
+        if isinstance(line, tuple):
+            line, happens = line
+            happens()
+            if what := stop():
+                raise request_screen.Settled(what, line)
+        return line
 
     def write(self, text):
         self.out += text
@@ -358,18 +365,100 @@ class RunTest(Base):
         self.run_screen("2", "t", " ", "2")
         self.assertEqual(self.get(item)["answer"], "green")
 
-    def test_decided_elsewhere(self):
-        item = self.permission()
-        term = self.run_screen(lambda: queue.decide(self.cfg, item["id"], "deny", "once", "master", "not now"),
-                               "a", "x")
-        self.assertIn("already decided", term.frame())
-        self.assertEqual(self.get(item)["decision"]["by"], "master")
-        self.assertEqual(self.answered(), [])
+    IDLE = (5, lambda: None)  # no key for that long
 
-    def test_question_answered_elsewhere(self):
+    def test_settled_elsewhere_closes_by_itself(self):
+        def end(_):
+            with sessions.registry(self.cfg) as reg:
+                reg[0]["status"] = "retired"
+        def decide(*how):
+            return lambda i: queue.decide(self.cfg, i, how[0], "once", how[1], "")
+        for kind, settle, said in (
+                (self.permission, decide("deny", "master"), "was denied by orchAgent"),
+                (self.permission, decide("allow", "user"), "was approved by you elsewhere"),
+                (lambda: self.permission(category="judge"), decide("allow", "judge"), "was approved by the offline"),
+                (self.permission, lambda i: queue.mark_answered_locally(self.cfg, i), "was answered in the session"),
+                (self.permission, lambda i: queue.mark_prompted(self.cfg, i), "is now asked in the session"),
+                (self.permission, lambda i: queue._update(self.cfg, i, lambda x: x.update(status="blocked_auto")),
+                 "is no longer open (blocked auto)"),
+                (self.permission, lambda i: (self.cfg.state_dir / "queue" / f"{i}.json").unlink(), "was withdrawn"),
+                (self.question, lambda i: queue.answer(self.cfg, i, "red", "user"), "was answered by you elsewhere"),
+                (self.question, lambda i: queue.mark_answered_in_session(self.cfg, SID, "red"),
+                 "was answered in the session"),
+                (self.permission, end, "has ended")):
+            with self.subTest(said):
+                item = kind()
+                if said.endswith("offline"):
+                    queue._update(self.cfg, item["id"], lambda x: x.update(status="pending"))
+                term = self.run_screen(lambda: settle(item["id"]), self.IDLE)
+                self.assertIn(said, term.frame())
+                self.assertEqual(self.answered(), [])
+
+    def test_settled_elsewhere_shows_the_next_item(self):
+        first, second = self.permission("first command"), self.permission("second command")
+        seen = []
+        term = self.run_screen(lambda: queue.decide(self.cfg, first["id"], "deny", "once", "master", "no"),
+                               (0.5, "a"), lambda: seen.append(self.get(second)["status"]), "a")
+        self.assertEqual(seen, ["escalated"])  # the key was meant for the first
+        self.assertIn("second command", term.frames()[1])
+        self.assertIn("p1 was denied by orchAgent", term.frames()[1])
+        self.assertEqual((self.get(first)["decision"]["behavior"], self.get(second)["decision"]["behavior"]),
+                         ("deny", "allow"))
+
+    def test_an_item_that_comes_during_the_message_is_shown(self):
+        first = self.permission("first command")
+        term = self.run_screen(lambda: queue.decide(self.cfg, first["id"], "deny", "once", "master", "no"),
+                               (5, lambda: self.permission("second command")), "q")
+        self.assertIn("second command", term.frame())
+
+    def test_a_key_pressed_as_it_is_settled_does_nothing(self):
+        item = self.permission()
+        term = ScriptedTerm("a", self.IDLE)
+        read = term.read_key
+
+        def settled_first(quiet=0):
+            if term.keys[0] == "a":
+                queue.decide(self.cfg, item["id"], "deny", "once", "master", "no")
+            return read()
+        term.read_key = settled_first
+        request_screen.run(self.cfg, self.entry, term)
+        self.assertIn("was denied by orchAgent", term.frame())
+        self.assertEqual(self.get(item)["decision"]["by"], "master")
+
+    def test_settled_between_the_key_and_the_answer(self):
+        item, decide = self.permission(), cli.apply_decision
+
+        def late(*a, **kw):
+            queue.decide(self.cfg, item["id"], "deny", "once", "master", "no")
+            return decide(*a, **kw)
+        with mock.patch.object(cli, "apply_decision", late):
+            term = self.run_screen("a", (61, lambda: None))
+        self.assertIn("was denied by orchAgent", flat([term.frame()]))
+        self.assertEqual((self.get(item)["decision"]["by"], self.answered()), ("master", []))
+
+    def test_settled_while_typing(self):
+        for last in ((3, "x"), (61, lambda: None)):  # closed with a key, or by itself after a minute
+            item = self.question()
+            other = self.question("Another?")
+            answer = lambda: queue.answer(self.cfg, item["id"], "red", "master")
+            term = self.run_screen("t", (0.5, "x"), (30, lambda: None), last, "2", lines=[("purple \x1b", answer)])
+            told = flat([term.frames()[-2]])
+            self.assertIn(f"{item['id']} was answered by orchAgent", told)
+            self.assertIn("Not sent: purple", told)
+            self.assertIn("purple \\x1b", told)
+            self.assertIn("Another?", term.frame())
+            self.assertEqual((self.get(item)["answer"], self.get(other)["answer"]), ("red", "green"))
+
+    def test_settled_before_anything_was_typed(self):
         item = self.question()
-        self.run_screen(lambda: queue.answer(self.cfg, item["id"], "red", "master"), "2", "x")
-        self.assertEqual(self.get(item)["answer"], "red")
+        term = self.run_screen("t", self.IDLE, lines=[("", lambda: queue.answer(self.cfg, item["id"], "red", "user"))])
+        self.assertNotIn("Not sent", term.frame())
+
+    def test_no_message_stays_for_more_than_a_minute(self):
+        self.run_screen((61, lambda: None))  # nothing needs you
+        self.permission()
+        self.deliver.return_value = {"delivery": "left in its mailbox: a dialog is open"}
+        self.run_screen("a", (30, lambda: None), (31, lambda: None))
 
     def test_changed_since_drawn(self):
         item = self.permission("x" * 1500, category="judge", rule="judge:unreviewed-code", reviewHashes={"a": "1"})
@@ -398,7 +487,7 @@ class RunTest(Base):
         term = ScriptedTerm(" ", "a", "q")
         read = term.read_key
 
-        def resize_before_a():
+        def resize_before_a(quiet=0):
             if term.keys[0] == "a":
                 term.columns_rows = (50, 16)
             return read()
@@ -465,7 +554,8 @@ class RunTest(Base):
                 self.assertEqual(len(self.answered()), 1)
 
     def test_nothing_open(self):
-        self.entry["name"] = "fix\x1b login"
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["name"] = "fix\x1b login"
         term = self.run_screen("x")
         self.assertIn("Nothing", term.frame())
         self.assertIn("fix\\x1b login", term.frame())
@@ -1033,6 +1123,39 @@ os.rename({str(out) + "~"!r}, {str(out)!r})
         time.sleep(1.5)
         os.write(fd, b"q")
         self.expect(True, True, False)
+
+    @concurrently
+    def test_mail_goes_out_after_it_is_settled_elsewhere(self):
+        item, = self.tmux_session("a", "push-from-a")
+        _, shown = self.client("a", "--request")
+        self.wait(lambda: "approve once" in shown())
+        self.expect(True, False, True)
+        cli.apply_decision(self.cfg, item["id"], "deny", "once", "master", "no")
+        settled = time.monotonic()
+        self.wait(lambda: "was denied by orchAgent" in shown())
+        self.expect(True, False, False)
+        self.assertLess(time.monotonic() - settled, 15)
+
+    @concurrently
+    def test_typing_on_does_not_close_the_message(self):
+        item, _ = self.session("a", "git push", "git fetch")
+        fd, shown = self.open(SHORT)
+        os.write(fd, b"d")
+        self.wait(lambda: "Reason" in shown())
+        os.write(fd, b"use a P")
+        self.wait(lambda: shown().endswith("use a P"))
+        cli.apply_decision(self.cfg, item["id"], "allow", "once", "user", "")
+        self.wait(lambda: "Not sent: use a P" in shown())
+        for _ in range(8):  # slower than a held key
+            last = time.monotonic()
+            time.sleep(0.4)
+            os.write(fd, b"R")
+            if time.monotonic() - last > 0.9:
+                raise TooSlow
+        time.sleep(1.2)
+        self.assertNotIn("git fetch", shown())
+        os.write(fd, b"x")
+        self.wait(lambda: "git fetch" in shown())
 
     @concurrently
     def test_f8_over_a_session_in_use(self):
