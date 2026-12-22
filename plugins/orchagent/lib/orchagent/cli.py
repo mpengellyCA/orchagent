@@ -228,6 +228,11 @@ def cmd_pending(cfg, a):
         for r in it.get("review") or []:  # what the changed-code scan flagged, for the master to read
             where = f"{r.get('file')}:{r['line']}" if r.get("line") else r.get("file")
             print(f"         {where}  {r.get('why')}  | {' '.join(str(r.get('text') or '').split())[:90]}")
+        left_out = it.get("reviewLeftOut") or {}
+        if left_out:
+            named = ", ".join(f"{file} {count}" for file, count in list(left_out.items())[:3])
+            print(f"         {sum(left_out.values())} more flagged line(s) not listed: {named}"
+                  + (f" and {len(left_out) - 3} more file(s)" if len(left_out) > 3 else ""))
 
 
 def _git(cwd, *args):

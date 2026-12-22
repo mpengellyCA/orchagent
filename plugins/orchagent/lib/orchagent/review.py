@@ -45,6 +45,7 @@ RULE = "judge:unreviewed-code"
 BUDGET = 3.0            # seconds for one check; past it the run goes to the master
 MAX_LINE = 2000         # characters kept of a flagged line
 MAX_REPORT = 64 * 1024  # bytes of flagged lines kept for one run
+MAX_ENTRIES, FILE_ENTRIES = 200, 5  # flagged lines listed for one repo, and for one file in it
 MAX_TEXT = 2_000_000    # bytes of added code to scan
 MAX_COMMANDS = 40       # changed command lines to evaluate
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -307,6 +308,30 @@ def _flagged(path, line, why, text):
             **({"length": len(text)} if len(text) > MAX_LINE else {})}
 
 
+def _listed(report):
+    """The flagged lines to list, in their order. Harmless ones must not push others out, so first comes a line for
+    each reason, then for each file, then for each reason in each file; then up to FILE_ENTRIES a file."""
+    chosen = set()
+    for key in (lambda r: r["why"], lambda r: r["file"], lambda r: (r["file"], r["why"])):
+        have = {key(report[i]) for i in chosen}
+        for i, r in enumerate(report):
+            if key(r) not in have and len(chosen) < MAX_ENTRIES:
+                have.add(key(r))
+                chosen.add(i)
+    per = Counter(report[i]["file"] for i in chosen)
+    for i, r in enumerate(report):
+        if i not in chosen and per[r["file"]] < FILE_ENTRIES and len(chosen) < MAX_ENTRIES:
+            per[r["file"]] += 1
+            chosen.add(i)
+    return [report[i] for i in sorted(chosen)]
+
+
+def _reasons(report):
+    """The different reasons in a report, shortened for the summary."""
+    whys = {r["why"].split(" (")[0] for r in report}
+    return sorted({w if w.startswith(("floor:", "deny:")) else w.split(":")[0] for w in whys})
+
+
 def check(cfg, entry, cwd, project=None, branch=None):
     """None when the code this run would execute passes the guards; else a dict with what was flagged
     (report), the content hashes an approval would cover (hashes) and the repo (common)."""
@@ -483,15 +508,10 @@ def check(cfg, entry, cwd, project=None, branch=None):
     if not report:
         _save(cfg, entry, common, seen=started)  # everything changed before this was checked
         return None
-    shown, per = [], {}
-    for r in report:  # up to 5 lines a file, so every flagged file is listed (an approval covers them all)
-        per[r["file"]] = per.get(r["file"], 0) + 1
-        if per[r["file"]] <= 5:
-            shown.append(r)
-    shown = shown[:200]
+    shown = _listed(report)
     left_out = Counter(r["file"] for r in report) - Counter(r["file"] for r in shown)
-    return {"report": shown, "leftOut": dict(left_out), "flagged": len(report), "files": sorted(per), "hashes": hashes,
-            "common": common, "at": started}
+    return {"report": shown, "leftOut": dict(left_out), "flagged": len(report), "hashes": hashes,
+            "files": sorted({r["file"] for r in report}), "reasons": _reasons(report), "common": common, "at": started}
 
 
 RUN_CODE = re.compile(r"\.(py|pyx|js|mjs|cjs|jsx|ts|tsx|mts|cts|rb|php|go|rs|java|kt|scala|sh|bash|zsh|pl|"
@@ -612,8 +632,10 @@ def check_run(cfg, entry, cwd, command, project=None, branch=None):
             rel = os.path.relpath(_repo(d)[1], (_repo(cwd) or (None, cwd))[1]) if cwd else d
             for r in sub["report"]:
                 extra.append(dict(r, file=f"{rel}/{r['file']}"))
-            rv = rv or {"report": [], "leftOut": {}, "flagged": 0, "files": [], "hashes": {}, "common": sub["common"],
-                        "at": sub["at"]}
+            rv = rv or {"report": [], "leftOut": {}, "flagged": 0, "files": [], "reasons": [], "hashes": {},
+                        "common": sub["common"], "at": sub["at"]}
+            rv["files"] = rv["files"] + [f"{rel}/{f}" for f in sub["files"]]
+            rv["reasons"] = rv["reasons"] + sub["reasons"]
             rv["hashes"].update({f"{rel}/{k}": v for k, v in sub["hashes"].items()})
             rv["leftOut"].update({f"{rel}/{k}": n for k, n in sub["leftOut"].items()})
             rv["flagged"] += sub["flagged"]
@@ -623,11 +645,12 @@ def check_run(cfg, entry, cwd, command, project=None, branch=None):
     for seg in unknown:
         extra.append(_flagged(".", None, "a run in a folder that can't be known (cd $X)", seg))
     if not extra:
-        return rv and _capped(rv)
+        return rv and {**rv, "report": _shortened(rv["report"])}
     r0 = _repo(cwd) if cwd and os.path.isdir(cwd) else None
-    rv = rv or {"report": [], "leftOut": {}, "flagged": 0, "files": [], "hashes": {},
+    rv = rv or {"report": [], "leftOut": {}, "flagged": 0, "files": [], "reasons": [], "hashes": {},
                 "common": r0[0] if r0 else None, "at": time.time()}
-    rv["report"] = rv["report"] + extra
+    rv["report"] = _shortened(rv["report"] + extra)
+    rv["reasons"] = sorted({*rv["reasons"], *_reasons(extra)})
     rv["flagged"] += len(extra)
     rv["files"] = sorted(set(rv.get("files") or []) | {x["file"] for x in extra})
     for pl in outside:
@@ -636,21 +659,24 @@ def check_run(cfg, entry, cwd, command, project=None, branch=None):
     whole = hashlib.sha1(f"{cwd}\0{command}".encode("utf-8", "surrogateescape")).hexdigest()
     for seg in unknown:
         rv["hashes"]["@unknown-run:" + seg[:200]] = whole
-    return _capped(rv)
-
-
-def _capped(rv):
-    """Leave out the lines that go past MAX_REPORT; a shorter one after them may still fit."""
-    kept, size = [], 0
-    for r in rv["report"]:
-        length = len(r["text"].encode("utf-8", "replace"))
-        if size + length <= MAX_REPORT:
-            kept.append(r)
-            size += length
-        else:
-            rv["leftOut"][r["file"]] = rv["leftOut"].get(r["file"], 0) + 1
-    rv["report"] = kept
     return rv
+
+
+def _shortened(report):
+    """The report with its texts cut to MAX_REPORT bytes together, the longest first: long lines take no space from
+    the others, and no line is dropped."""
+    texts = [r["text"].encode("utf-8", "surrogatepass") for r in report]
+    out, left = list(report), MAX_REPORT
+    for n, i in enumerate(sorted(range(len(report)), key=lambda i: len(texts[i]))):
+        text, size = texts[i], min(len(texts[i]), left // (len(report) - n))
+        if size < len(text):
+            while size and text[size] & 0xC0 == 0x80:  # not inside a character
+                size -= 1
+            r = report[i]
+            out[i] = {**r, "text": text[:size].decode("utf-8", "surrogatepass"),
+                      "length": r.get("length", len(r["text"]))}
+        left -= size
+    return out
 
 
 def started(cfg, sid, cwd, fp, call_id=None):
@@ -716,7 +742,11 @@ def covers(item, rv):
 def summary(rv):
     """One line for the queue item and the master."""
     files = rv.get("files") or sorted({r["file"] for r in rv["report"]})
-    whys = sorted({r["why"].split(" (")[0].split(":")[0] for r in rv["report"]})
+    whys = sorted(rv.get("reasons") or _reasons(rv["report"]), key=lambda w: not w.startswith(("floor:", "deny:")))
+    more = f" and {len(whys) - 5} more reason(s)" if len(whys) > 5 else ""
+    unlisted = set(files) - {r["file"] for r in rv["report"]} if len(files) > MAX_ENTRIES else ()
+    if unlisted:
+        more += f"; more than {MAX_ENTRIES}: {len(unlisted)} file(s) are not listed"
     named = ", ".join(files[:12]) + (f" and {len(files) - 12} more file(s): see orch pending" if len(files) > 12
                                      else "")
-    return f"{rv['flagged']} flagged line(s) in {len(files)} file(s) ({named}): {'; '.join(whys[:5])}"
+    return f"{rv['flagged']} flagged line(s) in {len(files)} file(s) ({named}): {'; '.join(whys[:5])}{more}"

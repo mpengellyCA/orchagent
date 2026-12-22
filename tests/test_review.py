@@ -2,6 +2,8 @@
 (decision 2026-12-21). Plus the timeout (12), desktop (10) and background-start (9) fixes from the full review."""
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import unittest
@@ -130,19 +132,92 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(item["reviewLeftOut"], {"tests/test_a.py": 3})
         self.assertIn("9 flagged line(s)", item["reviewSummary"])
 
-    def test_flagged_text_is_capped_per_item(self):
+    def check(self):
+        return review.check(self.cfg, sessions.managed_entry(self.cfg, "s1"), str(self.repo))
+
+    def test_long_lines_are_shortened_and_none_is_dropped(self):
         long = "import os; os.system('" + "é" * 1900 + "')\n"
         for i in range(12):
             self.write(f"tests/test_{i:02}.py", long * 5)
         self.write("tests/test_z.py", "import os; os.system('id')\n")
         self.assertEqual(self.ptu("pytest"), "held")
         item = queue.list(self.cfg)[0]
+        self.assertEqual((len(item["review"]), item["reviewLeftOut"]), (61, {}))
         size = sum(len(r["text"].encode()) for r in item["review"])
         self.assertLessEqual(size, 64 * 1024)
-        self.assertGreater(size, 58 * 1024)
-        self.assertEqual(len(item["review"]) + sum(item["reviewLeftOut"].values()), 61)
-        self.assertEqual({r["file"] for r in item["review"]} | set(item["reviewLeftOut"]), set(item["reviewHashes"]))
-        self.assertIn("tests/test_z.py", {r["file"] for r in item["review"]})  # what still fits is kept
+        self.assertGreater(size, 63 * 1024)
+        for r in item["review"]:
+            self.assertTrue(r["file"] and r["line"] and r["why"])
+            if r["file"] == "tests/test_z.py":  # what is short stays whole
+                self.assertEqual((r["text"], "length" in r), ("import os; os.system('id')", False))
+            else:
+                self.assertGreater(len(r["text"]), 400)
+                self.assertEqual(r["length"], len(long) - 1)
+
+    def test_one_file_cannot_take_the_space_from_the_others(self):
+        entries = [{"file": f"{n}.py", "line": 1, "why": "w", "text": t} for n, t in
+                   [("a", "x" * 2000)] * 900 + [("b", "y" * 60), ("c", "\ud800" * 10), ("d", "")]]
+        report = review._shortened(entries)
+        self.assertEqual([r["file"] for r in report], [e["file"] for e in entries])
+        self.assertEqual([r["text"] for r in report[-3:]], ["y" * 60, "\ud800" * 10, ""])
+        self.assertTrue(all(len(r["text"]) > 60 and r["length"] == 2000 for r in report[:900]))
+        self.assertLessEqual(sum(len(r["text"]) for r in report), 64 * 1024)
+
+    def test_harmless_lines_cannot_push_a_reason_out(self):
+        self.write("tests/test_a.py", "import os; os.system('id')\n" * 9 + "x = 'git push'\nimport socket\n")
+        rv = self.check()
+        self.assertLessEqual({"runs a process", "floor:push", "network"}, {r["why"] for r in rv["report"]})
+        self.assertEqual(len(rv["report"]), 5)
+        self.assertEqual([r["line"] for r in rv["report"]], sorted(r["line"] for r in rv["report"]))
+        self.assertEqual(rv["leftOut"], {"tests/test_a.py": rv["flagged"] - 5})
+
+    def test_more_than_200_files(self):
+        for i in range(210):
+            self.write(f"tests/test_{i:03}.py", "import os; os.system('id')\n" * 5)
+        self.write("tests/test_z.py", "import os; os.system('id')\nx = 'git push'\n")
+        rv = self.check()
+        self.assertEqual(len(rv["report"]), 200)
+        self.assertEqual(len({r["file"] for r in rv["report"]}), 200)  # one line each
+        self.assertIn("floor:push", {r["why"] for r in rv["report"]})
+        self.assertRegex(review.summary(rv), r"more than 200: 1\d file\(s\) are not listed")
+
+    def test_summary_names_the_floor_first(self):
+        report = [{"file": "a", "line": 1, "why": f"script {i}: not allowed as a command (x)", "text": ""}
+                  for i in range(9)] + [{"file": "a", "line": 2, "why": "floor:push", "text": ""}]
+        rv = {"report": report, "flagged": 10}
+        self.assertRegex(review.summary(rv), r"\): floor:push; script 0; .*and 5 more reason\(s\)$")
+
+    def test_summary_keeps_reasons_that_are_not_listed(self):
+        self.assertIn("network", review.summary({"report": [], "files": ["a"], "flagged": 1, "reasons": ["network"]}))
+
+    def test_other_repos_are_in_the_summary(self):
+        other = self.t.root / "Projects" / "other"
+        other.mkdir()
+        git(other, "init", "-q")
+        git(other, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "base")
+        entry = sessions.managed_entry(self.cfg, "s1")
+        review.check(self.cfg, entry, str(other))  # its baseline
+        (other / "test_o.py").write_text("import os; os.system('id')\n" * 9 + "import socket\n")
+        rv = review.check_run(self.cfg, entry, str(self.repo), "cd ../other && pytest")
+        self.assertEqual((rv["files"], rv["leftOut"]), (["../other/test_o.py"], {"../other/test_o.py": 5}))
+        self.assertLessEqual({"runs a process", "network"}, set(rv["reasons"]))
+
+    def test_left_out_lines_are_counted_for_every_reader(self):
+        self.write("tests/test_a.py", "import os; os.system('id')\n" * 9)
+        self.assertEqual(self.ptu("pytest"), "held")
+        _, out, _ = run_cli("pending")
+        self.assertEqual([line.strip() for line in out.splitlines() if "not listed" in line],
+                         ["4 more flagged line(s) not listed: tests/test_a.py 4"])
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_dashboard_counts_what_it_does_not_list(self):
+        web = Path(review.__file__).resolve().parents[2] / "server" / "web" / "app.js"
+        function = re.search(r"^function reviewNotListed\(.*?^}", web.read_text(), re.M | re.S).group()
+        for item, count in (({"review": [{}] * 3}, 0), ({"review": [{}] * 50, "reviewLeftOut": {"a": 2, "b": 5}}, 17)):
+            r = subprocess.run(["node", "-p", f"{function}\nreviewNotListed({json.dumps(item)})"], capture_output=True,
+                               text=True, check=True)
+            self.assertEqual(int(r.stdout), count)
+        self.assertIn("more flagged line(s) not listed", web.read_text())
 
     def test_the_other_readers_keep_their_length(self):
         self.write("tests/test_a.py", "import os; os.system('" + "x" * 500 + "')\n")

@@ -847,6 +847,11 @@ function sessName(it) {
   const s = INV && [...(INV.sessions || []), ...(INV.otherSessions || [])].find((x) => x.cliSessionId === it.sessionId || x.id === it.sessionId);
   return s ? s.title : String(it.sessionId || "").slice(0, 8);
 }
+function reviewNotListed(it) { // the card lists 40; the check itself left out the rest
+  const left = Object.values(it.reviewLeftOut || {}).reduce((a, b) => a + b, 0);
+  return left + Math.max(0, (it.review || []).length - 40);
+}
+
 function pendingCard(it) {
   const floor = it.category === "floor";
   const unreviewed = it.rule === "judge:unreviewed-code";  // approves code as it is now: once only
@@ -861,7 +866,8 @@ function pendingCard(it) {
       <span class="tert" title="${esc(it.createdAt)}">waiting ${ago(it.createdAt)}</span></div>
     <div class="pw">${itemWhat(it)}</div>
     ${unreviewed && it.reviewSummary ? `<div class="small">changed code: ${esc(it.reviewSummary)}</div>
-      <ul class="small tert">${(it.review || []).slice(0, 40).map((r) => `<li>${esc(r.file)}${r.line ? ":" + esc(String(r.line)) : ""} — ${esc(r.why)}${r.text ? ` <code>${esc(r.text.slice(0, 160))}</code>` : ""}</li>`).join("")}</ul>` : ""}
+      <ul class="small tert">${(it.review || []).slice(0, 40).map((r) => `<li>${esc(r.file)}${r.line ? ":" + esc(String(r.line)) : ""} — ${esc(r.why)}${r.text ? ` <code>${esc(r.text.slice(0, 160))}</code>` : ""}</li>`).join("")}</ul>
+      ${reviewNotListed(it) ? `<div class="small tert">${reviewNotListed(it)} more flagged line(s) not listed</div>` : ""}` : ""}
     ${it.meanwhile ? `<div class="tert small">meanwhile: ${esc(it.meanwhile)}</div>` : ""}
     ${it.escalation ? `<div class="small">why it's yours: ${esc(it.escalation.why)}</div>` : ""}
     <div class="pa">${q ? `${opts} <button class="primary" data-qa="answer" data-id="${esc(it.id)}">Answer…</button>`
