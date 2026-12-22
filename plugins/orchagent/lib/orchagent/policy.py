@@ -19,7 +19,8 @@ from . import store
 TEMPLATE = Path(__file__).resolve().parent.parent.parent / "templates" / "policy.default.toml"
 SEVERITY = {"allow": 0, "judge": 1, "floor": 2, "deny": 3}
 DEFAULT_BRANCHES = ("main", "master")
-GIT = (r"^git\s+(?:(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env)(?:\s+|=)\S+\s+"
+GIT = (r"^git\s+(?:(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env)(?:\s+|=)"
+       r"""(?:(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])+|\S+)\s+"""
        r"|--?(?!(?:C|c|git-dir|work-tree|namespace|config-env)(?:\s|=))\w[\w-]*(?:=\S+)?\s+)*+")
 # for allow rules: git with only harmless global options (no -c/--config-env/--exec-path: a pager, alias, diff
 # driver or hook set there runs a command), and none of the options that run a program or write a file
@@ -154,12 +155,10 @@ def _join_lines(command):
     return "".join(out)
 
 
-# what may hold a # that is text, unless it closes with no quote, escape or nesting in it (the second pattern); $'…' and a
-# group that may end elsewhere always may
-_HOLDS = re.compile(r"\$\{|\$\[|\(\(|\[\[|\w\[|=\(|\$'")
-_HELD = re.compile(r"""\$\{(?:[^{}'"\\`(#]|(?<!\s)#)*\}|\$?\w?\[[^\[\]'"\\`#\s]*\]|\(\([^()'"\\`#]*\)\)"""
+# with one of these before it a # may be text, unless it closes with no quote, escape or nesting in it (the second pattern)
+_HOLDS = re.compile(r"\$\{|\$\[|\(\(|\[\[|\w\[|=\(|\$'|\bcase\s")
+_HELD = re.compile(r"""\$\{(?:[^{}'"\\`(#]|(?<![\s;&|])#)*\}|\$?\w?\[[^\[\]'"\\`#\s]*\]|\(\([^()'"\\`#]*\)\)"""
                    r"""|\[\[\s(?:[^\[\]'"\\`#]|"[^"\\`({]*"|'[^']*')*\]\]|=\((?:[^()'"\\`#]|"[^"\\`({]*"|'[^']*')*\)""")
-_ODD_GROUP = re.compile(r"""(^|[\s;|&(])#|\bcase\s|\$'|<<|\$\{[^}]*[()'"\\]""")
 
 
 def _lex(command):
@@ -168,7 +167,7 @@ def _lex(command):
     comment inside a group. Only a command that parses may be allowed without review."""
     out, i, q, n, ok = [], 0, None, len(command), True
     esc = -1  # just after the last backslash escape
-    doubt = False  # from here on a # may be text: nothing is dropped
+    odd = "#" in command and _HOLDS.search(_HELD.sub("", command))  # `${x:-a #}`, `(( 1 #))`: text, and the rest runs
     while i < n:
         c = command[i]
         if q == "'":
@@ -187,12 +186,9 @@ def _lex(command):
             inner = command[i:end]
             if not _group_closed(command, i, end) or re.search(r"(^|[\s;|&(])#", inner[2:]):
                 ok = False
-            doubt = doubt or _ODD_GROUP.search(inner, 2) is not None
             out.append(inner)
             i = end
             continue
-        if not doubt and _HOLDS.match(command, i) and (q is None or command.startswith(("${", "$["), i)):
-            doubt = not _HELD.match(command, i)
         if q == '"':
             if c == '"':
                 q = None
@@ -203,30 +199,15 @@ def _lex(command):
         elif c == "#" and command[i - 1:i] == ")" and i != esc:
             ok = False  # a comment after `( … )`, text after `$( … )`
         elif c == "#" and _starts_word(command, i, esc):
-            if doubt:
-                ok = False  # `${x:-a #}`, `(( 1 #))`: text, and what follows on the line runs
-            else:
-                j = command.find("\n", i)
-                i = n if j < 0 else j
-                continue
+            ok = ok and not odd
+            j = command.find("\n", i)
+            i = n if j < 0 else j
+            continue
         out.append(c)
         i += 1
     if q:
         ok = False
     return "".join(out), ok
-
-
-_FUNSUB = re.compile(r"\$\{[\s|]")  # ${ cmd; } and ${|cmd; } (bash 5.3): cmd runs in this shell
-
-
-def _brace_end(s, i):
-    """Where the `}` is that closes a group whose text starts at i; len(s) if there is none."""
-    depth = 1
-    for m in re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|[{}]""", re.S).finditer(s, i):
-        depth += {"{": 1, "}": -1}.get(m.group(0), 0)
-        if not depth:
-            return m.start()
-    return len(s)
 
 
 def _substitutions(command):
@@ -241,11 +222,6 @@ def _substitutions(command):
                 q = None
         elif c == "\\":
             i += 2
-            continue
-        elif _FUNSUB.match(command, i):
-            end = _brace_end(command, i + 3)
-            out.append(command[i + 3:end])
-            i = end
             continue
         elif _opens_group(command, i, q == '"'):
             end = _group_end(command, i)
@@ -421,7 +397,7 @@ _CASE_PAT = re.compile(r"^" + _CASE_WORD + r"(?:\s*\|\s*" + _CASE_WORD + r")*\s*
 # defines a function is never allowed (a later `cat` could be that function)
 _FUNC = re.compile(r"^(?:function\s+[^\s(){};|&]+(?:\s*\(\s*\))?|[^\s(){};|&=\"']+\s*\(\s*\))\s*")
 _WRAPPERS = [
-    re.compile(r"^env(\s+(-u\s*\S+|-[iS0v]+|--[\w-]+(=\S+)?))*\s+"),
+    re.compile(r"^env(\s+(-[uC]\s*\S+|--chdir[\s=]\S+|-[iS0v]+|--[\w-]+(=\S+)?))*\s+"),
     re.compile(r"^nice(\s+(-n\s*-?\d+|-\d+|--adjustment=\S+))*\s+"),
     re.compile(r"^ionice(\s+(-[cnp]\s*\S+|-t))*\s+"),
     re.compile(r"^timeout(\s+(-[sk]\s*\S+|--[\w-]+(=\S+)?|-v))*\s+\S+\s+"),
@@ -445,12 +421,13 @@ def _strip_trailers(seg):
         if not m or m.start() == 0:
             return seg
         seg = seg[:m.start()].rstrip()
-_SHELL_C = re.compile(r"^(?:(?:ba|z|da|k)?sh\s+(?:(?:[-+]o\s+\w+|[-+]O\s+\w+|--[\w-]+|[-+]\w+)\s+)*-\w*c\w*"
+_SHELL_C = re.compile(r"^(?:(?:ba|z|da|k)?sh\s+(?:(?:[-+]\w*o\s+\w+|[-+]O\s+\w+|--[\w-]+|[-+]\w+)\s+)*-\w*c\w*"
                       r"|flock(?:\s+-[sxeunoFv]*[wE](?:\s+|=)?\S+|\s+--(?:wait|timeout|conflict-exit-code)(?:\s+|=)\S+|\s+-[sxeunoFv]+|\s+--(?:shared|exclusive|unlock|nonblock|nb|close|no-fork|verbose))*+\s+(?!-)\S+\s+(?:-c|--command))\s+(?:--\s+)?(.+)$", re.S)
-_SUDO = re.compile(r"^(sudo|doas|run0)(\s+-\S+(\s+\S+)?)*?\s+(?=[^-\s])")
+_SUDO = re.compile(r"^setsid(?:\s+-\S+)*\s+(?=[^-\s])|^(sudo|doas|run0)(\s+-\S+(\s+\S+)?)*?\s+(?=[^-\s])")
 # shell syntax that runs nothing by itself: a loop or case header (its words are data), a block's closing word
 # with only redirections after it
 _REDIR = r"\d*(?:>>?|<|&>>?|>\|)\s*(?:&[\d-]|[^\s;|&<>]+)"
+_LEADING = re.compile(r"(?:" + _REDIR + r"\s+)+(?!\d*[<>&])(?=\S)")
 _SYNTAX = re.compile(r"^(?:(?:for|select)\s+[A-Za-z_]\w*(?:\s+in(?:\s.*)?)?|case\s+" + _CASE_WORD + r"\s+in|(?:done|fi|esac|\}|\))"
                      r"(?:\s*" + _REDIR + r")*)\s*$", re.S)
 
@@ -501,7 +478,8 @@ def _strip(seg, notes=None):
         if i:
             new = seg[i:]
         else:
-            new = _first_word(seg, notes)
+            m = _LEADING.match(seg)
+            new = _first_word(f"{seg[m.end():]} {m.group().strip()}" if m else seg, notes)  # `2>/dev/null git push`
             new = _KEYWORDS.sub("", new, count=1)
             new = _CASE_HEAD.sub("", new, count=1)  # case WORD in PATTERN) cmd: the command is what runs
             new = _CASE_PAT.sub("", new, count=1)
@@ -748,33 +726,43 @@ class _TooMuch(Exception):
 def _flat(command):
     """Last resort for a command this can't parse: split on every operator and group opener, so floor rules
     still see each command word."""
-    parts = re.split(r"[;&|\n()`{}]+|\$\(|[<>]\(", command)
+    parts = re.sub(r"(\{[^\s{},;&|()`]*,[^\s{};&|()`]*\})|[;&|\n()`{}]+|\$\(|[<>]\(", lambda m: m[1] or "\n", command).split("\n")
     return [c for chain in map(_behind, parts) for c in dict.fromkeys(chain[-1:] + chain[:1])]
 
 
 _UNQUOTE = str.maketrans("", "", "'\"\\")
 _MOVES = re.compile(r"\b(cd|pushd|popd|switch|checkout|stash|rebase|branch|symbolic-ref)\b")  # may change the folder or the branch
 # what runs a command given as arguments or a string, at a place only its own option parsing tells
-_RUNNER = re.compile(r"(?:^|[\s/])(?:(?:ba|z|da|k)?sh|eval|flock|watch|xargs|sudo|doas|run0)\s")
+_RUNNER = re.compile(r"(?:^|[\s/])(?:(?:ba|z|da|k)?sh|eval|flock|watch|xargs|sudo|doas|run0|timeout|env|setsid|nohup)\s")
 
 
-def _every_command(command):
-    """For a command past a limit: every text in it that may be a command, quotes gone, so also those in (nested)
-    `sh -c` strings; shortest first, in case time runs out. For floors and denies only: there may be too many."""
-    text = whole = _join_lines(command).translate(_UNQUOTE)
+def _readings(command):
+    """The backstop for a command the parser may misread: simple readings of its text, whatever the quotes seem to say.
+    Each is every piece of every line, quotes gone, also behind `sh -c`, timeout …; comments kept and removed, a
+    backslash at a line's end joining and not. For floors and denies only: there may be too many."""
+    split, whole = (command.replace("\\\n", x).translate(_UNQUOTE) for x in ("\n", ""))
+    texts = [command, split, whole, re.sub(r"(^|[\s;&|()])#.*", r"\1", split)]
     for _ in range(MAX_DEPTH):  # each substitution as one word, for `TMUX=$(a $(b)) tmux`
         whole = re.sub(r"\$\([^()]*\)|`[^`]*`", "x", whole)
-    out = _flat(command) + _flat(text) + _flat(whole)
-    for part in out[:]:
-        if _RUNNER.search(part):
-            w = part.split()
+    for text in dict.fromkeys(texts + [whole]):
+        out = []
+        for part in _flat(text):
+            out.append(part)
+            w = part.split() if _RUNNER.search(part) else ()
             for k in range(1, len(w)):
                 tail = re.sub(r"^(-c|--com\w*=)(?=\S)", "", " ".join(w[k:k + 16]))  # flock -c'script'
                 out += _behind(tail)[-1:]
+        yield out
+
+
+def _every_command(command):
+    """For a command past a limit: its _readings, shortest first in case time runs out, and the programs in it."""
     first = {}
+    text = _join_lines(command).translate(_UNQUOTE)
     for m in re.finditer(r"(?<![\w.-])" + _INTERP + r"(?![\w.-])", text):
         first.setdefault(m.group(0), text[m.start():])
-    return sorted(dict.fromkeys(out), key=len) + list(first.values()) + [_Aside(x) for x in first.values()]
+    return sorted(dict.fromkeys(itertools.chain(*_readings(command))), key=len) + list(first.values()) + \
+        [_Aside(x) for x in first.values()]
 
 
 def _commands(segs):
@@ -791,8 +779,9 @@ def _commands(segs):
 
 
 class _Cd(str):
-    """A cd as the parser saw it. `holds`: this shell moves, if the folder exists; `sure`: what follows runs only then."""
-    holds = sure = False
+    """A cd as the parser saw it. `holds`: this shell moves, if the folder exists; `sure`: what follows runs only then;
+    `top`: not in a group."""
+    holds = sure = top = False
 
 
 _LOST = _Cd("cd -")  # from here on the folder isn't known
@@ -845,28 +834,21 @@ def _parse(command, depth, notes):
     out, programs, moved = [], [], False
     # heredocs first, on the text as written: a body is dropped only when no line continuation is anywhere
     command, sure = _drop_text_heredocs(command or "", programs)
-    if re.search(r"(^|[\s;|&(])#.*\\\n", command):  # a backslash that ends a comment joins nothing: read it both ways
-        out += [_AGAIN, *_segments(command.replace("\\\n", "\n"), depth + 1, notes), _LEAVE]
-        notes["ok"] = False
+    if re.search(r"(^|[\s;|&()])#.*\\\n", command):
+        notes["ok"] = False  # a backslash that ends a comment joins nothing
     command, ok = _lex(_join_lines(command))
     out.extend(map(_Aside, programs))
     if re.search(r"(^|[\s;&|(`])case\s", command):
-        # a case pattern's `)` isn't modelled where groups are matched: no allow, and floors see the flat split
-        ok = False
+        ok = False  # a case pattern's `)` isn't modelled where groups are matched
     if not (ok and sure) or _ODD.search(command):
-        notes["ok"] = False  # no allow; and so floors still see every command word, add the flat split too
-        if not any(command in done for done in notes.setdefault("flat", [])):
-            notes["flat"].append(command)
-            out.extend(_flat(command))
+        notes["ok"] = False  # no allow, and the floors also see _readings
     for inner in _substitutions(command):
         out += [_ENTER, *_segments(inner, depth + 1, notes), _LEAVE]
-    if _FUNSUB.search(command) and _MOVES.search(command):
-        out.append(_LOST)
     seps, pipe = [], []  # `pipe`: the commands whose output reaches this one
     parts = _split(command, seps)
     last_cd = max((k for k, x in enumerate(parts) if re.search(r"\b(cd|pushd|popd|switch|checkout)\b",
                                                                x.translate(_UNQUOTE))), default=-1)
-    loop = 0
+    loop = group = 0
     went = doubt = False  # this and-or list has a cd; one that may be skipped (`a && cd x`)
     for k, (seg, sep) in enumerate(zip(parts, seps)):
         fed = pipe if sep == "|" else []
@@ -878,7 +860,9 @@ def _parse(command, depth, notes):
             doubt = False
         went = went and sep in ("&&", "||", "|")
         loop += bool(re.match(r"do(\s|$)", seg)) - bool(re.match(r"done\b", seg))
-        raw = seg
+        raw, prose = seg, _blank_quoted(seg)
+        within = group
+        group = max(0, group + (prose[0] == "{") - (prose[0] == "}") + prose.count("(") - prose.count(")"))
         if _COPROC.match(seg):
             notes["ok"] = False
         for inner in _substitutions(seg) if moved else ():  # it runs in the new folder or on the new branch
@@ -890,10 +874,11 @@ def _parse(command, depth, notes):
         if re.match(r"(cd|pushd|popd)(\s|$)", seg):
             # only a plain cd in this shell moves it: not `env cd`, `cd x |`, `( cd x )`, `if …; then cd x`
             seg = _Cd(seg)
-            seg.holds = loop < 1 and sep not in ("|", "||") and seps[k + 1:k + 2] != ["|"] and re.match(r"(cd|pushd)\s", raw) \
+            seg.holds = loop < 1 and sep not in ("|", "||") and seps[k + 1:k + 2] != ["|"] and re.match(r"(cd|pushd)(\s|$)", raw) \
                 and not re.search("[<>]", re.sub(r"\d*>>?\s*(/dev/null(?=\s|$)|&\d)|&>\s*/dev/null(?=\s|$)", "", raw))
             # its folder may not exist (yet), unless all that follows needs it to
             seg.sure = all(x == "&&" for x in seps[k + 1:])
+            seg.top = not (within or group)
             went, doubt = True, doubt or sep == "&&"
         behind = _behind(seg)[1:]
         if behind:
@@ -913,6 +898,11 @@ def _parse(command, depth, notes):
                 notes["ok"] = False
                 out.append(": " + rest.strip())
             continue
+        if re.fullmatch(r"(ba|z|da|k)?sh(\s+-\S*)*", seg) and fed:
+            w = _words(_strip(fed[-1])) or [""]
+            if w[0] in ("echo", "printf"):  # echo 'git push' | bash
+                script = re.sub(r"^(-\w+\s+)*", "", " ".join(w[1:])).replace("\\n", "\n")
+                out += [_ENTER, *_segments(script, depth + 1, notes), _LEAVE]
         if re.match(r"^eval(\s|$)", seg):
             rest = seg[4:].strip()
             if "$" in rest or "`" in rest:
@@ -2198,6 +2188,7 @@ def _classify(rs, tool, subject, cwd, branch, top=None, parsed=True, vs=None):
     words = _words(subject) if bash and not program else None
     subjects = [subject]
     vs = vs or {}
+    plain = {k: v for k, v in vs.items() if not re.search(r"['\"\\\\]", str(v[1]))}  # what can't change the quoting
     if not bash and subject.startswith("/"):
         # symlinks, `..` and case-insensitive file systems: floors see the path every way it could resolve
         real = os.path.realpath(subject)
@@ -2239,7 +2230,7 @@ def _classify(rs, tool, subject, cwd, branch, top=None, parsed=True, vs=None):
                 # an allow check reads the segment as written (it parses quoting itself); a floor check also
                 # looks at the unquoted and the expanded words
                 own = cat == "allow" or r["check"] == "writes"
-                seen = [_subst_vars(subject, vs) if cat == "floor" else subject] if own else [subject] + subjects[1:3]
+                seen = [_subst_vars(subject, plain)] if own else [subject] + subjects[1:3]
                 # `cd $X; touch CLAUDE.md` is a project's, as far as anyone can tell: not home's
                 names = subjects[:3] if r["check"] == "writes" and cwd is None else subjects
                 if bash and any(CHECKS[r["check"]](x, cwd, top) for x in seen) and \
@@ -2280,8 +2271,8 @@ _STAYS = set("""add am annotate apply archive blame bundle cat-file check-attr c
     merge-base merge-file merge-tree mergetool mv name-rev notes prune pull push range-diff reflog remote repack replace
     reset restore rev-list rev-parse revert rm shortlog show show-branch show-ref sparse-checkout status submodule tag
     update-index update-ref var verify-commit verify-tag version whatchanged worktree write-tree""".split())
-_SWITCH_OPTS = {"-b", "-B", "-c", "-C", "-q", "-f", "-t", "-m", "-d", "--quiet", "--force", "--create", "--force-create",
-                "--track", "--no-track", "--detach", "--merge", "--guess", "--no-guess", "--progress", "--no-progress"}
+_SWITCH_OPTS = {"--quiet", "--force", "--create", "--force-create", "--track", "--no-track", "--detach", "--merge", "--guess",
+                "--no-guess", "--progress", "--no-progress", "--ours", "--theirs", "--patch"}
 
 
 def _may_switch(seg, vs):
@@ -2307,16 +2298,20 @@ def _may_switch(seg, vs):
         args = args[:end]
         names = [x for x in args if not x.startswith("-") or x == "-"]
         to = names[0] if names else ""
-        if {"-t", "--track"} & set(args) and not {"-b", "-B", "-c", "-C", "--create", "--force-create"} & set(args):
+        opts = {x for x in args if x.startswith("--")} | {c for x in args if re.match(r"-\w", x) for c in x[1:]}
+        new = opts & {"b", "c", "--create"}  # git refuses it for a branch that exists, main included
+        if opts & {"t", "--track"} and not opts & {"b", "c", "B", "C", "--create", "--force-create"}:
             to = to.rsplit("/", 1)[-1]  # `git switch -t origin/main` makes and enters main
-        return any(x.startswith("-") and x != "-" and x not in _SWITCH_OPTS for x in args) or \
-            bool(names) and (to in DEFAULT_BRANCHES or not re.fullmatch(r"\w[\w./+-]*|\.[\w./-]*|HEAD[~^\d]*", to))
+        return bool(opts - _SWITCH_OPTS - set("bBcCqftmdp")) or to in DEFAULT_BRANCHES or \
+            bool(names) and not new and not re.fullmatch(r"\w[\w./+-]*|\.[\w./-]*|HEAD[~^\d]*", to)
     if sub == "stash":
         return names[:1] == ["branch"]
     if sub == "rebase":
         return len(names) > 1  # `git rebase main other` ends on other
     if sub == "branch":
-        return any(re.match(r"-[a-zA-Z]*[mMcCf]|--(move|copy|force)", x) for x in args)
+        return any(re.match(r"-\w*[mM]|--move", x) for x in args) and (
+            not names or names[-1] in DEFAULT_BRANCHES or not re.fullmatch(r"[\w./+-]+", names[-1]) and
+            any(re.match(r"-\w*[Mf]|--force", x) for x in args))
     return bool(sub) and sub not in _STAYS
 
 
@@ -2494,9 +2489,8 @@ def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
         parsed = notes["ok"]
         if notes.get("slow"):
             segs = []  # (_in_time looks at every command)
-        vs = var_sources(_commands(segs))
-        cur_dir, cur_branch = cwd, branch
-        items = []
+        readings = [] if notes["ok"] or notes.get("slow") else list(_readings(command))
+        vs = {**var_sources(itertools.chain(*readings)), **var_sources(_commands(segs))}
         branches = {}
 
         def branch_of(d):  # at most a few git calls per command, however many cd's it has
@@ -2508,35 +2502,42 @@ def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
         # has either, only a leading cd is known to hold
         sub_or_pipe = re.search(r"(^|[^$<>(])\(|(?<![|>&])\|(?![|&])", command) is not None
         lead_cd = re.match(r"\s*(cd|pushd)\s", command) is not None
-        n_cd, outer = 0, []
-        switched = False  # to main, in any shell or folder: the branch is unknown from then on, so main's floors apply
-        for seg in segs:
-            if isinstance(seg, _Aside):
-                (cur_dir, cur_branch), n_cd = _shell(seg, outer, (cur_dir, cur_branch), n_cd)
-                items.append((seg, cur_dir, cur_branch))
-                continue
-            is_cd, new_dir = _cd_target(seg, cur_dir)
-            if is_cd:
-                n_cd += 1
-                if new_dir is None and getattr(seg, "holds", False):
-                    # `cd "$D"` into the master's folder or one above it: known, for the floors on what is there
-                    to = _subst_vars((_words(seg) or [""])[-1], vs).replace("${HOME}", "~").replace("$HOME", "~")
-                    to, state = os.path.expanduser(to), os.path.realpath(cfg.state_dir) + "/"
-                    if os.path.isabs(to) and (state.startswith(to.rstrip("/") + "/") or (to + "/").startswith(state)):
-                        new_dir = os.path.realpath(to)
-                if sub_or_pipe and not (lead_cd and n_cd == 1):
-                    new_dir = None
-                cur_dir = new_dir  # None: unknown from here on
-                cur_branch = None if new_dir is None else branch if new_dir == home_real else branch_of(new_dir)
-                items.append((seg, cur_dir, None if switched else cur_branch))
-                continue
-            seg_dir, seg_branch = cur_dir, cur_branch
-            moved, gd = _git_dir(seg, cur_dir)
-            if moved:
-                seg_dir = gd
-                seg_branch = branch_of(seg_dir) if seg_dir else None
-            items.append((seg, seg_dir, None if switched else seg_branch))
-            switched = switched or _may_switch(seg, vs)
+
+        def placed(segs):
+            """(command, the folder and the branch it runs in)"""
+            cur_dir, cur_branch, n_cd, outer = cwd, branch, 0, []
+            switched = False  # to main, in any shell or folder: the branch is unknown from then on, so main's floors apply
+            for seg in segs:
+                if isinstance(seg, _Aside):
+                    (cur_dir, cur_branch), n_cd = _shell(seg, outer, (cur_dir, cur_branch), n_cd)
+                    yield seg, cur_dir, cur_branch
+                    continue
+                is_cd, new_dir = _cd_target(seg, cur_dir)
+                if is_cd:
+                    n_cd += 1
+                    if sub_or_pipe and not (lead_cd and n_cd == 1):
+                        new_dir = None
+                    if new_dir is None and getattr(seg, "holds", False) and seg.top:
+                        # a cd to the master's folder, one above it, or Claude's: known, for the floors on what is there
+                        to = _subst_vars((_words(seg) or [""])[-1], vs).replace("${HOME}", "~").replace("$HOME", "~")
+                        to = os.path.realpath(os.path.expanduser(to)) if to[:1] in ("/", "~") else str(Path.home()) \
+                            if to == "cd" else ""
+                        if to and any((x + "/").startswith(to.rstrip("/") + "/") or (to + "/").startswith(x + "/") for x in (
+                                os.path.realpath(cfg.state_dir), os.path.realpath(cfg.policy_dir), str(Path.home() / ".claude"))):
+                            new_dir = to
+                    cur_dir = new_dir  # None: unknown from here on
+                    cur_branch = None if new_dir is None else branch if new_dir == home_real else branch_of(new_dir)
+                    yield seg, cur_dir, None if switched else cur_branch
+                    continue
+                seg_dir, seg_branch = cur_dir, cur_branch
+                moved, gd = _git_dir(seg, cur_dir)
+                if moved:
+                    seg_dir = gd
+                    seg_branch = branch_of(seg_dir) if seg_dir else None
+                yield seg, seg_dir, None if switched else seg_branch
+                switched = switched or _may_switch(seg, vs)
+
+        items = [x for y in (segs, *readings) for x in placed(y)]
     else:
         items = [(s, cwd, branch) for s in _file_subjects(tool, tool_input, cwd)]
         vs = {}
