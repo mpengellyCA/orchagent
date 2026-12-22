@@ -480,6 +480,17 @@ def unregister(cfg, session_id):
     live_update(cfg, session_id, managed=False)
 
 
+def registry_ok(cfg) -> bool:
+    """Can it be read? store.read takes a damaged file for an empty one."""
+    try:
+        reg = json.loads(_registry_path(cfg).read_text())
+        return isinstance(reg, list) and all(isinstance(e, dict) for e in reg)
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def active_entries(cfg):
     return [e for e in store.read(_registry_path(cfg), []) if e.get("status") == "active"]
 

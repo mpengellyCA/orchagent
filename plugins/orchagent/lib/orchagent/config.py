@@ -172,6 +172,30 @@ def load(path: Path | None = None) -> Config:
         raise NotConfigured(f"config at {path} is invalid: {e}")
 
 
+def _state_note(path) -> Path:
+    return path.with_name(f".{path.name}.state")
+
+
+def last_state(path=None) -> Path:
+    """The state folder of the config when it could last be read (see note_state)."""
+    try:
+        return Path(_state_note(path or default_path()).read_text())
+    except (OSError, UnicodeDecodeError):
+        return _p("~/.local/share/orchagent")
+
+
+def note_state(cfg):
+    """Keep the state folder beside the config, if it isn't the default: when the config can't be read, the hooks still
+    find out which sessions are managed."""
+    if last_state(cfg.path) != cfg.state_dir:
+        try:
+            tmp = cfg.path.with_name(f".{cfg.path.name}.{os.getpid()}.state")
+            tmp.write_text(str(cfg.state_dir))
+            tmp.replace(_state_note(cfg.path))
+        except OSError:
+            pass
+
+
 def _toml_value(v):
     if isinstance(v, bool):
         return "true" if v else "false"

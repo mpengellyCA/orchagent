@@ -36,12 +36,85 @@ class HookTest(unittest.TestCase):
     def manage(self):
         sessions.register(self.cfg, "s1", "task", str(self.proj), "joined")
 
+    def tool(self, tool="Bash", event="PreToolUse", env=None, **inp):
+        """The decision on a call, or None when the hook says nothing."""
+        out = self.hook(event, {"tool_name": tool, "tool_input": inp or {"command": "ls"}}, env)
+        if not out:
+            return None
+        o = json.loads(out)["hookSpecificOutput"]
+        return (o["permissionDecision"], o["permissionDecisionReason"]) if event == "PreToolUse" else \
+            (o["decision"]["behavior"], o["decision"].get("message"))
+
+    def test_a_broken_config_holds_a_managed_session(self):
+        good = self.t.path.read_text()
+        env = {"HOME": str(self.t.root)}
+        self.manage()
+        for kind in ("joined", "tmux"):
+            with sessions.registry(self.cfg) as reg:
+                reg[0]["kind"] = kind
+            self.t.path.write_text(good)
+            self.hook("SessionStart", {}, env)  # it notes where the state is
+            for bad in ("[[[", 'port = "x"\n' + good.replace("port =", "#"), "[gate]\nhold_seconds = []", None):
+                with self.subTest(kind, bad=bad and bad[:12]):
+                    self.t.path.write_text(bad) if bad else self.t.path.unlink()
+                    for tool, inp in (("Bash", {"command": "ls"}), ("Write", {"file_path": "x"}), ("mcp__x__y", {"a": 1})):
+                        d, why = self.tool(tool, env=env, **inp)
+                        self.assertEqual(d, "deny")
+                        self.assertIn("orchAgent's config can't be read: ", why)
+                        self.assertIn("the user has to fix it", why)
+                    for tool in ("Read", "Grep", "Glob"):
+                        self.assertIsNone(self.tool(tool, env=env, file_path="x", pattern="x"))
+                    pr = self.tool(event="PermissionRequest", env=env)
+                    self.assertEqual(pr and pr[0], "deny" if kind == "tmux" else None)  # else the user is asked
+                    out = self.hook("PreToolUse", {"session_id": "other", "tool_name": "Bash",
+                                                   "tool_input": {"command": "ls"}}, env)
+                    self.assertEqual(out, "")
+
+    def test_a_broken_config_with_the_default_state_folder(self):
+        state = self.t.root / ".local" / "share" / "orchagent"
+        with TempConfig(state_dir=str(state)) as t:
+            sessions.register(t.cfg, "s1", "task", str(self.proj), "tmux")
+            env = {"HOME": str(self.t.root), "ORCH_CONFIG": str(t.path)}
+            self.hook("SessionStart", {}, env)
+            self.assertEqual([p.name for p in t.root.iterdir() if p.name.startswith(".")], [])
+            t.path.write_text("[[[")
+            self.assertEqual(self.tool(env=env)[0], "deny")
+
+    def test_a_damaged_registry_holds_the_sessions_in_it(self):
+        self.manage()
+        f = self.cfg.state_dir / "managed.json"
+        for text in (f.read_text()[:-3], '[7, {"sessionId": "s1"}]'):
+            f.write_text(text)
+            self.assertIn(self.tool()[0], ("ask", "deny"))
+            self.assertEqual(self.hook("PreToolUse", {"session_id": "other", "tool_name": "Bash",
+                                                      "tool_input": {"command": "ls"}}), "")
+
+    def test_input_that_cannot_be_read(self):
+        self.manage()
+        for sid, held in (("s1", True), ("other", False)):
+            r = subprocess.run([sys.executable, str(HOOK), "PreToolUse"], capture_output=True, timeout=30,
+                               input=b'{"session_id": "%s", "tool_name": "Bash", "tool_input": {"command": "\xff' % sid.encode())
+            self.assertEqual((r.returncode, bool(r.stdout)), (0, held))
+
+    def test_a_lone_surrogate_is_gated_like_any_text(self):
+        sessions.register(self.cfg, "s1", "task", str(self.proj), "tmux")
+        sessions.master_heartbeat(self.cfg)
+        d, why = self.tool(command="git push origin \ud800")
+        self.assertEqual(d, "deny")
+        self.assertIn("request p1", why)
+        self.assertEqual(queue.get(self.cfg, "p1")["input"]["command"], "git push origin \ud800")
+        self.assertFalse((self.cfg.state_dir / "hook-errors.log").exists())
+        from orchagent import events
+        w = events.Watcher(self.cfg, resume=True)
+        w.first = False
+        "\n".join(w.poll()).encode()
+
     def test_no_config_silent_exit0(self):
-        out = self.hook("SessionStart", {}, env={"ORCH_CONFIG": str(self.t.root / "missing.toml")})
+        out = self.hook("SessionStart", {}, env={"ORCH_CONFIG": str(self.t.root / "missing.toml"), "HOME": str(self.t.root)})
         self.assertEqual(out, "")
         (self.t.root / "bad.toml").write_text("[[[")
         out = self.hook("PermissionRequest", {"tool_name": "Bash", "tool_input": {"command": "x"}},
-                        env={"ORCH_CONFIG": str(self.t.root / "bad.toml")})
+                        env={"ORCH_CONFIG": str(self.t.root / "bad.toml"), "HOME": str(self.t.root)})
         self.assertEqual(out, "")
 
     def test_garbage_stdin_exit0(self):

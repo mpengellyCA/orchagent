@@ -15,13 +15,23 @@ def tmp_for(path) -> Path:
     return path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
 
 
+def dumps(obj, indent=None) -> str:
+    """JSON that can be written as UTF-8. Half of a surrogate pair, which a tool's input may hold, stays an escape."""
+    text = json.dumps(obj, indent=indent, ensure_ascii=False)
+    try:
+        text.encode()
+        return text
+    except UnicodeEncodeError:
+        return json.dumps(obj, indent=indent)
+
+
 def replace_json(path, obj, indent=1):
     """Write JSON atomically (readers see the old file or the new one, never half of one)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = tmp_for(path)
     try:
-        tmp.write_text(json.dumps(obj, indent=indent, ensure_ascii=False))
+        tmp.write_text(dumps(obj, indent))
         tmp.replace(path)
     finally:
         if tmp.exists():

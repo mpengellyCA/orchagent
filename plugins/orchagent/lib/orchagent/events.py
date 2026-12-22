@@ -31,7 +31,7 @@ def append(cfg, type, **fields):
     """Append one JSON line to state_dir/events.log."""
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     with open(cfg.state_dir / "events.log", "a") as fh:
-        fh.write(json.dumps({"ts": store.now(), "type": type, **fields}, ensure_ascii=False) + "\n")
+        fh.write(store.dumps({"ts": store.now(), "type": type, **fields}) + "\n")
 
 
 def _epoch(ts):

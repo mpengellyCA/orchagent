@@ -222,6 +222,33 @@ class BlockedTest(AutoBase):
         self.assertIn("p1", self.verdict(self.pre(self.event(FLOOR)))[1])
         self.assertEqual(len(self.items()), 1)
 
+    def test_the_loser_of_two_identical_calls_hears_why(self):
+        self.block()
+        self.decide("deny", by="user", reason="use make")
+        real = queue.claim
+
+        def beaten(cfg, item_id, **kw):
+            real(cfg, item_id)
+            return real(cfg, item_id, **kw)
+        for run, verdict in ((self.pre, self.verdict), (self.pr, self.pr_verdict)):
+            queue._update(self.cfg, "p1", lambda i: i.pop("consumed", None))
+            with mock.patch.object(queue, "claim", side_effect=beaten):
+                d, why = verdict(run())
+            self.assertEqual(d, "deny")
+            self.assertIn("use make", why)
+
+    def test_a_decision_that_changes_as_it_is_claimed(self):
+        """The approval that took the denial's place wasn't checked for this call: it doesn't serve."""
+        self.pre(self.event(mode="acceptEdits"))
+        self.decide("deny", by="user", reason="no")
+        real = queue.claim
+
+        def changed(cfg, item_id, **kw):
+            queue.decide(cfg, item_id, "allow", "once", "user", "yes")
+            return real(cfg, item_id, **kw)
+        with mock.patch.object(queue, "claim", side_effect=changed):
+            self.assertIsNone(self.pre())  # an ordinary approval is no way past the classifier
+
     def test_no_verdict_is_no_block(self):
         for reason in ("Classifier unavailable - blocking for safety",
                        "Auto mode could not evaluate this action and is blocking it for safety"):
@@ -980,6 +1007,17 @@ class SameCallTest(AutoBase):
                             queue.decide(self.cfg, old["id"], "allow", "once", "user", "yes", **answer)
                     queue.decide(self.cfg, old["id"], "allow", "once", "user", "yes", rev=1)
                     self.assertEqual(self.verdict(self.pre(ev))[0], "allow")
+
+    def test_the_version_counts_whatever_the_status(self):
+        f = self.repo / "job.py"
+        f.write_text("1")
+        self.block(self.event("python3 job.py"))
+        f.write_text("2")
+        self.pre(self.event("python3 job.py"))
+        self.decide("deny", by="user", reason="no")
+        with self.assertRaises(queue.Changed):
+            self.decide(by="user")
+        self.decide(by="user", rev=1)
 
     def test_the_cli_answers_the_version_that_was_read(self):
         f = self.repo / "job.py"

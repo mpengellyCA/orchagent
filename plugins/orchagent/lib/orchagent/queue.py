@@ -52,7 +52,7 @@ def fingerprint(tool: str, tool_input: dict) -> str:
     else:
         inp = {k: v for k, v in (tool_input or {}).items() if k not in VOLATILE}
     canon = json.dumps({"tool": tool, "input": _norm(inp)}, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha1(canon.encode()).hexdigest()
+    return hashlib.sha1(canon.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def same_input(tool, a, b) -> bool:
@@ -184,7 +184,7 @@ def decide(cfg, item_id, behavior, scope, by, reason, shown=None, rev=None) -> d
     def apply(item):
         if shown is not None:
             _check_shown(item, shown)
-        elif behavior == "allow" and item.get("status") in OPEN and (rev or 0) != item.get("rev", 0):
+        elif behavior == "allow" and (rev or 0) != item.get("rev", 0):
             raise Changed(f"{item_id} changed since it was filed: read it again and approve version {item.get('rev', 0)} "
                           "(orch pending shows it; orch decide takes --version)")
         _from_blocked_auto(item)

@@ -186,8 +186,12 @@ def _claim_decision(cfg, sid, entry, fp, accept=None, by=None, call=None):
         hit = queue.find_decision(cfg, sid, fp, lineage, accept)
         if not hit:
             return None
-        if queue.claim(cfg, hit["id"], by=by, call=call):
-            return hit
+        won = queue.claim(cfg, hit["id"], by=by, call=call)
+        cur = queue.get(cfg, hit["id"]) or hit
+        if _denied(cur):
+            return cur  # also to an identical call that came second: it hears why
+        if won and (not accept or accept(cur)):  # as it was claimed: it may have been decided anew since it was found
+            return cur
     return None
 
 
@@ -667,7 +671,7 @@ def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, starte
         res = recheck(cur) if recheck and not _denied(cur) else None
         if res:
             return res
-        if not queue.claim(cfg, cur["id"]):  # a parallel identical call used it
+        if not queue.claim(cfg, cur["id"]) and not _denied(cur):  # a parallel identical call used it
             return deny(NOT_DECIDED.format(id=cur["id"]))
         return _decision_out(cfg, queue.get(cfg, cur["id"]) or cur)
 
@@ -830,7 +834,6 @@ def pre_tool_use(cfg, event, *, clock=time.monotonic, sleep=time.sleep, judge=ju
 def _claim_early(cfg, event, sid, entry, fp, accept=None):
     """_claim_decision for PreToolUse. A PermissionRequest may still follow the call (see queue.claim_follow_up)."""
     hit = _claim_decision(cfg, sid, entry, fp, accept=accept, by="pre_tool_use", call=event.get("tool_use_id"))
-    hit = hit and (queue.get(cfg, hit["id"]) or hit)
     if hit and hit["decision"]["behavior"] == "allow":
         sessions.live_update(cfg, sid, followUp={"item": hit["id"], "prompt": event.get("prompt_id")})
     return hit
@@ -869,7 +872,7 @@ def _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started, lif
         held = _held_for_user(cfg, sid, entry, fp)  # a parallel call was blocked meanwhile
         if held:
             return _ptu_out("deny", queued_message(held, cfg)), False
-        res = use()
+        res = use() or _denied(cur) and _ptu_decision(cur)  # a denial also when an identical call has used it
         return res or _ptu_out("deny", NOT_DECIDED.format(id=cur["id"])), bool(res)
 
     res = use()
