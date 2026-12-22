@@ -75,8 +75,9 @@ def _scope_prefix(env):
     return None, out.strip()
 
 
-def new_session(name: str, cwd: str, argv: list[str], env: dict[str, str]) -> None:
-    """Start a detached session running `argv` (no shell) with `env` added to its environment."""
+def new_session(name: str, cwd: str, argv: list[str], env: dict[str, str], orch_bin: str | None = None) -> None:
+    """Start a detached session running `argv` (no shell) with `env` added to its environment. `orch_bin` is the
+    `orch` that the F8 binding runs, if this call starts the server."""
     if not os.path.isdir(cwd):  # tmux would silently start in another directory
         raise RuntimeError(f"no such directory: {cwd}")
     if len(argv) == 1:
@@ -87,7 +88,7 @@ def new_session(name: str, cwd: str, argv: list[str], env: dict[str, str]) -> No
         args += ["-e", _arg(f"{key}={value}")]
     cmd = _command([*args, "--", *map(_arg, argv)])
     server_env = dict(os.environ)
-    server_env.setdefault("ORCH_BIN", str(PLUGIN_ROOT / "bin" / "orch"))  # for the F8 binding
+    server_env["ORCH_BIN"] = orch_bin or server_env.get("ORCH_BIN") or str(PLUGIN_ROOT / "bin" / "orch")
     if tmux("list-sessions")[0] != 0:  # this call starts the server
         # in its own scope it survives a restart of the service that started it
         prefix, why = _scope_prefix(server_env)
@@ -178,6 +179,21 @@ def busy_on_screen(name: str) -> bool:
     return "esc to interrupt" in pane_text(name)
 
 
+def _holds(row, text):
+    """Does the prompt row hold exactly `text`?"""
+    shown = "".join(c for c, _, _ in row[1]) if row else ""
+    return shown[:1] in (" ", "\xa0") and shown[1:].rstrip(" ") == text.rstrip(" ")
+
+
+def submit_unsent_line(name: str) -> bool:
+    """Press Enter if the box holds exactly LINE, left there by a type_line that returned False. A faint one is
+    Claude Code's own suggestion."""
+    row = _prompt_row(name)
+    if not _holds(row, LINE) or any(faint for c, faint, _ in row[1] if not c.isspace()):
+        return False
+    return tmux("send-keys", "-t", _pane(name), "Enter")[0] == 0
+
+
 def type_line(name: str, text: str) -> bool:
     """Type one line and submit it. The pause keeps Enter from being read as part of a paste. Enter is pressed
     only if the prompt then shows exactly `text`, so it can't land on a dialog that appeared meanwhile.
@@ -187,9 +203,7 @@ def type_line(name: str, text: str) -> bool:
     if tmux("send-keys", "-t", _pane(name), "-l", "--", _arg(text))[0] != 0:
         return False
     time.sleep(1)
-    row = _prompt_row(name)
-    shown = "".join(c for c, _, _ in row[1]) if row else ""
-    if shown[:1] not in (" ", "\xa0") or shown[1:].rstrip(" ") != text.rstrip(" "):
+    if not _holds(_prompt_row(name), text):
         return False
     return tmux("send-keys", "-t", _pane(name), "Enter")[0] == 0
 

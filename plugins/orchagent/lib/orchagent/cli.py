@@ -53,10 +53,13 @@ def queue_relay(cfg, entry, text, kind="notice", title=None):
 
 def notify_child(cfg, session_id, text):
     """Deliver an orchAgent notice to a child: mailbox always; desktop children also get a relay request;
-    an idle background child is woken with it."""
+    an idle background child is woken with it; for a tmux child, launcher.message decides."""
     entry = sessions.managed_entry(cfg, session_id) or {}
     # a queue item keeps the id it was filed under; a resumed session has moved on to a new one
     session_id = entry.get("sessionId") or session_id
+    if entry.get("kind") == "tmux":
+        from . import launcher
+        return launcher.message(cfg, entry["key"], text, kind="notice")
     if entry.get("kind") == "background" and sessions.live_get(cfg, session_id).get("state") in ("idle", "ended", None):
         try:
             from . import launcher
@@ -358,8 +361,8 @@ def cmd_retire(cfg, a):
 
 
 def cmd_send(cfg, a):
-    """Master: message a managed session. Background sessions are woken (or, with --interrupt, stopped
-    mid-turn and resumed with the message). Desktop sessions get it in their mailbox; to interrupt one, the
+    """Master: message a managed session. tmux sessions are told to read it once idle (with --interrupt, at
+    once). Background sessions are woken (or, with --interrupt, stopped mid-turn and resumed with it). Desktop sessions get it in their mailbox; to interrupt one, the
     master uses the app's stop_session, then send_message."""
     from . import launcher
     text = sys.stdin.read() if a.text == ["-"] or not a.text else " ".join(a.text)
@@ -367,7 +370,7 @@ def cmd_send(cfg, a):
     if not text:
         raise ValueError("empty message")
     e = _started(_managed(cfg, a.key))
-    if e.get("kind") == "background":
+    if sessions.unattended(e):
         out = launcher.message(cfg, e["key"], text, kind="message", sender="master", interrupt=a.interrupt)
     else:
         mailbox.post(cfg, e["sessionId"], text, sender="master")
@@ -379,12 +382,26 @@ def cmd_send(cfg, a):
 def cmd_launch(cfg, a):
     from . import launcher
     try:
-        e = launcher.launch_bg(cfg, a.project, " ".join(a.task), name=a.name,
-                               permission=a.permission or launcher.DEFAULT_PERMISSION, model=a.model)
+        e = launcher.launch(cfg, a.project, " ".join(a.task), name=a.name,
+                            permission=a.permission or launcher.DEFAULT_PERMISSION, model=a.model, rc=a.rc)
     except launcher.NotTrusted as ex:
         print(str(ex), file=sys.stderr)
         return 3
-    print(json.dumps({k: e.get(k) for k in ("key", "id", "sessionId", "name", "project", "cwd")}, indent=1))
+    print(json.dumps({k: e.get(k) for k in ("key", "id", "tmux", "sessionId", "name", "project", "cwd")}, indent=1))
+
+
+def _exec(cfg, a):
+    """Become the Claude process of a tmux session: run the command line tmux_sessions._start left for it. The
+    tmux server's environment may come from a Claude session or terminal that this one has nothing to do with."""
+    spec = cfg.state_dir / "launch" / f"{sessions.safe_id(a.key)}.json"
+    try:
+        argv = json.loads(spec.read_text())
+    except FileNotFoundError:
+        raise ValueError(f"nothing to start for {a.key}")
+    spec.unlink()
+    for name in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE", "KITTY_LISTEN_ON"):
+        os.environ.pop(name, None)
+    os.execvp(argv[0], argv)
 
 
 def cmd_service(cfg, a):
@@ -519,12 +536,14 @@ def parser():
     s.add_argument("key", help="registry key, project or session name")
     s.add_argument("text", nargs="*")
     s.add_argument("--interrupt", action="store_true", help="stop its current step first (redirecting work)")
-    s = sub.add_parser("launch", help="master: launch a managed background session")
+    s = sub.add_parser("launch", help="master: launch a managed session (in tmux if installed)")
     s.add_argument("project")
     s.add_argument("task", nargs="+")
     s.add_argument("--name")
     s.add_argument("--permission", default=None, help="permission mode (default: acceptEdits)")
     s.add_argument("--model")
+    s.add_argument("--rc", action="store_true", default=None, help="turn on Remote Control (default: the "
+                   "config's remote_control)")
     sub.add_parser("snapshot", help="master: compact JSON state of every managed session")
     s = sub.add_parser("service", help="install, remove or check the dashboard's systemd user units")
     s.add_argument("action", choices=("install", "uninstall", "status"))
@@ -544,12 +563,16 @@ COMMANDS = {"status": cmd_report, "waiting": cmd_report, "blocked": cmd_report, 
             "report": cmd_report, "ask": cmd_ask, "join": cmd_join, "leave": cmd_leave, "whoami": cmd_whoami,
             "decide": cmd_decide, "answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending, "watch": cmd_watch, "watchd": cmd_watchd,
             "relay": cmd_relay, "launch": cmd_launch, "send": cmd_send, "expect": cmd_expect, "retire": cmd_retire, "service": cmd_service,
-            "snapshot": cmd_snapshot}
+            "snapshot": cmd_snapshot, "_exec": _exec}
 
 
 def main(argv=None):
     p = parser()
-    a = p.parse_args(sys.argv[1:] if argv is None else argv)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["_exec"] and len(argv) == 2:  # internal, so not in the parser's help
+        a = argparse.Namespace(cmd="_exec", key=argv[1])
+    else:
+        a = p.parse_args(argv)
     if not a.cmd:
         p.print_help()
         return 0

@@ -236,8 +236,8 @@ class H(BaseHTTPRequestHandler):
                     reqs.append(r)
                 return self.send(200, {"queued": r})
             try:
-                e = launcher.launch_bg(CFG, project, prompt, b.get("name"), b.get("permission") or launcher.DEFAULT_PERMISSION,
-                                       b.get("model") or None, b.get("rc", True) is not False)
+                e = launcher.launch(CFG, project, prompt, b.get("name"), b.get("permission") or launcher.DEFAULT_PERMISSION,
+                                    b.get("model") or None, b.get("rc"))
             except Exception as ex:
                 return self.send(400, {"error": str(ex)})
             return self.send(200, e)

@@ -210,6 +210,11 @@ class TmuxTest(unittest.TestCase):
         orch = Path(tmuxctl.__file__).resolve().parents[2] / "bin" / "orch"
         self.assertIn(str(orch), tmuxctl.tmux("list-keys", "-T", "root", "F8")[1])
 
+    def test_binding_uses_the_given_orch(self):
+        with mock.patch.dict(os.environ, {"ORCH_BIN": "/from/the/caller"}):
+            tmuxctl.new_session("orch-t", str(self.dir), ["sleep", "60"], {}, orch_bin="/state/current/bin/orch")
+        self.assertIn("'/state/current/bin/orch' request", tmuxctl.tmux("list-keys", "-T", "root", "F8")[1])
+
     def test_ready_on_empty_prompt(self):
         self.draw(f"{RULE}\n❯ \n{RULE}", 1, 2)
         self.assertTrue(tmuxctl.ready_for_input("orch-t"))
@@ -355,6 +360,29 @@ class TmuxTest(unittest.TestCase):
         with mock.patch.object(tmuxctl, "tmux", return_value=(1, "no")) as run:
             self.assertFalse(tmuxctl.type_line("orch-t", "x"))
         self.assertEqual(run.call_count, 1)
+
+    def test_unsent_line_is_submitted(self):
+        out = self.reader()
+        tmuxctl.tmux("send-keys", "-t", "=orch-t:", "-l", tmuxctl.LINE)
+        wait_for(lambda: tmuxctl.LINE in tmuxctl.pane_text("orch-t"))
+        self.assertTrue(tmuxctl.submit_unsent_line("orch-t"))
+        wait_for(out.exists)
+        self.assertEqual(out.read_text(), tmuxctl.LINE + "\n")
+
+    def test_only_the_exact_undimmed_line_is_submitted(self):
+        col = 2 + len(tmuxctl.LINE)
+        for i, (text, row, x) in enumerate((
+                (f"{RULE}\n❯ \n{RULE}", 1, 2),
+                (f"{RULE}\n❯ {tmuxctl.LINE} and more\n{RULE}", 1, col),
+                (f"{RULE}\n❯ \x1b[2m{tmuxctl.LINE}\x1b[0m\n{RULE}", 1, 2),  # a suggestion, not typed text
+                (f"{RULE}\n❯ {tmuxctl.LINE}\n  second line\n{RULE}", 1, col),
+                (f"{RULE}\n ❯ {tmuxctl.LINE}\n{RULE}", 1, col + 1))):
+            with self.subTest(text=text):
+                self.draw(text, row, x, f"orch-t{i}")
+                real = tmuxctl.tmux
+                with mock.patch.object(tmuxctl, "tmux", side_effect=real) as run:
+                    self.assertFalse(tmuxctl.submit_unsent_line(f"orch-t{i}"))
+                self.assertFalse([c for c in run.call_args_list if c[0][0] == "send-keys"])
 
     def test_escape(self):
         out = self.reader(raw=True)

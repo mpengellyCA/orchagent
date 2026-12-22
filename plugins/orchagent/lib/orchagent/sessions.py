@@ -69,6 +69,11 @@ def lineage(entry) -> set:
     return {i for i in [entry.get("sessionId"), *(entry.get("previousIds") or [])] if i}
 
 
+def unattended(entry) -> bool:
+    """Does nobody normally sit at this session? orchAgent runs it itself, in the background or in tmux."""
+    return (entry or {}).get("kind") in ("background", "tmux")
+
+
 ADOPT_SECONDS = 600  # a launched or woken background session claims its entry within this
 
 
@@ -271,6 +276,13 @@ def live_update(cfg, session_id, **fields):
         d["updatedAt"] = store.now()
         d.setdefault("firstSeenAt", time.time())
         return dict(d)
+
+
+def turn_interrupted(cfg, session_id, turn_started_at):
+    """Escape ended a turn, for which Claude Code runs no Stop hook. Nothing changes if another turn has begun."""
+    with store.locked(_live_path(cfg, session_id), {}) as d:
+        if d.get("state") in ("busy", "needs_input") and d.get("turnStartedAt") == turn_started_at:
+            d.update(state="idle", tool="", needs="", turnEndedAt=store.now(), updatedAt=store.now())
 
 
 def note_tool(cfg, session_id, call, keep=10):

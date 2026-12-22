@@ -627,12 +627,13 @@ const ORCH_STATE = { working: ["good", "Working"], done: ["info", "Done"], block
 async function loadManaged() { MANAGED = await fetch("/api/managed").then((r) => r.json()).catch(() => []); }
 function managedState(e) {
   const lv = e.live || {}, a = e.agent || {};
-  if (e.status === "stopped") return "idle";
+  if (e.status === "stopped" || (e.kind === "tmux" && !e.running)) return "idle";
   if (lv.state === "needs_input") return "needs_input";
   if (lv.state === "busy" || a.status === "busy") return "working";
   if (lv.state === "ended" || (!a.pid && e.kind === "background")) return "idle";
   return "open";
 }
+const ownsProcess = (e) => e.kind === "background" || e.kind === "tmux"; // orchAgent started it and can stop it
 function renderManaged() {
   const el = $("#managedGrid"); if (!el) return;
   $("#managedCard").hidden = !MANAGED.length && !SREQ.some((r) => r.kind === "launch_desktop" && r.status === "queued");
@@ -644,18 +645,19 @@ function renderManaged() {
     const st = managedState(e), lv = e.live || {}, os = lv.orchState && ORCH_STATE[lv.orchState];
     const fam = projFamily(e.project);
     return `<div class="livecard mcard" data-mkey="${esc(e.key)}">
-      <div class="row">${pill(st)}<span class="muted small">${e.kind === "background" ? "background" : e.kind === "desktop" ? "desktop" : "joined"} · ${ago(lv.updatedAt || e.createdAt)}</span></div>
+      <div class="row">${pill(st)}<span class="muted small">${["background", "tmux", "desktop"].includes(e.kind) ? e.kind : "joined"} · ${ago(lv.updatedAt || e.createdAt)}</span></div>
       <div class="title">${esc(e.name)}</div>
       <div class="muted small"><a href="#" class="fam" data-proj="${esc(e.project || "")}"><i style="background:${famColor(fam)}"></i>${esc(e.project || e.cwd)}</a> · ${esc(e.permission || "")}${e.model ? ` · ${esc(e.model)}` : ""}${e.pendingMail ? ` · <b>${e.pendingMail} message${e.pendingMail > 1 ? "s" : ""} queued</b>` : ""}</div>
       ${lv.tool && st === "working" ? `<div class="snip">⚙ ${esc(lv.tool)}</div>` : ""}
       ${lv.needs && st === "needs_input" ? `<div class="snip">⏳ ${esc(lv.needs)}</div>` : ""}
       ${lv.orchStatus ? `<div class="orch"><span class="sev ${os ? os[0] : "info"}" style="width:8px;height:8px;display:inline-block;margin-right:6px"></span><b>${os ? os[1] : "Status"}</b> · ${esc(lv.orchStatus)} <span class="tert">${ago(lv.orchStatusAt)}</span></div>` : `<div class="snip tert">No report yet${e.prompt ? `. Task: ${esc(e.prompt.slice(0, 140))}` : ""}</div>`}
       <div class="btns">
-        ${e.rcUrl ? `<a class="rc" href="${esc(e.rcUrl)}" target="_blank" rel="noopener">📱 Remote Control ↗</a>` : e.kind === "background" && e.rc && e.status !== "stopped" ? `<span class="pill"><span class="spinner"></span>getting Remote Control link…</span>` : ""}
+        ${e.rcUrl ? `<a class="rc" href="${esc(e.rcUrl)}" target="_blank" rel="noopener">📱 Remote Control ↗</a>` : ownsProcess(e) && e.rc && e.status !== "stopped" ? `<span class="pill"><span class="spinner"></span>getting Remote Control link…</span>` : ""}
         ${e.link ? `<a class="rc" href="${esc(e.link)}">Open in app ↗</a>` : ""}
         ${e.status !== "stopped" ? `<button class="ghost small" data-mact="message" data-key="${esc(e.key)}">✉ Message</button>
         <button class="ghost small" data-mact="pause_report" data-key="${esc(e.key)}">⏸ Pause &amp; report</button>` : ""}
-        ${e.kind === "background" && e.status !== "stopped" ? `<button class="ghost small danger" data-mact="stop" data-key="${esc(e.key)}">■ Stop</button>` : ""}
+        ${e.kind === "tmux" ? `<code>orch attach ${esc(e.key)}</code>` : ""}
+        ${ownsProcess(e) && e.status !== "stopped" ? `<button class="ghost small danger" data-mact="stop" data-key="${esc(e.key)}">■ Stop</button>` : ""}
         ${e.status === "stopped" || st === "idle" ? `<button class="ghost small" data-mact="forget" data-key="${esc(e.key)}">Remove</button>` : ""}
       </div></div>`;
   }).join("");
@@ -664,7 +666,7 @@ async function managedAction(key, act) {
   const e = MANAGED.find((x) => x.key === key);
   let body = {};
   if (act === "message") {
-    const text = prompt(`Message to “${e.name}”. ${e.kind === "background" ? "A busy session gets it when its current turn ends; an idle one is resumed with it." : "It's delivered at the next turn boundary."}`);
+    const text = prompt(`Message to “${e.name}”. ${e.kind === "background" ? "A busy session gets it when its current turn ends; an idle one is resumed with it." : e.kind === "tmux" ? "A busy session gets it when its current turn ends; an idle one right away, unless someone is attached to it." : "It's delivered at the next turn boundary."}`);
     if (!text || !text.trim()) return; body = { text: text.trim(), kind: "message" };
   }
   if (act === "pause_report") body = { kind: "pause_report" };
@@ -703,7 +705,7 @@ $("#lGo").onclick = async () => {
   const r = await fetch("/api/launch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const out = await r.json();
   if (!r.ok) { $("#lMsg").textContent = "⚠ " + (out.error || "failed"); $("#lGo").disabled = false; return; }
-  $("#lMsg").textContent = out.queued ? "Queued. The orchAgent master session will launch it." : `Started (${out.id}). The Remote Control link appears on its card in a few seconds.`;
+  $("#lMsg").textContent = out.queued ? "Queued. The orchAgent master session will launch it." : `Started (${out.id || out.key}).${out.rc ? " The Remote Control link appears on its card in a few seconds." : ""}`;
   $("#lPrompt").value = ""; $("#lName").value = "";
   await loadRequests(); await loadManaged(); renderManaged(); switchTab("overview");
   setTimeout(() => ($("#launchModal").hidden = true), 1600);

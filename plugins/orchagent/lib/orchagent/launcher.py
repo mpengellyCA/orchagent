@@ -1,4 +1,4 @@
-"""Launch and steer managed background sessions (`claude --bg`), with Remote Control."""
+"""Launch and steer managed sessions: in tmux (see tmux_sessions), or `claude --bg` where tmux is missing."""
 import json
 import os
 import re
@@ -7,7 +7,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import mailbox, sessions, store
+from . import mailbox, sessions, store, tmuxctl
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 RC_URL = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9_-]+")
@@ -196,23 +196,38 @@ def _start_bg(cfg, cwd, name, prompt, permission, model, rc, resume=None):
     return bg, sid
 
 
-def launch_bg(cfg, project, prompt, name=None, permission=DEFAULT_PERMISSION, model=None, rc=True):
+def launch(cfg, project, prompt, name=None, permission=DEFAULT_PERMISSION, model=None, rc=None) -> dict:
+    """Start a managed session, in tmux when it is installed. rc None: Remote Control as the config says."""
+    rc = cfg.remote_control if rc is None else bool(rc)
+    if tmuxctl.available():
+        from . import tmux_sessions
+        return tmux_sessions.launch(cfg, project, prompt, name, permission, model, rc)
+    return launch_bg(cfg, project, prompt, name, permission, model, rc)
+
+
+def new_entry(cfg, project, prompt, name, permission, model, rc, kind) -> dict:
+    """A registry entry for a session about to start (not registered yet). NotTrusted if it can't run there."""
     cwd = project_dir(cfg, project)
     if not ensure_trusted(cfg, cwd):
         raise NotTrusted(NOT_TRUSTED)
     permission = permission if permission in PERMS else DEFAULT_PERMISSION
     name = re.sub(r"[^\w .:-]", "", (name or f"{Path(project).name} task"))[:60] or "orchAgent task"
-    key = os.urandom(5).hex()
+    return {"key": os.urandom(5).hex(), "id": None, "sessionId": None, "name": name, "project": project,
+            "cwd": str(cwd), "kind": kind, "permission": permission, "model": model, "rc": rc,
+            "prompt": prompt[:4000], "createdAt": store.now(), "status": "active", "rcUrl": None, "history": []}
+
+
+def launch_bg(cfg, project, prompt, name=None, permission=DEFAULT_PERMISSION, model=None, rc=True):
     # registered before it starts: its first hook call claims the entry (launchingAt), so it is gated from
     # the start rather than from whenever `claude agents` reports its id
-    entry = {"key": key, "id": None, "sessionId": None, "name": name, "project": project, "cwd": str(cwd),
-             "kind": "background", "permission": permission, "model": model, "rc": rc, "prompt": prompt[:4000],
-             "createdAt": store.now(), "status": "active", "rcUrl": None, "launchingAt": time.time(),
-             "history": []}
+    entry = new_entry(cfg, project, prompt, name, permission, model, rc, "background")
+    entry["launchingAt"] = time.time()
+    key = entry["key"]
     with sessions.registry(cfg) as reg:
         reg.append(entry)
     try:
-        bg, sid = _start_bg(cfg, cwd, name, preamble(cfg) + prompt.strip(), permission, model, rc)
+        bg, sid = _start_bg(cfg, Path(entry["cwd"]), entry["name"], preamble(cfg) + prompt.strip(),
+                            entry["permission"], model, rc)
     except Exception:
         forget(cfg, key)
         raise
@@ -321,13 +336,17 @@ def agent_state(cfg, entry):
 def message(cfg, key, text, kind="message", sender="user", interrupt=False):
     """Mailbox delivery. A busy session gets it at the end of its turn. An idle background session is resumed
     with the message, so it starts on it right away. With interrupt=True a busy background session is stopped
-    and resumed with the message too (the master redirecting work in progress)."""
+    and resumed with the message too (the master redirecting work in progress). A tmux session keeps running
+    either way: see tmux_sessions.deliver."""
     e = find(cfg, key)
     if not e or not e.get("sessionId"):
         raise ValueError("unknown or not-yet-started session")
     if kind == "notice":
         sender = "master"
     mailbox.post(cfg, e["sessionId"], text, sender=sender, kind=kind)
+    if e.get("kind") == "tmux":
+        from . import tmux_sessions
+        return tmux_sessions.deliver(cfg, key, interrupt=interrupt)
     if e.get("kind") != "background":
         return {"delivery": "mailbox (next turn boundary)"}
     lock = _wake_lock(cfg, key)
@@ -363,6 +382,16 @@ def _starting(cfg, e, a):
     return bool(a and a.get("pid")) or time.time() - t < START_GRACE
 
 
+def resume_cwd(cfg, e):
+    """The folder to resume a managed session in, or None (see resume_dir)."""
+    try:
+        roots = [project_dir(cfg, e.get("project"))]
+    except ValueError:
+        roots = []
+    roots += _worktrees(roots[0] if roots else e.get("cwd"))  # a session may have moved into a sibling worktree
+    return resume_dir(e["sessionId"], e["cwd"], roots, trusted=lambda p: ensure_trusted(cfg, p))
+
+
 def _deliver(cfg, key, interrupt):
     e = find(cfg, key)  # again, under the wake lock: a wake that just finished may have changed its id
     a = agent_state(cfg, e)
@@ -374,12 +403,7 @@ def _deliver(cfg, key, interrupt):
     state = sessions.live_get(cfg, e["sessionId"]).get("state") or (a or {}).get("status")
     if state == "busy" and not interrupt:
         return {"delivery": "queued; delivered when its current turn ends"}
-    try:
-        roots = [project_dir(cfg, e.get("project"))]
-    except ValueError:
-        roots = []
-    roots += _worktrees(roots[0] if roots else e.get("cwd"))  # a session may have moved into a sibling worktree
-    cwd = resume_dir(e["sessionId"], e["cwd"], roots, trusted=lambda p: ensure_trusted(cfg, p))
+    cwd = resume_cwd(cfg, e)
     if not cwd:
         # resuming from the wrong folder starts a blank session and the message is lost: leave it queued
         return {"delivery": "left in its mailbox: can't find this session's conversation to resume it "
@@ -454,6 +478,10 @@ def stop(cfg, key):
     e = find(cfg, key)
     if not e:
         raise ValueError("unknown session")
+    if e.get("kind") == "tmux":
+        from . import tmux_sessions
+        tmux_sessions.stop(cfg, key)
+        return {"ok": True}
     a = agent_state(cfg, e)
     if e.get("kind") == "background" and a:
         run(cfg, ["stop", a["id"]], timeout=30)
@@ -484,6 +512,8 @@ def overview(cfg):
     for e in entries:
         a = agent_state(cfg, e) if (e.get("sessionId") or e.get("id")) and e.get("kind") == "background" else None
         e["agent"] = {k: a.get(k) for k in ("id", "status", "state", "pid")} if a else None
+        if e.get("kind") == "tmux":
+            e["running"] = tmuxctl.exists(e["tmux"])
         e["live"] = sessions.live_get(cfg, e.get("sessionId")) or None
         e["pendingMail"] = len(mailbox.pending(cfg, e["sessionId"])) if e.get("sessionId") else 0
     return entries

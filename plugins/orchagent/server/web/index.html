@@ -181,7 +181,7 @@
       <label>Task</label><textarea id="lPrompt" rows="6" placeholder="What should this session do? Be specific about scope, what done looks like, and what it must not touch."></textarea>
       <label>Runs as</label>
       <div class="radios">
-        <label><input type="radio" name="lType" value="background" checked> Background session with <b>Remote Control</b> <span class="tert">(starts now; control it from your phone or claude.ai)</span></label>
+        <label><input type="radio" name="lType" value="background" checked> Terminal session <span class="tert">(starts now, in tmux if installed; open it with <code>orch attach</code>)</span></label>
         <label><input type="radio" name="lType" value="desktop"> Desktop-app session <span class="tert">(shows in your sidebar; launched by the orchAgent master session)</span></label>
       </div>
       <label>Permissions</label><select id="lPerm"><option value="acceptEdits" selected>acceptEdits (edits in the project go through; orchAgent approves commands, recommended)</option><option value="default">default (orchAgent approves edits too)</option><option value="auto">auto (classifier-gated; relayed approvals can't lift its blocks)</option><option value="plan">plan</option><option value="manual">manual</option></select>

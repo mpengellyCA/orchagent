@@ -80,6 +80,7 @@ class ServiceTest(unittest.TestCase):
         current = self.cfg.state_dir / "current"
         self.assertIn(f"{current}/server/server.py", main)
         self.assertIn(f"Environment=ORCH_CONFIG={self.t.path}", main)
+        self.assertRegex(main, r"(?m)^Environment=PATH=.*/usr/bin")  # the dashboard launches sessions too
         self.assertIn(f"{current}/server/dispatcher.py", disp)
         self.assertTrue(current.is_symlink())
         log = self.log.read_text()

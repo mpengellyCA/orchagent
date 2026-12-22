@@ -1,0 +1,317 @@
+"""Managed sessions in orchAgent's tmux server: launch, deliver mail, reopen, close.
+
+A message waits in the session's mailbox. A busy session gets it from its Stop hook. In an idle one, one short
+line is typed, and the UserPromptSubmit hook attaches the mail to it."""
+import json
+import logging
+import os
+import re
+import shutil
+import sys
+import time
+import uuid
+from pathlib import Path
+
+from . import launcher, mailbox, queue, sessions, store, tmuxctl
+
+log = logging.getLogger(__name__)
+BUSY = ("busy", "needs_input")
+QUIET_SECONDS = 60      # "busy" without a hook call for this long may be a turn the user ended with Escape
+TURN_SECONDS = 600      # how long a started process or typed line may take to begin its turn
+INTERRUPT_SECONDS = 5   # how long Escape may take to bring the prompt back
+LOCK_SECONDS = 10
+CLOSE_SECONDS = 7200
+MAX_ARG = 128 * 1024    # Linux's limit for one argument, with its closing NUL
+
+
+# ---------------------------------------------------------------- starting a process
+
+def _env(claude):
+    """What the session needs beyond the tmux server's environment (tmux limits a command's size)."""
+    path = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    env = {"PATH": os.pathsep.join(dict.fromkeys([*path, str(Path(claude).parent)]))}
+    if os.environ.get("ORCH_CONFIG"):
+        env["ORCH_CONFIG"] = os.path.abspath(os.path.expanduser(os.environ["ORCH_CONFIG"]))
+    return env
+
+
+def _start(cfg, e, cwd, args):
+    """Start Claude in the entry's tmux session. RuntimeError if that fails. The command line goes through a file
+    that `orch _exec` reads and deletes: a task can be longer than tmux allows."""
+    claude = shutil.which(launcher._claude(cfg))
+    if not claude:
+        raise RuntimeError(f"{launcher._claude(cfg)} not found on PATH")
+    argv = [claude, "-n", e["name"], "--permission-mode", e.get("permission") or "default"]
+    if e.get("rc"):
+        argv += ["--remote-control", e["name"]]
+    if e.get("model"):
+        argv += ["--model", e["model"]]
+    argv += args
+    if any(len(os.fsencode(a)) >= MAX_ARG for a in argv):  # exec would fail inside the pane, unseen
+        raise RuntimeError("the task is too long for a command line (128 KB)")
+    spec = cfg.state_dir / "launch" / f"{sessions.safe_id(e['key'])}.json"
+    spec.parent.mkdir(parents=True, exist_ok=True)
+    spec.unlink(missing_ok=True)
+    orch = tmuxctl.PLUGIN_ROOT / "bin" / "orch"
+    current = cfg.state_dir / "current" / "bin" / "orch"  # stays valid when the plugin is updated
+    try:
+        with os.fdopen(os.open(spec, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as fh:
+            json.dump(argv, fh)
+        tmuxctl.new_session(e["tmux"], str(cwd), [sys.executable, str(orch), "_exec", e["key"]], _env(claude),
+                            orch_bin=str(current if current.exists() else orch))
+    except Exception:
+        spec.unlink(missing_ok=True)
+        raise
+
+
+def launch(cfg, project, prompt, name, permission, model, rc) -> dict:
+    """Start a managed session on a task and return its registry entry."""
+    e = launcher.new_entry(cfg, project, prompt, name, permission, model, rc, "tmux")
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", project).strip("-")
+    # its id is chosen here, so it is gated and can be sent mail from its first hook call
+    e.update(tmux=f"orch-{slug}-{e['key'][:4]}", sessionId=str(uuid.uuid4()))
+    lock = launcher._wake_lock(cfg, e["key"])  # a message meanwhile must not take it for a closed session
+    try:
+        with sessions.registry(cfg) as reg:
+            reg.append(e)
+        try:
+            _start(cfg, e, e["cwd"], ["--session-id", e["sessionId"], launcher.preamble(cfg) + prompt.strip()])
+        except Exception:
+            launcher.forget(cfg, e["key"])
+            raise
+        return _update(cfg, e["key"], "launched")
+    finally:
+        lock.close()
+
+
+def reopen(cfg, key, with_line: bool) -> bool:
+    """Bring back a session whose tmux session is gone, resuming its conversation; True if it is there now.
+    with_line=True starts a turn on the waiting mail."""
+    lock = _lock(cfg, key, wait=True)
+    if lock is None:
+        return False
+    try:
+        e = launcher.find(cfg, key)
+        return tmuxctl.exists(e["tmux"]) or not _reopen(cfg, e, with_line)
+    finally:
+        lock.close()
+
+
+def _reopen(cfg, e, with_line):
+    """Under the lock: "" when it was reopened, else why not."""
+    cwd = launcher.resume_cwd(cfg, e)
+    if not cwd:  # a blank session would take the mail without knowing what it is about
+        return "can't find this session's conversation to resume it (not starting a blank session)"
+
+    def starting(x):
+        # active first: the hooks ignore a stopped session. wokenAt first: a start that fails isn't repeated by
+        # every flush
+        x["status"], x["rcUrl"], x["openedAt"] = "active", None, time.time()
+        x.pop("waitingShown", None)
+        if with_line:
+            x["wokenAt"] = time.time()
+        if cwd != x.get("cwd"):
+            x.setdefault("launchCwd", x.get("cwd"))
+            x["cwd"] = cwd
+    _update(cfg, e["key"], None, starting)
+    try:
+        _start(cfg, e, cwd, ["--resume", e["sessionId"], *([tmuxctl.LINE] if with_line else [])])
+    except (RuntimeError, OSError) as ex:
+        log.warning("could not reopen %s: %s", e["tmux"], ex)
+        _update(cfg, e["key"], None, lambda x: x.update(status=e.get("status")))
+        return f"couldn't reopen it: {ex}"
+    _update(cfg, e["key"], "reopened")
+    return ""
+
+
+def _update(cfg, key, event, change=None):
+    """Change a registry entry, optionally noting `event` in its history; returns a copy."""
+    with sessions.registry(cfg) as reg:
+        for x in reg:
+            if x.get("key") == key:
+                if change:
+                    change(x)
+                if event:
+                    x.setdefault("history", []).append({"ts": store.now(), "event": event})
+                return dict(x)
+
+
+def _lock(cfg, key, wait):
+    """The session's delivery lock, or None while someone else holds it (after LOCK_SECONDS with wait=True)."""
+    end = time.monotonic() + LOCK_SECONDS
+    while True:
+        lock = launcher._wake_lock(cfg, key)
+        if lock or not wait or time.monotonic() >= end:
+            return lock
+        time.sleep(0.2)
+
+
+# ---------------------------------------------------------------- delivering mail
+
+def deliver(cfg, key, interrupt=False, answered=False) -> dict:
+    """Get the session to read the mail in its mailbox, now if possible. While a client is attached nothing is
+    typed, except with interrupt=True (the current turn is stopped first) or answered=True (the user has just
+    answered on its request screen). Mail that can't go out now stays, for its hooks or the next flush."""
+    return _locked_deliver(cfg, key, interrupt, answered)
+
+
+def _locked_deliver(cfg, key, interrupt=False, answered=False, flushing=False):
+    # an interrupt or answer that gave way to a delivery in progress would be dropped; plain mail is not
+    lock = _lock(cfg, key, wait=interrupt or answered)
+    if lock is None:
+        return {"delivery": "queued; another delivery to this session is in progress"}
+    try:
+        return {"delivery": _deliver(cfg, key, interrupt, answered, flushing)}
+    finally:
+        lock.close()
+
+
+def _deliver(cfg, key, interrupt, answered, flushing):
+    e = launcher.find(cfg, key)
+    name, sid = e["tmux"], e["sessionId"]
+    if not mailbox.pending(cfg, sid):
+        return "already delivered"
+    active = e.get("status") == "active"
+    pending_turn = _turn_pending(cfg, e)
+    if not tmuxctl.exists(name):
+        if flushing and (pending_turn or not active):
+            return "left in its mailbox: its tmux session is gone"
+        why = _reopen(cfg, e, True)
+        return f"left in its mailbox: {why}" if why else "session reopened to read it"
+    if pending_turn:
+        return "queued; its turn is just starting and gets this"
+    why = _type_or_hold(cfg, e, interrupt, answered) if active else "it is no longer managed"
+    if not why:
+        return "delivered; the session is reading it"
+    _show_waiting(cfg, e)
+    return why if why.startswith("queued") else f"left in its mailbox: {why}"
+
+
+def _type_or_hold(cfg, e, interrupt, answered):
+    """"" when the line was typed and submitted, else why not."""
+    name, sid = e["tmux"], e["sessionId"]
+    live = sessions.live_get(cfg, sid)
+    state = live.get("state")
+    if state == "ended":  # it is closing, or /clear put another conversation in this pane
+        return "its conversation has ended, but its tmux session is still open"
+    on_screen = tmuxctl.busy_on_screen(name)
+    if interrupt and (state in BUSY or on_screen):
+        return _interrupt(cfg, e, live)
+    seen = store.parse_ts(live.get("updatedAt"))
+    if on_screen or (state in BUSY and (not seen or time.time() - seen <= QUIET_SECONDS)):
+        return "queued; delivered when its current turn ends"
+    if tmuxctl.attached(name) and not (interrupt or answered):
+        return "someone is attached; it goes out with their next prompt, or when they detach"
+    return "" if _type(cfg, e) else "its prompt isn't empty, or a dialog is open"
+
+
+def _type(cfg, e):
+    """Submit the line if the prompt is free (or already holds it, unsent)."""
+    name, at = e["tmux"], time.time()
+    if not (tmuxctl.submit_unsent_line(name) or
+            (tmuxctl.ready_for_input(name) and tmuxctl.type_line(name, tmuxctl.LINE))):
+        return False
+    _update(cfg, e["key"], None, lambda x: x.update(wokenAt=at))
+    return True
+
+
+def _interrupt(cfg, e, live):
+    """Escape, then the line once the prompt is back. The line goes out even if the mail was picked up meanwhile:
+    the turn that picked it up is the one Escape stopped."""
+    tmuxctl.escape(e["tmux"])
+    end = time.monotonic() + INTERRUPT_SECONDS
+    while time.monotonic() < end:
+        time.sleep(0.5)  # also keeps ESC and the line's "[" from being read as one terminal sequence
+        if not tmuxctl.busy_on_screen(e["tmux"]):
+            sessions.turn_interrupted(cfg, e["sessionId"], live.get("turnStartedAt"))
+            if _type(cfg, e):
+                return ""
+    return "interrupted, but its prompt didn't come back empty"
+
+
+def _turn_pending(cfg, e):
+    """Was it started, or a line typed, without a turn since? Its hooks still report the old state then: typing
+    again would repeat the line, and Escape could throw away the task it was started with."""
+    at = e.get("wokenAt") or store.parse_ts(e.get("createdAt"))
+    return bool(at) and time.time() - at < TURN_SECONDS and not launcher._turn_started_since(cfg, e, at)
+
+
+def waiting_text(count) -> str:
+    return f"{count} message{'' if count == 1 else 's'} waiting" if count else ""
+
+
+def _show_waiting(cfg, e):
+    """Show the number of waiting messages in the status bar, only when it changed: others write there too."""
+    count = len(mailbox.pending(cfg, e["sessionId"]))
+    if count != (e.get("waitingShown") or 0):
+        tmuxctl.set_status(e["tmux"], waiting_text(count))
+        _update(cfg, e["key"], None, lambda x: x.update(waitingShown=count))
+
+
+# ---------------------------------------------------------------- the watcher's calls
+
+def _entries(cfg):
+    return [e for e in sessions.active_entries(cfg) if e.get("kind") == "tmux"]
+
+
+def flush(cfg) -> None:
+    """Deliver waiting mail where that is possible now."""
+    for e in _entries(cfg):
+        try:
+            if mailbox.pending(cfg, e["sessionId"]):
+                _locked_deliver(cfg, e["key"], flushing=True)
+            elif e.get("waitingShown"):
+                _show_waiting(cfg, e)
+            if e.get("rc") and not e.get("rcUrl"):
+                _read_rc_url(cfg, e)
+        except Exception as ex:
+            log.warning("flush %s: %r", e.get("tmux"), ex)
+
+
+def _read_rc_url(cfg, e):
+    """Remote Control's link is on screen shortly after a start; it scrolls away later."""
+    at = e.get("openedAt") or store.parse_ts(e.get("createdAt")) or 0
+    if time.time() - at < TURN_SECONDS:
+        found = launcher.RC_URL.findall(tmuxctl.pane_text(e["tmux"]))
+        if found:
+            _update(cfg, e["key"], None, lambda x: x.update(rcUrl=found[-1]))
+
+
+def close_idle(cfg, now: float) -> list[str]:
+    """Close sessions that reported done and have been idle for two hours with nobody attached. They stay active:
+    the next message reopens the conversation. Returns the keys closed."""
+    closed = []
+    for e in _entries(cfg):
+        if not _finished(cfg, e, now):
+            continue
+        lock = _lock(cfg, e["key"], wait=False)
+        if lock is None:
+            continue
+        try:
+            if _finished(cfg, e, now) and tmuxctl.exists(e["tmux"]) and not tmuxctl.attached(e["tmux"]):
+                tmuxctl.kill(e["tmux"])
+                _update(cfg, e["key"], "closed (done and idle)")
+                closed.append(e["key"])
+        finally:
+            lock.close()
+    return closed
+
+
+def _finished(cfg, e, now):
+    live = sessions.live_get(cfg, e["sessionId"])
+    reports, seen = live.get("reports"), store.parse_ts(live.get("updatedAt"))
+    return bool(live.get("state") == "idle" and reports and reports[-1].get("kind") == "done"
+                # openedAt: just reopened, its hooks may not have run yet
+                and seen and now - max(seen, e.get("openedAt") or 0) >= CLOSE_SECONDS and not mailbox.pending(cfg, e["sessionId"])
+                and not any(i.get("sessionId") in sessions.lineage(e) for i in queue.list(cfg, "open")))
+
+
+def stop(cfg, key) -> None:
+    """End the session's process; the conversation is kept."""
+    # after a delivery in progress, or that could reopen it; marked before the kill, so no flush does either
+    lock = _lock(cfg, key, wait=True)
+    try:
+        tmuxctl.kill(_update(cfg, key, "stopped", lambda x: x.update(status="stopped"))["tmux"])
+    finally:
+        if lock:
+            lock.close()

@@ -1,0 +1,789 @@
+"""Managed sessions in tmux: launching, delivering mail by typing one line, reopening and closing.
+tmuxctl is replaced by a fake that records what would be done; no tmux server or Claude session is started."""
+import importlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+from tests.helpers import TempConfig
+from tests.test_cli import ORCH, run_cli
+from orchagent import cli, launcher, mailbox, queue, relay, sessions, store, tmux_sessions, tmuxctl
+
+LINE = tmuxctl.LINE
+KEY = "k123456789"
+NAME = "orch-demo-app-k123"
+SID = "11111111-2222-4333-8444-555555555555"
+SERVER_DIR = Path(__file__).resolve().parent.parent / "plugins" / "orchagent" / "server"
+
+
+class FakeTmux:
+    """Stands in for the tmuxctl module: one session's state, and every action in order."""
+    LINE = LINE
+    PLUGIN_ROOT = tmuxctl.PLUGIN_ROOT
+
+    def __init__(self):
+        self.alive = self.ready = True
+        self.client = self.busy = self.unsent = False
+        self.submits = True   # what type_line returns
+        self.start_error = None
+        self.text = ""
+        self.actions = []
+        self.status = None
+        self.on_escape = self.on_type = lambda: None
+
+    def did(self, verb):
+        return [a for a in self.actions if a[0] == verb]
+
+    def available(self):
+        return True
+
+    def new_session(self, name, cwd, argv, env, orch_bin=None):
+        self.actions.append(("start", name, cwd, argv, env, orch_bin))
+        if self.start_error:
+            raise RuntimeError(self.start_error)
+        self.alive = True
+
+    def exists(self, name):
+        return self.alive
+
+    def attached(self, name):
+        return self.client
+
+    def ready_for_input(self, name):
+        return self.ready
+
+    def busy_on_screen(self, name):
+        return self.busy
+
+    def pane_text(self, name):
+        return self.text
+
+    def submit_unsent_line(self, name):
+        if self.unsent:
+            self.actions.append(("enter", name))
+        return self.unsent
+
+    def type_line(self, name, text):
+        self.actions.append(("type", name, text))
+        self.on_type()
+        return self.submits
+
+    def escape(self, name):
+        self.actions.append(("escape", name))
+        self.on_escape()
+
+    def kill(self, name):
+        self.actions.append(("kill", name))
+        self.alive = False
+
+    def set_status(self, name, text):
+        self.status = text
+
+
+class FakeTime:
+    """Real wall-clock start; sleeping only moves the clock."""
+
+    def __init__(self):
+        self.now = time.time()
+
+    def time(self):
+        return self.now
+
+    monotonic = time
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        t = TempConfig()
+        self.t = t.__enter__()
+        self.addCleanup(t.__exit__)
+        self.cfg = self.t.cfg
+        self.proj = self.t.root / "Projects" / "demo-app"
+        self.proj.mkdir()
+        self.claude = self.t.root / "bin" / "claude"
+        self.claude.parent.mkdir()
+        self.claude.write_text("#!/bin/sh\n")
+        self.claude.chmod(0o755)
+        self.tmux = FakeTmux()
+        self.clock = FakeTime()
+        for p in (mock.patch.dict(os.environ, {"ORCH_CLAUDE": str(self.claude), "PATH": "/usr/bin:/bin",
+                                               "CLAUDE_CONFIG_DIR": str(self.t.root / "claude-home"),
+                                               "ORCH_TMUX_SOCKET": f"orchtest-{os.getpid()}"}),
+                  mock.patch.object(tmux_sessions, "tmuxctl", self.tmux),
+                  mock.patch.object(tmux_sessions, "time", self.clock),
+                  mock.patch.object(launcher, "tmuxctl", self.tmux),
+                  mock.patch.object(launcher, "is_trusted", return_value=True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def spec(self, key):
+        return self.cfg.state_dir / "launch" / f"{key}.json"
+
+    def started_argv(self):
+        """The Claude command line the last started tmux session will exec."""
+        return json.loads(self.spec(self.tmux.did("start")[-1][3][-1]).read_text())
+
+
+class LaunchTest(Base):
+    def launch(self, prompt="do it", **kw):
+        return launcher.launch(self.cfg, "demo-app", prompt, **kw)
+
+    def test_launch_registers_known_id(self):
+        registered = {}
+        real = self.tmux.new_session
+
+        def new_session(name, *a, **k):
+            registered.update(sessions.active_entries(self.cfg)[0])
+            real(name, *a, **k)
+        self.tmux.new_session = new_session
+        e = self.launch(name="Fix login")
+        argv = self.started_argv()
+        self.assertEqual(argv[argv.index("--session-id") + 1], e["sessionId"])
+        self.assertEqual(registered["sessionId"], e["sessionId"])  # known before the process starts
+        self.assertEqual((e["kind"], e["tmux"]), ("tmux", f"orch-demo-app-{e['key'][:4]}"))
+        self.assertNotIn("launchingAt", e)
+        self.assertEqual(argv[0], str(self.claude))
+        self.assertEqual(argv[argv.index("-n") + 1], "Fix login")
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "acceptEdits")
+        _, name, cwd, cmd, _, _ = self.tmux.did("start")[0]
+        self.assertEqual((name, cwd), (e["tmux"], str(self.proj)))
+        self.assertEqual(cmd[-2:], ["_exec", e["key"]])
+        self.assertEqual(sessions.managed_entry(self.cfg, e["sessionId"])["key"], e["key"])
+
+    def test_name_of_a_nested_project(self):
+        (self.t.root / "Projects" / "group" / "my.repo").mkdir(parents=True)
+        e = launcher.launch(self.cfg, "group/my.repo", "x")
+        self.assertEqual(e["tmux"], f"orch-group-my-repo-{e['key'][:4]}")  # tmux reads "." and ":" in a target
+
+    def test_launch_long_prompt(self):
+        prompt = "é" + "x" * 99_999
+        e = self.launch(prompt)
+        self.assertEqual(self.started_argv()[-1], launcher.preamble(self.cfg) + prompt)
+        self.assertLess(len(" ".join(self.tmux.did("start")[0][3])), 1000)
+        self.assertEqual(stat.S_IMODE(self.spec(e["key"]).stat().st_mode), 0o600)
+
+    def test_prompt_too_long_for_exec_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, "too long"):  # exec would fail inside the pane, unseen
+            self.launch("x" * 140_000)
+        self.assertEqual(sessions.active_entries(self.cfg), [])
+
+    def test_environment_holds_only_the_extras(self):
+        self.launch()
+        _, _, _, _, env, orch_bin = self.tmux.did("start")[0]
+        self.assertEqual(env, {"PATH": f"/usr/bin:/bin:{self.claude.parent}", "ORCH_CONFIG": str(self.t.path)})
+        self.assertEqual(orch_bin, str(ORCH.resolve()))
+        with mock.patch.dict(os.environ):
+            del os.environ["ORCH_CONFIG"]
+            self.assertNotIn("ORCH_CONFIG", tmux_sessions._env(str(self.claude)))
+
+    def test_orch_bin_survives_plugin_updates(self):
+        current = self.cfg.state_dir / "current" / "bin" / "orch"
+        current.parent.mkdir(parents=True)
+        current.write_text("")
+        self.launch()
+        self.assertEqual(self.tmux.did("start")[0][5], str(current))
+
+    def exec_probe(self):
+        """Run `orch _exec` for real on a stand-in for Claude that prints its arguments and environment."""
+        spec = self.spec("abc")
+        spec.parent.mkdir(parents=True, exist_ok=True)
+        code = "import json, os, sys; print(json.dumps([sys.argv[1:], dict(os.environ)]))"
+        spec.write_text(json.dumps([sys.executable, "-c", code, "a b", "$HOME"]))
+        dirty = {"CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli", "TMUX": "x", "TMUX_PANE": "%1",
+                 "KITTY_LISTEN_ON": "unix:x", "KEEP_ME": "yes"}
+        r = subprocess.run([sys.executable, str(ORCH), "_exec", "abc"], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, **dirty})
+        return r, spec
+
+    def test_exec_cleans_env(self):
+        r, spec = self.exec_probe()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv, env = json.loads(r.stdout)
+        self.assertEqual(argv, ["a b", "$HOME"])
+        for name in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE", "KITTY_LISTEN_ON"):
+            self.assertNotIn(name, env)
+        self.assertEqual(env["KEEP_ME"], "yes")
+        self.assertFalse(spec.exists())
+
+    def test_exec_without_a_spec_fails(self):
+        self.assertEqual(run_cli("_exec", "nope", sid=None)[0], 1)
+        self.assertEqual(run_cli("_exec", "../managed", sid=None)[0], 1)
+
+    def test_exec_is_not_in_the_help(self):
+        self.assertNotIn("_exec", run_cli("--help", sid=None)[1])
+
+    def test_launch_failure_forgets_entry(self):
+        self.tmux.start_error = "no server"
+        with self.assertRaisesRegex(RuntimeError, "no server"):
+            self.launch()
+        self.assertEqual(sessions.active_entries(self.cfg), [])
+        self.assertEqual(list(self.spec("x").parent.glob("*")), [])  # the task isn't left on disk
+
+    def test_missing_claude_is_reported(self):
+        with mock.patch.dict(os.environ, {"ORCH_CLAUDE": "no-such-claude"}):
+            with self.assertRaisesRegex(RuntimeError, "no-such-claude"):
+                self.launch()
+        self.assertEqual(self.tmux.did("start"), [])
+
+    def test_untrusted_folder_raises_not_trusted(self):
+        with mock.patch.object(launcher, "is_trusted", return_value=False):
+            with self.assertRaises(launcher.NotTrusted):
+                self.launch()
+        self.assertEqual((self.tmux.actions, sessions.active_entries(self.cfg)), ([], []))
+
+    def test_falls_back_to_bg_without_tmux(self):
+        self.tmux.available = lambda: False
+        for on in (False, True):
+            cfg = mock.Mock(wraps=self.cfg, remote_control=on)
+            with mock.patch.object(launcher, "launch_bg", return_value={"kind": "background"}) as bg:
+                self.assertEqual(launcher.launch(cfg, "demo-app", "x")["kind"], "background")
+            self.assertIs(bg.call_args[0][-1], on)  # rc None: the config's value here too
+        self.assertEqual(self.tmux.actions, [])
+
+    def test_rc_off_by_default(self):
+        self.launch()
+        self.assertNotIn("--remote-control", self.started_argv())
+        self.launch(rc=True, name="phone")
+        argv = self.started_argv()
+        self.assertEqual(argv[argv.index("--remote-control") + 1], "phone")
+        self.launch(rc=False)
+        self.assertNotIn("--remote-control", self.started_argv())
+
+    def test_rc_follows_the_config(self):
+        cfg = _with(self.cfg, remote_control=True)
+        launcher.launch(cfg, "demo-app", "x")
+        self.assertIn("--remote-control", self.started_argv())
+        launcher.launch(cfg, "demo-app", "x", rc=False)
+        self.assertNotIn("--remote-control", self.started_argv())
+
+    def test_cli_launch(self):
+        code, out, err = run_cli("launch", "demo-app", "do", "it", "--rc", sid=None)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["tmux"], self.tmux.did("start")[0][1])
+        self.assertIn("--remote-control", self.started_argv())
+        run_cli("launch", "demo-app", "do it", sid=None)
+        self.assertNotIn("--remote-control", self.started_argv())
+
+
+def _with(cfg, **changes):
+    import dataclasses
+    return dataclasses.replace(cfg, **changes)
+
+
+class SessionBase(Base):
+    """One tmux session, idle at its prompt, that ran its first turn an hour ago."""
+
+    def setUp(self):
+        super().setUp()
+        with sessions.registry(self.cfg) as reg:
+            reg.append({"key": KEY, "id": None, "sessionId": SID, "name": "task", "kind": "tmux", "tmux": NAME,
+                        "project": "demo-app", "cwd": str(self.proj), "status": "active", "rc": False,
+                        "permission": "acceptEdits", "model": None, "history": [],
+                        "createdAt": self.iso(-3600)})
+        self.live(state="idle", turnStartedAt=self.iso(-3590), turnEndedAt=self.iso(-3000))
+        p = mock.patch.object(launcher, "resume_dir", return_value=str(self.proj))
+        self.resume_dir = p.start()
+        self.addCleanup(p.stop)
+
+    def iso(self, offset):
+        return store.dt.datetime.fromtimestamp(self.clock.now + offset, store.dt.timezone.utc).isoformat()
+
+    def live(self, age=0, **fields):
+        """Live state, last touched by a hook `age` seconds ago."""
+        with store.locked(sessions._live_path(self.cfg, SID), {}) as d:
+            d.update(fields, sessionId=SID, updatedAt=self.iso(-age))
+
+    def post(self, text="hello"):
+        mailbox.post(self.cfg, SID, text)
+
+    def pending(self):
+        return [m["text"] for m in mailbox.pending(self.cfg, SID)]
+
+    def entry(self):
+        return launcher.find(self.cfg, KEY)
+
+    def deliver(self, **kw):
+        return tmux_sessions.deliver(self.cfg, KEY, **kw)
+
+    def turn_starts(self):
+        """What the UserPromptSubmit hook does."""
+        mailbox.take(self.cfg, SID)
+        self.live(state="busy", turnStartedAt=self.iso(0))
+
+
+class DeliverTest(SessionBase):
+    def test_busy_queues(self):
+        self.live(state="busy")
+        out = launcher.message(self.cfg, KEY, "hello")
+        self.assertIn("queued", out["delivery"])
+        self.assertEqual((self.tmux.actions, self.pending()), ([], ["hello"]))
+
+    def test_idle_types_line(self):
+        launcher.message(self.cfg, KEY, "hello")
+        self.assertEqual(self.tmux.actions, [("type", NAME, LINE)])
+        self.assertEqual(self.pending(), ["hello"])  # left for the hook
+
+    def test_nothing_waiting_types_nothing(self):
+        self.deliver(answered=True)
+        self.assertEqual(self.tmux.actions, [])
+
+    def test_idle_but_working_on_screen_queues(self):
+        self.tmux.busy = True  # a turn is starting, or a hook reported idle in the middle of one
+        self.post()
+        self.deliver()
+        self.assertEqual(self.tmux.actions, [])
+
+    def test_attached_holds(self):
+        self.tmux.client = True
+        launcher.message(self.cfg, KEY, "hello")
+        self.assertEqual((self.tmux.actions, self.tmux.status), ([], "1 message waiting"))
+        launcher.message(self.cfg, KEY, "again")
+        self.assertEqual((self.tmux.actions, self.tmux.status), ([], "2 messages waiting"))
+        self.assertEqual(self.pending(), ["hello", "again"])
+
+    def test_status_clears_when_nothing_waits(self):
+        self.tmux.client = True
+        launcher.message(self.cfg, KEY, "hello")
+        self.turn_starts()  # the user's own next prompt took it along
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual(self.tmux.status, "")
+        self.tmux.status = "p42 needs you: F8"  # another writer's text is left alone while nothing changes
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual(self.tmux.status, "p42 needs you: F8")
+
+    def test_answered_types_while_attached(self):
+        self.tmux.client = True
+        self.post()
+        self.deliver(answered=True)
+        self.assertEqual(self.tmux.actions, [("type", NAME, LINE)])
+
+    def test_not_ready_holds(self):
+        self.tmux.ready = False
+        self.post()
+        for answered in (False, True):
+            self.deliver(answered=answered)
+        self.assertEqual((self.tmux.actions, self.pending()), ([], ["hello"]))
+
+    def test_own_unsent_line_is_submitted(self):
+        self.tmux.ready, self.tmux.unsent = False, True
+        self.post()
+        self.deliver()
+        self.assertEqual(self.tmux.actions, [("enter", NAME)])
+
+    def test_own_unsent_line_waits_while_attached(self):
+        self.tmux.ready, self.tmux.unsent, self.tmux.client = False, True, True
+        self.post()
+        self.deliver()
+        self.assertEqual(self.tmux.actions, [])
+
+    def test_line_not_submitted_is_retried(self):
+        self.tmux.submits = False
+        self.post()
+        self.assertIn("left in its mailbox", self.deliver()["delivery"])
+        self.tmux.submits = True
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual(len(self.tmux.did("type")), 2)
+
+    def test_line_is_not_typed_twice_before_the_hook_runs(self):
+        launcher.message(self.cfg, KEY, "one")
+        self.clock.sleep(0.2)
+        launcher.message(self.cfg, KEY, "two")
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual(len(self.tmux.did("type")), 1)
+        self.clock.sleep(1)
+        self.turn_starts()
+        self.live(state="idle", turnEndedAt=self.iso(0))
+        launcher.message(self.cfg, KEY, "three")
+        self.assertEqual(len(self.tmux.did("type")), 2)
+
+    def test_hooks_that_never_run_do_not_cause_a_typing_loop(self):
+        self.post()
+        for _ in range(300):  # ten minutes of watcher polls
+            tmux_sessions.flush(self.cfg)
+            self.clock.sleep(2)
+        self.assertLessEqual(len(self.tmux.did("type")), 2)
+
+    def test_ended_conversation_in_a_live_pane_gets_nothing(self):
+        self.live(state="ended")  # closing, or /clear put another conversation there
+        self.post()
+        self.deliver(interrupt=True)
+        self.assertEqual((self.tmux.actions, self.pending()), ([], ["hello"]))
+
+    def test_message_while_starting_waits_for_the_first_turn(self):
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["createdAt"] = self.iso(-5)
+        self.live(turnStartedAt=None)
+        self.post()
+        self.deliver(interrupt=True)  # Escape now would throw its task away
+        self.assertEqual(self.tmux.actions, [])
+
+    def test_interrupt(self):
+        self.live(state="busy")
+        self.tmux.busy, self.tmux.client, self.tmux.ready = True, True, False
+
+        def escaped():
+            self.tmux.busy, self.tmux.ready = False, True
+        self.tmux.on_escape = escaped
+        launcher.message(self.cfg, KEY, "stop that", interrupt=True)
+        self.assertEqual(self.tmux.actions, [("escape", NAME), ("type", NAME, LINE)])
+
+    def test_interrupt_pauses_between_escape_and_the_line(self):
+        # "ESC [" read together is the start of a terminal sequence, and LINE starts with "["
+        self.live(state="busy")
+        at = {}
+        self.tmux.on_escape = lambda: at.update(escape=self.clock.now)
+        self.tmux.on_type = lambda: at.update(type=self.clock.now)
+        self.post()
+        self.deliver(interrupt=True)
+        self.assertGreaterEqual(at["type"] - at["escape"], 0.3)
+
+    def test_interrupt_that_never_gets_a_prompt_leaves_the_message(self):
+        self.live(state="busy")
+        self.tmux.busy = True
+        self.post()
+        start = self.clock.now
+        out = self.deliver(interrupt=True)
+        self.assertEqual((self.tmux.actions, self.pending()), ([("escape", NAME)], ["hello"]))
+        self.assertIn("left in its mailbox", out["delivery"])
+        self.assertLess(self.clock.now - start, 7)
+        self.assertEqual(sessions.live_get(self.cfg, SID)["state"], "busy")  # it still is
+
+    def test_interrupt_ends_the_turn_in_live_state(self):
+        self.live(state="busy", tool="Bash: sleep")
+        self.tmux.ready = False  # Escape gave the user's queued text back to the box
+        self.post()
+        self.deliver(interrupt=True)
+        live = sessions.live_get(self.cfg, SID)
+        self.assertEqual((live["state"], live["tool"]), ("idle", ""))
+        self.assertGreater(live["turnEndedAt"], live["turnStartedAt"])
+        self.tmux.ready = True
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual(len(self.tmux.did("type")), 1)
+
+    def test_interrupt_does_not_end_a_newer_turn(self):
+        self.live(state="busy")
+        self.tmux.ready = False
+        self.tmux.on_escape = lambda: self.live(state="busy", turnStartedAt=self.iso(0))
+        self.post()
+        self.deliver(interrupt=True)
+        self.assertEqual(sessions.live_get(self.cfg, SID)["state"], "busy")
+
+    def test_interrupt_types_even_if_the_stop_hook_just_took_the_mail(self):
+        # the turn ended by itself and began to answer the message; Escape cut that off
+        self.live(state="busy")
+        self.tmux.on_escape = lambda: mailbox.take(self.cfg, SID)
+        self.post()
+        self.deliver(interrupt=True)
+        self.assertEqual(len(self.tmux.did("type")), 1)
+
+    def test_interrupt_idle_session_needs_no_escape(self):
+        self.tmux.client = True
+        self.post()
+        self.deliver(interrupt=True)
+        self.assertEqual(self.tmux.actions, [("type", NAME, LINE)])
+
+    def test_concurrent_delivery_types_once(self):
+        def second():
+            self.assertIn("queued", launcher.message(self.cfg, KEY, "two")["delivery"])
+        self.tmux.on_type = second
+        launcher.message(self.cfg, KEY, "one")
+        self.assertEqual(len(self.tmux.did("type")), 1)
+        self.assertEqual(self.pending(), ["one", "two"])
+
+    def test_interrupt_and_answer_wait_for_a_delivery_in_progress(self):
+        for kw in ({"interrupt": True}, {"answered": True}):
+            with self.subTest(kw):
+                self.tmux.actions.clear()
+                self.tmux.client = True
+                self.post()
+                held = [launcher._wake_lock(self.cfg, KEY)]
+                real = self.clock.sleep
+
+                def sleep(s):
+                    real(s)
+                    if held:
+                        held.pop().close()
+                with mock.patch.object(self.clock, "sleep", sleep):
+                    self.deliver(**kw)
+                self.assertEqual(len(self.tmux.did("type")), 1)
+                self.turn_starts()
+                self.live(state="idle")
+
+    def test_notices_go_through_the_same_door(self):
+        self.live(state="busy")
+        cli.notify_child(self.cfg, SID, "[orchAgent] p1 approved (once): retry it")
+        self.assertEqual((self.tmux.actions, len(self.pending())), ([], 1))
+        self.live(state="idle")
+        cli.notify_child(self.cfg, SID, "[orchAgent] p2 approved (once): retry it")
+        self.assertEqual((len(self.tmux.did("type")), len(self.pending())), (1, 2))
+
+    def test_send(self):
+        self.live(state="busy")
+        self.assertIn("queued", run_cli("send", KEY, "note", sid=None)[1])
+        self.assertEqual(self.tmux.actions, [])
+        run_cli("send", KEY, "stop", "--interrupt", sid=None)
+        self.assertEqual(self.tmux.actions, [("escape", NAME), ("type", NAME, LINE)])
+
+
+class ReopenTest(SessionBase):
+    def setUp(self):
+        super().setUp()
+        self.tmux.alive = False
+
+    def test_gone_reopens(self):
+        moved = self.proj / "worktree"
+        moved.mkdir()
+        self.resume_dir.return_value = str(moved)
+        self.live(state="busy")  # it died in the middle of a turn
+        launcher.message(self.cfg, KEY, "hello")
+        _, name, cwd, _, _, _ = self.tmux.did("start")[0]
+        self.assertEqual((name, cwd), (NAME, str(moved)))
+        argv = self.started_argv()
+        self.assertEqual(argv[argv.index("--resume") + 1:], [SID, LINE])
+        self.assertNotIn("--session-id", argv)
+        self.assertEqual(self.pending(), ["hello"])
+        e = self.entry()
+        self.assertEqual((e["sessionId"], e["cwd"], e["launchCwd"]), (SID, str(moved), str(self.proj)))
+        self.assertEqual(self.tmux.did("type"), [])
+
+    def test_gone_without_transcript(self):
+        self.resume_dir.return_value = None
+        out = launcher.message(self.cfg, KEY, "hello")
+        self.assertIn("left in its mailbox", out["delivery"])
+        self.assertEqual((self.tmux.actions, self.pending()), ([], ["hello"]))
+
+    def test_failed_start_keeps_the_mail_and_can_be_tried_again(self):
+        self.tmux.start_error = "no server"
+        with self.assertLogs("orchagent.tmux_sessions", "WARNING"):
+            out = launcher.message(self.cfg, KEY, "hello")
+        self.assertIn("left in its mailbox", out["delivery"])
+        self.assertEqual(self.pending(), ["hello"])
+        self.tmux.start_error = None
+        launcher.message(self.cfg, KEY, "again")
+        self.assertEqual(len(self.tmux.did("start")), 2)
+
+    def test_flush_reopens_but_not_in_a_loop(self):
+        self.post()
+        for _ in range(100):  # Claude exits at once every time
+            tmux_sessions.flush(self.cfg)
+            self.tmux.alive = False
+            self.clock.sleep(2)
+        self.assertEqual(len(self.tmux.did("start")), 1)
+
+    def test_message_reopens_a_stopped_session_but_flush_does_not(self):
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["status"] = "stopped"
+        self.post()
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual(self.tmux.actions, [])
+        self.deliver()
+        self.assertEqual(len(self.tmux.did("start")), 1)
+        self.assertEqual(self.entry()["status"], "active")  # else its hooks would ignore the mail
+
+    def test_reopen_without_the_line(self):
+        self.assertTrue(tmux_sessions.reopen(self.cfg, KEY, with_line=False))
+        self.assertEqual(self.started_argv()[-2:], ["--resume", SID])
+        self.assertTrue(tmux_sessions.reopen(self.cfg, KEY, with_line=False))  # already there
+        self.assertEqual(len(self.tmux.did("start")), 1)
+        self.tmux.alive = False
+        self.resume_dir.return_value = None
+        self.assertFalse(tmux_sessions.reopen(self.cfg, KEY, with_line=False))
+
+
+class FlushTest(SessionBase):
+    def test_flush_after_detach(self):
+        self.tmux.client = True
+        launcher.message(self.cfg, KEY, "hello")
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual(self.tmux.actions, [])
+        self.tmux.client = False
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual(self.tmux.actions, [("type", NAME, LINE)])
+
+    def test_flush_after_user_escape(self):
+        for state in ("busy", "needs_input"):  # Escape in a turn, or on a permission dialog
+            with self.subTest(state):
+                self.tmux.actions.clear()
+                self.post()
+                self.live(state=state, age=50)
+                tmux_sessions.flush(self.cfg)
+                self.assertEqual(self.tmux.actions, [])
+                self.live(state=state, age=61)
+                tmux_sessions.flush(self.cfg)
+                self.assertEqual(self.tmux.actions, [("type", NAME, LINE)])
+                self.turn_starts()
+
+    def test_flush_leaves_busy_alone(self):
+        self.post()
+        self.live(state="busy", age=61)
+        self.tmux.busy = True
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual((self.tmux.actions, self.pending()), ([], ["hello"]))
+
+    def test_flush_ignores_other_sessions_and_quiet_ones(self):
+        with sessions.registry(self.cfg) as reg:
+            reg.append({"key": "bg", "sessionId": "s-bg", "kind": "background", "status": "active"})
+        mailbox.post(self.cfg, "s-bg", "x")
+        with mock.patch.object(self.tmux, "exists", side_effect=AssertionError("asked tmux")):
+            tmux_sessions.flush(self.cfg)
+        self.assertEqual(self.tmux.actions, [])
+
+    def test_one_failing_session_does_not_stop_the_others(self):
+        with sessions.registry(self.cfg) as reg:
+            reg.insert(0, {**reg[0], "key": "bad", "sessionId": "s-bad", "tmux": "orch-bad"})
+        mailbox.post(self.cfg, "s-bad", "x")
+        self.post()
+        self.tmux.exists = lambda name: 1 / 0 if name == "orch-bad" else True
+        with self.assertLogs("orchagent.tmux_sessions", "WARNING"):
+            tmux_sessions.flush(self.cfg)
+        self.assertEqual(self.tmux.actions, [("type", NAME, LINE)])
+
+    def test_remote_control_link_is_read_from_the_pane(self):
+        self.tmux.text = "/remote-control is active: https://claude.ai/code/session_AbC123\n"
+        tmux_sessions.flush(self.cfg)
+        self.assertIsNone(self.entry().get("rcUrl"))  # not asked for
+        with sessions.registry(self.cfg) as reg:
+            reg[0].update(rc=True, createdAt=self.iso(-20))
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual(self.entry()["rcUrl"], "https://claude.ai/code/session_AbC123")
+
+
+class LifeCycleTest(SessionBase):
+    def finished(self, age=7201, kind="done"):
+        self.live(age=age, state="idle", reports=[{"kind": "status", "text": "x"}, {"kind": kind, "text": "y"}])
+
+    def close(self):
+        return tmux_sessions.close_idle(self.cfg, self.clock.now)
+
+    def test_close_idle(self):
+        self.finished()
+        self.assertEqual(self.close(), [KEY])
+        self.assertEqual(self.tmux.did("kill"), [("kill", NAME)])
+        self.assertEqual(self.entry()["status"], "active")
+        self.assertEqual(self.close(), [])  # already closed
+        launcher.message(self.cfg, KEY, "one more thing")
+        self.assertEqual(len(self.tmux.did("start")), 1)
+
+    def test_close_idle_keeps_sessions_in_use(self):
+        def mail(): self.post()
+        def item(): queue.create(self.cfg, "question", SID, "demo-app", question="?")
+        def attached(): self.tmux.client = True
+        def recent(): self.finished(age=7190)
+        def not_done(): self.finished(kind="status")
+        def busy(): self.live(age=7201, state="busy")
+        def no_report(): self.live(age=7201, reports=[])
+        for unmet in (recent, not_done, busy, no_report, attached, mail, item):  # the last two stay
+            with self.subTest(unmet.__name__):
+                self.tmux.client = False
+                self.finished()
+                unmet()
+                self.assertEqual((self.close(), self.tmux.did("kill")), ([], []))
+
+    def test_close_idle_leaves_a_session_just_reopened(self):
+        self.finished()  # its hooks haven't run yet, and the user is about to attach
+        self.tmux.alive = False
+        tmux_sessions.reopen(self.cfg, KEY, with_line=False)
+        self.assertEqual((self.close(), self.tmux.did("kill")), ([], []))
+
+    def test_close_idle_leaves_a_session_being_delivered_to(self):
+        self.finished()
+        held = launcher._wake_lock(self.cfg, KEY)
+        self.addCleanup(held.close)
+        self.assertEqual((self.close(), self.tmux.did("kill")), ([], []))
+
+    def test_stop_kills_tmux_session(self):
+        with mock.patch.object(launcher, "run", side_effect=AssertionError("ran claude")):
+            launcher.stop(self.cfg, KEY)
+        self.assertEqual(self.tmux.did("kill"), [("kill", NAME)])
+        self.assertEqual(self.entry()["status"], "stopped")
+
+    def test_unattended(self):
+        for kind, expected in (("background", True), ("tmux", True), ("desktop", False), ("joined", False)):
+            self.assertIs(sessions.unattended({"kind": kind}), expected)
+        self.assertIs(sessions.unattended(None), False)
+
+    def test_overview_says_whether_it_runs(self):
+        with mock.patch.object(launcher, "run", side_effect=AssertionError("ran claude")):
+            self.assertIs(launcher.overview(self.cfg)[0]["running"], True)
+            self.tmux.alive = False
+            self.assertIs(launcher.overview(self.cfg)[0]["running"], False)
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class RealTmuxTest(Base):
+    def test_launch_reaches_the_process(self):
+        got = self.t.root / "got.json"
+        self.claude.write_text(f"""#!{sys.executable}
+import json, os, sys, time
+with open({str(got) + ".tmp"!r}, "w") as fh:
+    json.dump([sys.argv[1:], os.getcwd(), dict(os.environ)], fh)
+os.replace({str(got) + ".tmp"!r}, {str(got)!r})
+time.sleep(60)
+""")
+        socket = os.environ["ORCH_TMUX_SOCKET"]
+
+        def kill_server():
+            subprocess.run(["tmux", "-L", socket, "kill-server"], capture_output=True)
+            Path(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", socket).unlink(missing_ok=True)
+        self.addCleanup(kill_server)
+        prompt = "fix \"it\";\n$HOME `x` é;" + "x" * 50_000
+        with mock.patch.object(tmux_sessions, "tmuxctl", tmuxctl), mock.patch.object(launcher, "tmuxctl", tmuxctl), \
+                mock.patch.dict(os.environ, {"CLAUDECODE": "1"}):
+            e = launcher.launch(self.cfg, "demo-app", prompt)
+            end = time.monotonic() + 10
+            while not got.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            argv, cwd, env = json.loads(got.read_text())
+            self.assertTrue(tmuxctl.exists(e["tmux"]))
+            launcher.stop(self.cfg, e["key"])
+            self.assertFalse(tmuxctl.exists(e["tmux"]))
+        self.assertEqual(argv[-1], launcher.preamble(self.cfg) + prompt)
+        self.assertEqual((cwd, env["ORCH_CONFIG"]), (str(self.proj), str(self.t.path)))
+        self.assertNotIn("CLAUDECODE", env)
+        self.assertNotIn("TMUX", env)
+
+
+class DashboardLaunchTest(Base):
+    def test_launch_passes_remote_control_choice(self):
+        if str(SERVER_DIR) not in sys.path:
+            sys.path.insert(0, str(SERVER_DIR))
+        import server
+        httpd = importlib.reload(server).make_server(self.cfg, port=0, scan=False)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        for extra, expected in (({}, False), ({"rc": True}, True), ({"rc": False}, False)):
+            req = urllib.request.Request(base + "/api/launch", method="POST", headers={
+                "Content-Type": "application/json", "Origin": base},
+                data=json.dumps({"project": "demo-app", "prompt": "x", **extra}).encode())
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(json.loads(r.read())["kind"], "tmux")
+            self.assertIs("--remote-control" in self.started_argv(), expected)
+
+
+class DesktopLaunchNoteTest(Base):
+    def test_remote_control_step_follows_the_config(self):
+        with store.locked(self.cfg.state_dir / "session-requests.json", []) as reqs:
+            reqs.append({"id": "r1", "kind": "launch_desktop", "text": "x", "project": "demo-app", "status": "queued"})
+        off = relay.show(self.cfg, "r1")["how"]
+        self.assertNotIn("set_remote_control", off)
+        self.assertIn("orch relay mark <id> launched", off)
+        self.assertIn("set_remote_control(session_id, true)",
+                      relay.show(_with(self.cfg, remote_control=True), "r1")["how"])
+
+
+if __name__ == "__main__":
+    unittest.main()
