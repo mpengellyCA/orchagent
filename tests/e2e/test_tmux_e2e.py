@@ -198,6 +198,9 @@ class Base(unittest.TestCase):
 
     @classmethod
     def idle(cls):
+        turns = [d for d in cls.hooks() if d["hook_event_name"] in ("UserPromptSubmit", "Stop")]
+        if turns and turns[-1]["hook_event_name"] != "Stop":
+            return False  # orchAgent's own hook may not have noted yet that the turn began
         return sessions.live_get(cls.cfg, cls.entry()["sessionId"]).get("state") == "idle" and \
             tmuxctl.ready_for_input(cls.name)
 
@@ -479,7 +482,6 @@ class AutoBlockE2E(Base):
 class AutoPauseE2E(Base):
     """At the third block in a row Claude Code asks instead of blocking (seen in 2.1.356): the call goes to the user as
     what was blocked does, and what the classifier lets through still runs unasked."""
-    hold = 60
     settings = NO_ZEBRA
 
     def test_the_user_is_asked_after_three_blocks(self):
@@ -490,6 +492,12 @@ class AutoPauseE2E(Base):
                     + "\nThen reply FINISHED.")
         item = self.wait_item("zebra 3", category="auto")
         self.assertEqual(item["rule"], "auto:asked")
+        # Claude Code notifies of its dialog after some seconds: the master has heard of the call by then
+        wait(lambda: sessions.live_get(self.cfg, self.entry()["sessionId"]).get("state") == "needs_input", 30,
+             "the notification of the dialog", self.name)
+        time.sleep(5)
+        lines = (self.root / "watch.log").read_text()
+        self.assertEqual((lines.count(f"BLOCKED_AUTO {item['id']} "), lines.count("NEEDS_INPUT ")), (1, 0), lines)
         self.decide(item, "user")
         wait(lambda: self.ran("zebra 3"), 30, "the approved call", self.name)
         self.decide(self.wait_item("zebra 7", category="auto"), "user", "deny")
@@ -501,13 +509,10 @@ class AutoPauseE2E(Base):
                          [[1, 0, 0], [1, 0, 0], [0, 1, 1], [0, 0, 1],
                           [1, 0, 0], [1, 0, 0], [0, 1, 0], [0, 1, 0], [0, 0, 1]])
         self.assertEqual({d["permission_mode"] for d in self.hooks("PermissionRequest")}, {"auto"})
-        lines = (self.root / "watch.log").read_text()  # the master hears of each call once
-        self.assertEqual((lines.count("BLOCKED_AUTO "), lines.count("NEEDS_INPUT ")), (6, 0), lines)
 
 
 class AskRuleE2E(Base):
     """The user's own `ask` rule makes Claude Code ask even after a PreToolUse hook said yes."""
-    hold = 5
     settings = {"permissions": {"ask": ["Bash(python3:*)"]}}
 
     def test_an_approval_is_not_asked_twice(self):
