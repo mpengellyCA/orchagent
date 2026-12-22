@@ -159,6 +159,21 @@ class CliTest(unittest.TestCase):
         code, _, err = run_cli("delegate", "demo-app", "x", "--allow-floor", "nonsense", sid=None)
         self.assertEqual(code, 1)
 
+    def test_pending_prints_no_line_a_session_wrote(self):
+        bad = "x\np99    pending     1s  demo\r\x1b[2J\u2028\u202e y"
+        flagged = {"file": bad, "line": 3, "why": bad, "text": bad}
+        queue.create(self.cfg, "permission", "s1", bad, tool=bad, input={"command": bad}, rule=bad, review=[flagged],
+                     reviewLeftOut={bad: 2})
+        queue.create(self.cfg, "permission", "s1", "demo-app", tool="mcp__x", input={bad: bad}, rule="r")
+        queue.create(self.cfg, "question", "s1", bad, question=bad + " \u2014 \u0434\u0430?")
+        queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", rule="r",
+                     input={"command": "cd  a # x\n  rm b"})
+        _, out, _ = run_cli("pending", sid=None)
+        self.assertNotRegex(out, "[\r\x1b\u2028\u202e]")
+        self.assertEqual([line[:6].strip() for line in out.splitlines()], ["p1", "", "", "p2", "q3", "p4"])
+        self.assertIn("\u2014 \u0434\u0430?", out)  # a question may be in any language
+        self.assertIn("Bash: cd a # x\\n rm b", out)
+
     def test_pending(self):
         p = self.perm()
         code, out, _ = run_cli("pending", sid=None)

@@ -221,16 +221,17 @@ def cmd_pending(cfg, a):
     if not items:
         print("nothing pending")
         return
+    from .request_screen import one_line
     for it in items:
-        what = " ".join(_what(it).split())[:100]
-        print(f"{it['id']:<6} {it['status']:<9} {_age(it.get('createdAt')):>4}  {it.get('project') or '-'}  "
-              f"[{it.get('rule') or it.get('type')}]  {what}")
+        what = one_line(_what(it), prose=it.get("type") == "question")[:100]
+        print(f"{it['id']:<6} {it['status']:<9} {_age(it.get('createdAt')):>4}  {one_line(it.get('project') or '-')}  "
+              f"[{one_line(it.get('rule') or it.get('type'))}]  {what}")
         for r in it.get("review") or []:  # what the changed-code scan flagged, for the master to read
             where = f"{r.get('file')}:{r['line']}" if r.get("line") else r.get("file")
-            print(f"         {where}  {r.get('why')}  | {' '.join(str(r.get('text') or '').split())[:90]}")
+            print(f"         {one_line(where)}  {one_line(r.get('why'))}  | {one_line(r.get('text') or '')[:90]}")
         left_out = it.get("reviewLeftOut") or {}
         if left_out:
-            named = ", ".join(f"{file} {count}" for file, count in list(left_out.items())[:3])
+            named = ", ".join(f"{one_line(file)} {count}" for file, count in list(left_out.items())[:3])
             print(f"         {sum(left_out.values())} more flagged line(s) not listed: {named}"
                   + (f" and {len(left_out) - 3} more file(s)" if len(left_out) > 3 else ""))
 

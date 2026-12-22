@@ -61,7 +61,7 @@ def char_width(char: str, prose: bool = False) -> int:
 
 def _escape(char):
     code = ord(char)
-    short = {"\t": "\\t", "\r": "\\r"}.get(char)
+    short = {"\t": "\\t", "\r": "\\r", "\n": "\\n"}.get(char)
     return short or (f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}" if code < 0x10000 else f"\\U{code:08x}")
 
 
@@ -74,6 +74,11 @@ def _cells(text, prose=False):
 def clean(text: str, prose: bool = False) -> str:
     """`text` with everything that isn't plainly drawn (see char_width) as its code (\\x1b), and newlines kept."""
     return "\n".join("".join(cell[0] for cell in _cells(line, prose)) for line in str(text).split("\n"))
+
+
+def one_line(text, prose: bool = False) -> str:
+    """`text` for a line of plain output: cleaned, a line break as \\n, so that no text can begin a line of its own."""
+    return "".join(cell[0] for cell in _cells(re.sub(r"[ \t]+", " ", str(text)).strip(), prose))
 
 
 def _drawn(cells):
@@ -132,7 +137,7 @@ def _fields(item):
     if item.get("reviewSummary") or item.get("review"):
         review = [f"Changed code: {item.get('reviewSummary') or ''}"]
         for r in item.get("review") or []:
-            review.append([f"- {r.get('file')}{':%s' % r['line'] if r.get('line') else ''}: ", Prose(r.get("why"))])
+            review.append(f"- {r.get('file')}{':%s' % r['line'] if r.get('line') else ''}: {r.get('why')}")
             review += [f"    {r['text']}"] if r.get("text") else []
             if r.get("length"):
                 review.append(f"    (cut: {len(r['text'])} of {r['length']} characters shown)")

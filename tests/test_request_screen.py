@@ -209,7 +209,7 @@ class PagesTest(Base):
             marks, why=marks, rule="r" + marks, cwd=marks, branch=marks, reviewSummary=marks,
             review=[{"file": marks, "line": 3, "why": marks, "text": marks}]), 300)
         for part in (f"\n {codes}\n", f"Why: {marks}\n", f"(r{codes})", f"Folder: {codes}", f"Branch: {codes}",
-                     f"Changed code: {codes}", f"- {codes}:3: {marks}\n", f"    {codes}\n"):
+                     f"Changed code: {codes}", f"- {codes}:3: {codes}\n", f"    {codes}\n"):
             self.assertIn(part, shown)
         shown = self.text(self.permission(tool="Write", input={"file_path": marks, marks: "x"}), 300)
         self.assertIn(f"- file_path: {codes}\n - {codes}: x", shown)

@@ -45,6 +45,7 @@ RULE = "judge:unreviewed-code"
 BUDGET = 3.0            # seconds for one check; past it the run goes to the master
 MAX_LINE = 2000         # characters kept of a flagged line
 MAX_REPORT = 64 * 1024  # bytes of flagged lines kept for one run
+MAX_NAME = 200          # characters of a script or file name in a reason
 MAX_ENTRIES, FILE_ENTRIES = 200, 5  # flagged lines listed for one repo, and for one file in it
 MAX_TEXT = 2_000_000    # bytes of added code to scan
 MAX_COMMANDS = 40       # changed command lines to evaluate
@@ -301,6 +302,16 @@ def _scripts(text):
         return None
 
 
+def _name(name):
+    """A name for a reason: the session chose it, so its length too."""
+    return name if len(name) <= MAX_NAME else f"{name[:MAX_NAME]}[{len(name) - MAX_NAME} more characters cut]"
+
+
+def _tail(name, size=60):
+    """A path for the summary; its end says the most."""
+    return name if len(name) <= size else "..." + name[3 - size:]
+
+
 def _flagged(path, line, why, text):
     """A line of the report; `length` is there when its text was cut."""
     text = text.strip()
@@ -380,7 +391,7 @@ def check(cfg, entry, cwd, project=None, branch=None):
         outside = sorted({os.path.relpath(p, top) for p in found.split("\0") if p and changed_since(p)} - known)
         if len(outside) > MAX_IGNORED:
             flag(outside[0], f"{len(outside)} files changed outside git's view (an install?), e.g. "
-                             + ", ".join(outside[:3]))
+                             + ", ".join(map(_name, outside[:3])))
             # an approval covers exactly these files as they are (not a later batch)
             dig = hashlib.sha1()
             for o in outside:
@@ -457,7 +468,7 @@ def check(cfg, entry, cwd, project=None, branch=None):
                         break
                     v = policy.evaluate(cfg, project, "Bash", {"command": cmd}, top, branch)
                     if v.category != "allow":
-                        flag(n, f"script {k}: not allowed as a command ({v.rule})", None, cmd)
+                        flag(n, f"script {_name(k)}: not allowed as a command ({v.rule})", None, cmd)
             for ln, t in lines:
                 if left() <= 0:
                     raise TimeoutError
@@ -740,13 +751,15 @@ def covers(item, rv):
 
 
 def summary(rv):
-    """One line for the queue item and the master."""
+    """One line for the queue item and the master: the reasons first, as readers cut it. The ones the session can't
+    word itself come before script names."""
     files = rv.get("files") or sorted({r["file"] for r in rv["report"]})
-    whys = sorted(rv.get("reasons") or _reasons(rv["report"]), key=lambda w: not w.startswith(("floor:", "deny:")))
-    more = f" and {len(whys) - 5} more reason(s)" if len(whys) > 5 else ""
-    unlisted = set(files) - {r["file"] for r in rv["report"]} if len(files) > MAX_ENTRIES else ()
+    whys = sorted(rv.get("reasons") or _reasons(rv["report"]),
+                  key=lambda w: (not w.startswith(("floor:", "deny:")), w.startswith("script ")))
+    text = "; ".join(w[:60] for w in whys[:5]) + (f" and {len(whys) - 5} more reason(s)" if len(whys) > 5 else "")
+    unlisted = set(files) - {r["file"] for r in rv["report"]}
     if unlisted:
-        more += f"; more than {MAX_ENTRIES}: {len(unlisted)} file(s) are not listed"
-    named = ", ".join(files[:12]) + (f" and {len(files) - 12} more file(s): see orch pending" if len(files) > 12
-                                     else "")
-    return f"{rv['flagged']} flagged line(s) in {len(files)} file(s) ({named}): {'; '.join(whys[:5])}{more}"
+        text += f"; {len(unlisted)} flagged file(s) are not listed"
+    named = ", ".join(map(_tail, files[:12])) + (f" and {len(files) - 12} more file(s): see orch pending"
+                                                 if len(files) > 12 else "")
+    return f"{rv['flagged']} flagged line(s) in {len(files)} file(s): {text} ({named})"

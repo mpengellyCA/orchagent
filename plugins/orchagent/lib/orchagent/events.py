@@ -91,8 +91,10 @@ class Watcher:
                 if it.get("type") == "permission":
                     inp = it.get("input") or {}
                     what = inp.get("command") or inp.get("file_path") or json.dumps(inp, ensure_ascii=False)
-                    rv = f" review: {_one(it['reviewSummary'], 200)}" if it.get("reviewSummary") else ""
-                    out.append(f"APPROVAL {iid} {proj} {it.get('tool')}: {_one(what, 120)} ({it.get('rule')}){rv}")
+                    from .request_screen import one_line  # the session chose most of this text
+                    rv = f" review: {_one(one_line(it['reviewSummary']), 200)}" if it.get("reviewSummary") else ""
+                    out.append(f"APPROVAL {iid} {one_line(proj)} {one_line(it.get('tool'))}: "
+                               f"{_one(one_line(str(what)[:500]), 120)} ({one_line(it.get('rule'))}){rv}")
                 else:
                     rec = f" [recommend {it['recommend']}]" if it.get("recommend") else ""
                     urg = " URGENT" if it.get("urgent") else ""
