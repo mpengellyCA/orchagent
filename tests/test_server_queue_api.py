@@ -53,6 +53,7 @@ class ServerQueueApiTest(unittest.TestCase):
         code, items = self.call("GET", "/api/queue?status=open")
         self.assertEqual(code, 200)
         self.assertEqual([i["id"] for i in items], [p["id"]])
+        self.assertIn("touch x", items[0]["view"])
 
     def test_decide_endpoint_by_user_allows_session_scope(self):
         p = self.perm()

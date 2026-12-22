@@ -126,21 +126,6 @@ def _update(cfg, item_id, fn):
         return dict(item)
 
 
-def update_open(cfg, item_id, fields) -> bool:
-    """Update an item only while it is still open (atomically): False once it has been decided or closed."""
-    done = []
-
-    def apply(item):
-        if item.get("status") in OPEN:
-            item.update(fields)
-            done.append(True)
-    try:
-        _update(cfg, item_id, apply)
-    except KeyError:
-        return False
-    return bool(done)
-
-
 class Changed(ValueError):
     """The item is no longer the open one that was shown to the user."""
 

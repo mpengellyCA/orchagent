@@ -838,24 +838,24 @@ async function postJSON(url, body) {
   if (!r.ok) throw new Error(d.error || r.statusText);
   return d;
 }
-function itemWhat(it) {
-  if (it.type === "question") return esc(it.question || "");
-  const inp = it.input || {};
-  return `<b>${esc(it.tool)}</b> <code>${esc(inp.command || inp.file_path || JSON.stringify(inp))}</code>`;
-}
 function sessName(it) {
   const s = INV && [...(INV.sessions || []), ...(INV.otherSessions || [])].find((x) => x.cliSessionId === it.sessionId || x.id === it.sessionId);
   return s ? s.title : String(it.sessionId || "").slice(0, 8);
 }
-function reviewNotListed(it) { // the card lists 40; the check itself left out the rest
-  const left = Object.values(it.reviewLeftOut || {}).reduce((a, b) => a + b, 0);
-  return left + Math.max(0, (it.review || []).length - 40);
+const VIEW_CHARS = 1500, OPENED = new Set();  // items whose full text the user opened, as id@rev
+const itemKey = (it) => `${it.id}@${Number(it.rev) || 0}`;
+function itemView(it) {  // all that an approval covers: [html, was all of it shown]
+  if (!it.view) return [`<p class="muted">This request can't be shown here: use <code>orchagent attach</code> or <code>orchagent pending</code>.</p>`, false];
+  if (it.view.length <= VIEW_CHARS || OPENED.has(itemKey(it))) return [`<pre class="pw">${esc(it.view)}</pre>`, true];
+  return [`<pre class="pw">${esc(it.view.slice(0, VIEW_CHARS))}…</pre>
+    <button class="ghost" data-open="${esc(itemKey(it))}">Show all (${it.view.length - VIEW_CHARS} more characters)</button>`, false];
 }
-
 function pendingCard(it) {
   const floor = ["floor", "auto"].includes(it.category);  // only the user approves it, and only once
   const unreviewed = it.rule === "judge:unreviewed-code";  // approves code as it is now: once only
   const q = it.type === "question";
+  const [html, shown] = itemView(it);
+  const off = shown ? "" : ` disabled title="Open the full text first"`;
   const opts = (it.options || []).map((o) => `<button class="ghost" data-qa="answer-opt" data-id="${esc(it.id)}" data-v="${esc(o)}">${esc(o)}${o === it.recommend ? " ★" : ""}</button>`).join(" ");
   const sev = floor ? "critical" : it.status === "escalated" ? "serious" : "info";
   return `<div class="pcard" data-id="${esc(it.id)}">
@@ -864,15 +864,10 @@ function pendingCard(it) {
       <span class="pill">${esc(it.rule || it.category || it.type)}</span>
       <span class="pill st-${esc(it.status)}">${esc(it.status)}</span>
       <span class="tert" title="${esc(it.createdAt)}">waiting ${ago(it.createdAt)}</span></div>
-    <div class="pw">${itemWhat(it)}</div>
-    ${unreviewed && it.reviewSummary ? `<div class="small">changed code: ${esc(it.reviewSummary)}</div>
-      <ul class="small tert">${(it.review || []).slice(0, 40).map((r) => `<li>${esc(r.file)}${r.line ? ":" + esc(String(r.line)) : ""} — ${esc(r.why)}${r.text ? ` <code>${esc(r.text.slice(0, 160))}</code>` : ""}</li>`).join("")}</ul>
-      ${reviewNotListed(it) ? `<div class="small tert">${reviewNotListed(it)} more flagged line(s) not listed</div>` : ""}` : ""}
-    ${it.meanwhile ? `<div class="tert small">meanwhile: ${esc(it.meanwhile)}</div>` : ""}
-    ${it.escalation ? `<div class="small">why it's yours: ${esc(it.escalation.why)}</div>` : ""}
+    ${html}
     <div class="pa">${q ? `${opts} <button class="primary" data-qa="answer" data-id="${esc(it.id)}">Answer…</button>`
-      : `<button class="primary" data-qa="once" data-id="${esc(it.id)}" data-rev="${Number(it.rev) || 0}">Approve once</button>
-         ${floor || unreviewed ? "" : `<button class="ghost" data-qa="session" data-id="${esc(it.id)}" data-rev="${Number(it.rev) || 0}" title="Allow this exact call for the rest of the session">Approve for session</button>`}
+      : `<button class="primary" data-qa="once" data-id="${esc(it.id)}" data-rev="${Number(it.rev) || 0}"${off}>Approve once</button>
+         ${floor || unreviewed ? "" : `<button class="ghost" data-qa="session" data-id="${esc(it.id)}" data-rev="${Number(it.rev) || 0}"${off || ` title="Allow this exact call for the rest of the session"`}>Approve for session</button>`}
          <button class="ghost danger" data-qa="deny" data-id="${esc(it.id)}">Deny…</button>`}
       <span class="small qmsg"></span></div>
   </div>`;
@@ -902,6 +897,8 @@ $("#tab-pending").addEventListener("click", async (e) => {
     try { await postJSON(`/api/delegations/${rv.dataset.revoke}/revoke`); } catch (err) { alert(err.message); }
     return pollPending(true);
   }
+  const all = e.target.closest("[data-open]");
+  if (all) { OPENED.add(all.dataset.open); return renderPending(true); }
   const btn = e.target.closest("[data-qa]");
   if (!btn) return;
   const id = btn.dataset.id, act = btn.dataset.qa, msg = btn.closest(".pcard").querySelector(".qmsg");

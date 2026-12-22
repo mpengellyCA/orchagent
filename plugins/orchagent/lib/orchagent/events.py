@@ -110,14 +110,15 @@ class Watcher:
         from . import queue
         for it in queue.list(self.cfg):
             iid, st = it["id"], it.get("status")
+            version = f"{iid}@{it['rev']}" if it.get("rev") else iid  # a request that changed is announced again
             if st in queue.OPEN:
-                key = ("open", iid)
+                key = ("open", version)
                 if key in self.seen:
                     continue
                 self.seen.add(key)  # pending items are (re-)announced on a fresh start, not on a resume
-                if iid in self.announced:
+                if version in self.announced:
                     continue
-                self.announced.add(iid)
+                self.announced.add(version)
                 proj = it.get("project") or "-"
                 if it.get("type") == "permission":
                     inp = it.get("input") or {}
@@ -125,6 +126,8 @@ class Watcher:
                     whole = _one(what, WHOLE)
                     what, rv = _one(what, 120), _one(it.get("reviewSummary"), 200)
                     cut = CUT if what != whole or rv.endswith("…") or "..." in rv else ""
+                    if it.get("rev"):
+                        cut += f" (it changed: read it again; to approve it add --version {it['rev']})"
                     if it.get("category") == "auto":  # for the master to know, not to decide
                         why = _said((it.get("escalation") or {}).get("why"), 200)
                         out.append(f"BLOCKED_AUTO {iid} {_name(proj)} {_name(it.get('tool'))}: {what} "
@@ -148,7 +151,7 @@ class Watcher:
             elif st == "answered_in_session":
                 self._emit(out, ("ais", iid), f"ANSWERED_IN_SESSION {iid}")
             else:
-                self.seen.add(("open", iid))
+                self.seen.add(("open", version))
 
     # ------------------------------------------------------------ live state of managed sessions
     def _sessions(self, out):
@@ -335,6 +338,10 @@ class Watcher:
         except Exception:
             pass
         self._queue(out)
+        rebuilt = store.read(self.cfg.state_dir / "registry-rebuilt.json", None)
+        if isinstance(rebuilt, dict):
+            self._emit(out, ("rebuilt", rebuilt.get("at")), f"WATCH_ERROR the list of managed sessions was damaged and rebuilt "
+                       f"with {rebuilt.get('sessions')} session(s): check `orch snapshot` with {self.cfg.user_name}")
         self._out = out
         self._waiting = {it.get("sessionId") for it in queue.list(self.cfg) if it.get("status") in queue.OPEN}
         self._sessions(out)
@@ -348,7 +355,7 @@ class Watcher:
         from . import queue
         open_ids = {it["id"] for it in queue.list(self.cfg) if it.get("status") in queue.OPEN}
         self.announced &= open_ids | self.announced  # keep everything we announced …
-        keep = sorted(i for i in self.announced if i in open_ids)  # … but only persist what is still open
+        keep = sorted(i for i in self.announced if i.split("@")[0] in open_ids)  # … but only persist what is still open
         if keep != sorted(store.read(self.cfg.state_dir / SEEN, [])):
             store.write(self.cfg.state_dir / SEEN, keep)
 

@@ -31,9 +31,9 @@ RUNNER_RULES = {"allow:tests", "allow:build", "allow:dev-deps"}
 
 
 def runs_code(v):
-    """Does a command the gate may let through (allowed, or for the master/judge) run a test or build? Any of
-    its segments may (`cd x && pytest`, `pytest | tee log`)."""
-    return v.category in ("allow", "judge") and bool(RUNNER_RULES & ({v.rule} | set(v.allows)))
+    """Does a command that may run, at once or when it is approved, run a test or build? Any of its segments may
+    (`cd x && pytest`, `pytest && git push`)."""
+    return v.category in ("allow", "judge", "floor") and bool(RUNNER_RULES & ({v.rule} | set(v.allows)))
 
 
 def runner_only(v):
@@ -168,7 +168,7 @@ def _repo(path):
 def _entry_review(cfg, entry):
     """The entry's review state, read fresh from the registry (another hook may have updated it)."""
     key = (entry or {}).get("key")
-    for e in store.read(sessions._registry_path(cfg), []):
+    for e in sessions.entries(cfg):
         if e.get("key") == key:
             return e.get("review") or {}
     return {}

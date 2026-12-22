@@ -588,6 +588,7 @@ def forget(cfg, key):
         for x in reg:
             if x.get("key") == key:
                 x["status"] = "removed"
+                sessions.live_update(cfg, x.get("sessionId"), managed=False)
     return {"ok": True}
 
 

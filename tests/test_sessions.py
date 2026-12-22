@@ -110,5 +110,55 @@ class SessionsTest(unittest.TestCase):
         self.assertIn("heartbeat", d)
 
 
+class LostRegistryTest(unittest.TestCase):
+    def setUp(self):
+        t = TempConfig()
+        self.cfg = t.__enter__().cfg
+        self.addCleanup(t.__exit__)
+        self.path = self.cfg.state_dir / "managed.json"
+        for sid, kind in (("s1", "tmux"), ("s2", "joined"), ("s3", "joined")):
+            sessions.register(self.cfg, sid, f"n-{sid}", str(self.cfg.workspace_roots[0] / "demo-app"), kind)
+        sessions.unregister(self.cfg, "s3")
+
+    def test_a_write_rebuilds_it_and_keeps_the_damaged_file(self):
+        good = self.path.read_text()
+        for text in (good[:-4], "", "{}", None):
+            with self.subTest(text=text):
+                self.path.unlink() if text is None else self.path.write_text(text)
+                sessions.register(self.cfg, "s4", "new", "/w", "joined")
+                reg = json.loads(self.path.read_text())
+                self.assertEqual({e["sessionId"]: (e["kind"], e["status"]) for e in reg},
+                                 {"s1": ("tmux", "active"), "s2": ("joined", "active"), "s4": ("joined", "active")})
+                kept = list(self.cfg.state_dir.glob("managed.json.damaged-*"))
+                self.assertEqual([p.read_text() for p in kept], [] if text is None else [text])
+                notice = json.loads((self.cfg.state_dir / sessions.REBUILT).read_text())
+                self.assertEqual((notice["sessions"], notice["kept"]), (2, str(kept[0]) if kept else None))
+                for p in kept:
+                    p.unlink()
+                sessions.unregister(self.cfg, "s4")
+                (self.cfg.state_dir / "live" / "s4.json").unlink()
+
+    def test_reading_changes_nothing(self):
+        self.path.write_text("[")
+        self.assertEqual({e["sessionId"] for e in sessions.active_entries(self.cfg)}, {"s1", "s2"})
+        with sessions.registry(self.cfg, write=False) as reg:
+            self.assertEqual(len(reg), 2)
+        self.assertEqual(self.path.read_text(), "[")
+
+    def test_a_file_that_cannot_be_opened_is_not_replaced(self):
+        self.path.unlink()
+        self.path.mkdir()
+        with self.assertRaises(OSError):
+            sessions.register(self.cfg, "s4", "new", "/w", "joined")
+        self.assertTrue(self.path.is_dir())
+
+    def test_a_first_registry_is_no_loss(self):
+        self.path.unlink()
+        for p in (self.cfg.state_dir / "live").iterdir():
+            p.unlink()
+        sessions.register(self.cfg, "s4", "new", "/w", "joined")
+        self.assertFalse((self.cfg.state_dir / sessions.REBUILT).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

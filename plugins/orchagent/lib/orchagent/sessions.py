@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import store
@@ -33,8 +34,70 @@ def _cli_sessions():
     return Path.home() / ".claude" / "sessions"
 
 
+REBUILT = "registry-rebuilt.json"  # what to tell the user after that, until it is told
+
+
+def _read_registry(cfg):
+    """The entries, or None if the file is damaged. FileNotFoundError or another OSError if it can't be opened."""
+    text = _registry_path(cfg).read_bytes()
+    try:
+        reg = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return reg if isinstance(reg, list) and all(isinstance(e, dict) for e in reg) else None
+
+
+def _from_live(cfg) -> list:
+    """The entries as the managed sessions' own live state has them (see hook.py), for when the registry is lost."""
+    found = {}
+    states = [store.read(p, None) for p in (cfg.state_dir / "live").glob("*.json")]
+    states = [d for d in states if isinstance(d, dict) and d.get("managed") is True and d.get("sessionId")]
+    for d in sorted(states, key=lambda d: str(d.get("updatedAt"))):
+        sid, e = d["sessionId"], d.get("managedEntry")
+        if not isinstance(e, dict):  # from before 0.3.0
+            cwd = str(d.get("cwd") or "")
+            if cwd == str(cfg.state_dir):  # the inbox agent
+                continue
+            e = {"key": sid[:10], "id": sid[:8], "name": d.get("managedName") or sid[:8], "cwd": cwd,
+                 "project": cfg.project_of(cwd), "kind": "joined", "createdAt": store.now()}
+        if e.get("kind") == "inbox":
+            continue
+        ids = lineage(found.get(e.get("key"))) | lineage(e)
+        found[e.get("key")] = {**e, "sessionId": sid, "previousIds": sorted(ids - {sid}), "status": "active"}
+    return list(found.values())
+
+
+def entries(cfg) -> list:
+    """The registry, unlocked. When it is damaged or gone: what the sessions' live state says."""
+    try:
+        reg = _read_registry(cfg)
+    except OSError:
+        reg = None
+    return _from_live(cfg) if reg is None else reg
+
+
+@contextmanager
 def registry(cfg, write=True):
-    return store.locked(_registry_path(cfg), [], write)
+    """The entries under the registry's lock, saved on exit when write=True. A damaged file is never overwritten: it is
+    kept aside, and the registry is rebuilt. OSError if it can't be opened."""
+    path = _registry_path(cfg)
+    with store.lock(path):
+        if not write:
+            yield entries(cfg)
+            return
+        try:
+            reg, kept = _read_registry(cfg), path.with_name(f"{path.name}.damaged-{time.strftime('%Y%m%d-%H%M%S')}")
+        except FileNotFoundError:
+            reg, kept = None, None
+        if reg is None:
+            reg = _from_live(cfg)
+            if kept:
+                path.replace(kept)
+            if kept or reg:
+                store.write(path, reg)
+                store.write(cfg.state_dir / REBUILT, {"at": store.now(), "sessions": len(reg), "kept": str(kept) if kept else None})
+        yield reg
+        store.write(path, reg)
 
 
 def desktop_cli_ids(desktop_ids):
@@ -68,6 +131,11 @@ def lineage(entry) -> set:
     if not entry:
         return set()
     return {i for i in [entry.get("sessionId"), *(entry.get("previousIds") or [])] if i}
+
+
+def for_live(entry) -> dict:
+    """What a session's live state keeps of its entry, to rebuild the registry from (_from_live)."""
+    return {k: v for k, v in entry.items() if k not in ("history", "review", "needsShown", "wakeMail")}
 
 
 def unattended(entry) -> bool:
@@ -116,7 +184,7 @@ def managed_entry(cfg, session_id, cwd=None):
     Only a hook passes `cwd`, for its own session: then the process it runs in is looked at too."""
     if not session_id:
         return None
-    reg = store.read(_registry_path(cfg), [])
+    reg = entries(cfg)
     live = [e for e in reg if e.get("status") not in ("removed", "stopped", "retired")]
     for e in live:
         if e.get("sessionId") == session_id:
@@ -228,7 +296,7 @@ def inbox_agent_entry(session_id):
 
 def resolve_desktop(cfg):
     """Record the CLI session id of desktop entries that don't have one yet (the watcher and `orch` need it)."""
-    reg = store.read(_registry_path(cfg), [])
+    reg = entries(cfg)
     missing = {e["desktopId"]: e for e in reg if e.get("desktopId") and not e.get("sessionId")
                and e.get("status") == "active" and e.get("key")}
     if not missing:
@@ -388,7 +456,7 @@ def headless_claude_ancestor(max_depth=6) -> bool:
 def live_update(cfg, session_id, **fields):
     if not session_id:
         return {}
-    with store.locked(_live_path(cfg, session_id), {}) as d:
+    with store.locked(_live_path(cfg, session_id), {}, sync=False) as d:
         return _update_live(d, session_id, fields)
 
 
@@ -407,7 +475,7 @@ def _update_live(d, session_id, fields):
 def session_ended(cfg, session_id, ended_pid, **fields):
     """The conversation was closed in process `ended_pid`. It has ended unless another process still has it open: then
     the live state stays that one's."""
-    with store.locked(_live_path(cfg, session_id), {}) as d:
+    with store.locked(_live_path(cfg, session_id), {}, sync=False) as d:
         d["processes"] = _running(d, ended_pid)
         if d["processes"]:
             d["claudePid"], d["claudeStarted"] = d["processes"][-1]["pid"], d["processes"][-1]["started"]
@@ -417,7 +485,7 @@ def session_ended(cfg, session_id, ended_pid, **fields):
 
 def turn_interrupted(cfg, session_id, turn_started_at):
     """Escape ended a turn, for which Claude Code runs no Stop hook. Nothing changes if another turn has begun."""
-    with store.locked(_live_path(cfg, session_id), {}) as d:
+    with store.locked(_live_path(cfg, session_id), {}, sync=False) as d:
         if d.get("state") in ("busy", "needs_input") and d.get("turnStartedAt") == turn_started_at:
             d.update(state="idle", tool="", needs="", turnEndedAt=store.now(), updatedAt=store.now())
 
@@ -426,14 +494,14 @@ def note_tool(cfg, session_id, call, keep=10):
     """Count this turn's tool calls and keep the last few, so a check-in can show a loop."""
     if not session_id:
         return
-    with store.locked(_live_path(cfg, session_id), {}) as d:
+    with store.locked(_live_path(cfg, session_id), {}, sync=False) as d:
         d["turnTools"] = int(d.get("turnTools") or 0) + 1
         d["recentTools"] = ((d.get("recentTools") or []) + [call])[-keep:]
 
 
 def tool_refused(cfg, session_id, tool_at):
     """The call recorded at `tool_at` won't run: it is no longer the current tool, unless another took its place."""
-    with store.locked(_live_path(cfg, session_id), {}) as d:
+    with store.locked(_live_path(cfg, session_id), {}, sync=False) as d:
         if d.get("toolAt") == tool_at:
             d.update(tool="", updatedAt=store.now())
 
@@ -475,7 +543,7 @@ def register(cfg, session_id, name, cwd, kind) -> dict:
             reg.append(e)
         e.update({"status": "active", "name": name, "cwd": str(cwd)})
         out = dict(e)
-    live_update(cfg, session_id, managed=True, managedName=name, cwd=str(cwd))
+    live_update(cfg, session_id, managed=True, managedName=name, managedEntry=for_live(out), cwd=str(cwd))
     return out
 
 
@@ -496,18 +564,17 @@ def unregister(cfg, session_id):
 
 
 def registry_ok(cfg) -> bool:
-    """Can it be read? store.read takes a damaged file for an empty one."""
+    """Can it be read?"""
     try:
-        reg = json.loads(_registry_path(cfg).read_text())
-        return isinstance(reg, list) and all(isinstance(e, dict) for e in reg)
+        return _read_registry(cfg) is not None
     except FileNotFoundError:
         return True
-    except (OSError, ValueError):
+    except OSError:
         return False
 
 
 def active_entries(cfg):
-    return [e for e in store.read(_registry_path(cfg), []) if e.get("status") == "active"]
+    return [e for e in entries(cfg) if e.get("status") == "active"]
 
 
 def master_session() -> dict:

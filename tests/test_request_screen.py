@@ -497,7 +497,7 @@ class RunTest(Base):
         item = self.permission("x" * 1500, category="judge", rule="judge:unreviewed-code", reviewHashes={"a": "1"})
         seen = []
         term = self.run_screen(
-            " ", lambda: queue.update_open(self.cfg, item["id"], {"reviewHashes": {"a": "2"}}), "a",
+            " ", lambda: queue._update(self.cfg, item["id"], lambda i: i.update(reviewHashes={"a": "2"})), "a",
             (0.5, "a"), "a", lambda: seen.append(self.get(item)["status"]), " ", "a")
         self.assertEqual(seen, ["escalated"])
         self.assertIn("changed", term.frames()[2])

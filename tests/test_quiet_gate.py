@@ -5,6 +5,7 @@ read-only (`H=…; git show $H:f | sed -n 1,80p`, `cat`, `grep`, `docker ps`, it
 parser split `2>&1` on the `&`, mangled `R=../dir` into a command and split inside `$( … )`; the allow list
 covered almost no read-only tools; and a user's copy of the policy never received new shipped rules.
 """
+import json
 import os
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import unittest
 from pathlib import Path
 
 from tests.helpers import TempConfig
-from orchagent import policy
+from orchagent import automode, policy
 
 PLUGIN = Path(__file__).resolve().parent.parent / "plugins" / "orchagent"
 
@@ -355,6 +356,18 @@ class LayeredPolicyTest(unittest.TestCase):
         stub = policy.TEMPLATE.parent / "policy.local.toml"
         self.user.write_text(stub.read_text())
         self.assertEqual(policy.rules(self.cfg), policy.rules_from(self.cfg, policy.TEMPLATE))
+
+
+class DispatcherTest(unittest.TestCase):
+    def test_the_approved_inbox_agent_runs_with_the_standing_rules(self):
+        code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import dispatcher; "
+                "from orchagent import config; dispatcher.init(config.load()); "
+                "print(json.dumps([dispatcher.build_cmd({'text': 'x'}, a, None) for a in (True, False)]))")
+        with TempConfig():
+            r = subprocess.run([sys.executable, "-c", code, str(PLUGIN / "server")], capture_output=True, text=True, timeout=30)
+        approved, read_only = json.loads(r.stdout)
+        self.assertEqual(json.loads(approved[approved.index("--settings") + 1]), automode.settings())
+        self.assertNotIn("--settings", read_only)
 
 
 class ScannerTest(unittest.TestCase):

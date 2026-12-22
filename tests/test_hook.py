@@ -81,12 +81,30 @@ class HookTest(unittest.TestCase):
             t.path.write_text("[[[")
             self.assertEqual(self.tool(env=env)[0], "deny")
 
+    def test_a_registry_that_is_lost_holds_the_sessions_that_were_in_it(self):
+        f = self.cfg.state_dir / "managed.json"
+        for kind in ("background", "joined", "tmux"):
+            for text in ("", '[{"key":"abc","sess', "\0" * 40, "{}", "null", None):
+                with self.subTest(kind=kind, text=text):
+                    f.unlink(missing_ok=True)
+                    (self.cfg.state_dir / "live" / "s1.json").unlink(missing_ok=True)
+                    sessions.register(self.cfg, "s1", "task", str(self.proj), kind)
+                    f.unlink() if text is None else f.write_text(text)
+                    self.assertEqual(self.tool(command="git push origin feat")[0], "ask" if kind == "joined" else "deny")
+                    self.assertEqual(self.hook("PreToolUse", {"session_id": "other", "tool_name": "Bash",
+                                                              "tool_input": {"command": "git push"}}), "")
+
     def test_a_damaged_registry_holds_the_sessions_in_it(self):
         self.manage()
         f = self.cfg.state_dir / "managed.json"
         for text in (f.read_text()[:-3], '[7, {"sessionId": "s1"}]'):
             f.write_text(text)
+            self.assertIn(self.tool(command="git push")[0], ("ask", "deny"))  # its live state says it is managed
+            live = self.cfg.state_dir / "live" / "s1.json"
+            state = live.read_text()
+            live.write_text("{}")
             self.assertIn(self.tool()[0], ("ask", "deny"))
+            live.write_text(state)
             self.assertEqual(self.hook("PreToolUse", {"session_id": "other", "tool_name": "Bash",
                                                       "tool_input": {"command": "ls"}}), "")
 

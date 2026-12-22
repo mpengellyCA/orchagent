@@ -71,6 +71,16 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self.decision(out)["behavior"], "deny")
         self.assertIn("deny:rm-root", self.decision(out)["message"])
 
+    def test_a_policy_deny_is_denied_before_every_call(self):
+        for kind in ("joined", "desktop", "background", "tmux"):
+            with sessions.registry(self.cfg) as reg:
+                reg[0]["kind"] = kind
+            for mode in ("default", "acceptEdits", "bypassPermissions", "plan", "auto", None):
+                with self.subTest(kind=kind, mode=mode):
+                    out = gate.pre_tool_use(self.cfg, {**self.event("rm -rf ~"), "permission_mode": mode})
+                    self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+                    self.assertIn("deny:rm-root", out["hookSpecificOutput"]["permissionDecisionReason"])
+
     def test_decision_within_hold_allows(self):
         def tick(n):
             if n == 3:

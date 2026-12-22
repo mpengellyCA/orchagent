@@ -488,6 +488,21 @@ class BringTest(Base):
         self.assertEqual(self.statuses, [("orch-k3", f"{c} needs you: F8")])
 
 
+class RebuiltTest(Base):
+    def test_a_rebuilt_registry_is_told_once(self):
+        (self.cfg.state_dir / "managed.json").write_text("[")
+        sessions.live_update(self.cfg, "sid-k1", managed=True)
+        sessions.register(self.cfg, "s9", "new", "/w", "joined")
+        self.notify_works = False
+        self.step()
+        self.notify_works = True
+        self.step()
+        self.step()
+        self.assertEqual(len(self.sent), 2)  # the first failed
+        self.assertIn("damaged", self.sent[1][0])
+        self.assertIn("1 session(s)", self.sent[1][1])
+
+
 class StateFileTest(Base):
     def test_pruned(self):
         a, b, c = self.item(), self.item(command="two"), self.item(command="three")

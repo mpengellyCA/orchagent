@@ -120,7 +120,7 @@ def _may_read(config, cfg, data):
         return False
 
 
-def _no_config(event, error):
+def _no_config(event, error, data, bad):
     """The config can't be read, so nothing can be checked: a managed session may only read until the user has fixed it.
     Others are left alone."""
     if event not in ("PreToolUse", "PermissionRequest"):
@@ -130,7 +130,8 @@ def _no_config(event, error):
     if not (folders[0] / "managed.json").is_file():
         folders.append(config.default_state())
     _state["registries"] = [d / "managed.json" for d in folders]
-    data = _read_input()
+    if bad:
+        raise bad
     cfgs = [config.Config(state_dir=d) for d in folders]
     entry = next(filter(None, (sessions.managed_entry(c, data.get("session_id"), data.get("cwd") or os.getcwd())
                                for c in cfgs)), None)
@@ -227,15 +228,21 @@ def main():
         return
     _state["event"] = event
     _arm(event)
+    bad = None
+    try:
+        data = _read_input()
+    except (ValueError, RecursionError) as e:  # raised once it is known where to look for the session
+        data, bad = None, e
     from orchagent import config
     try:
         cfg = _cfg = config.load()
-    except config.NotConfigured as e:
-        return _no_config(event, e)
+    except Exception as e:
+        return _no_config(event, e, data, bad)
     _state["registries"] = [cfg.state_dir / "managed.json"]
+    if bad:
+        raise bad
     from orchagent import mailbox, queue, sessions, store
 
-    data = _read_input()
     sid = data.get("session_id")
     if not sid:
         if _found():
@@ -267,7 +274,8 @@ def main():
         return
     pid = sessions.claude_ancestor_pid() if event in ("SessionStart", "UserPromptSubmit") else None
     base = {"cwd": cwd, "transcript": data.get("transcript_path"), "managed": bool(managed),
-            "managedName": (managed or {}).get("name"), "pid": os.getppid(),
+            "managedName": (managed or {}).get("name"),
+            "managedEntry": sessions.for_live(managed) if managed else None, "pid": os.getppid(),
             "claudePid": pid, "claudeStarted": sessions.process_started(pid) if pid else None,
             "permissionMode": data.get("permission_mode")}
 

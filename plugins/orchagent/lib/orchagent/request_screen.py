@@ -165,6 +165,15 @@ def _fields(item):
             *([] if command is None else [tool, *rest]), *where]
 
 
+def plain(item) -> str:
+    """All of it as plain text, for the dashboard: with the same codes, and with "⏎" before a line that follows a line break
+    in a text, so that no text can pass for another field."""
+    def row(text):
+        parts = text if isinstance(text, list) else [text]
+        return "".join(clean(p, isinstance(p, Prose)) for p in parts).replace("\n", "\n⏎")
+    return "\n".join(row(text) for text in _fields(item)[2:]).strip()  # without the heading
+
+
 def pages(item, width: int, height: int) -> list[str]:
     """Everything in the item, on pages of at most `height` rows of `width` columns."""
     rows = [row for text in _fields(item) for row in (_rows(text, width) if text else [""])]

@@ -25,13 +25,18 @@ def dumps(obj, indent=None) -> str:
         return json.dumps(obj, indent=indent)
 
 
-def replace_json(path, obj, indent=1):
-    """Write JSON atomically (readers see the old file or the new one, never half of one)."""
+def replace_json(path, obj, indent=1, sync=True):
+    """Write JSON atomically (readers see the old file or the new one, never half of one; with `sync` also after a power
+    failure)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = tmp_for(path)
     try:
-        tmp.write_text(dumps(obj, indent))
+        with open(tmp, "w") as fh:
+            fh.write(dumps(obj, indent))
+            if sync:
+                fh.flush()
+                os.fsync(fh.fileno())
         tmp.replace(path)
     finally:
         if tmp.exists():
@@ -56,19 +61,27 @@ def parse_ts(ts) -> float | None:
 
 
 @contextmanager
-def locked(path, default, write=True):
-    """Yield the JSON in `path` (or `default`) under an exclusive lock; save it on exit when write=True."""
+def lock(path):
+    """Hold the exclusive lock of `path`."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.with_name("." + path.name + ".lock"), "w") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
+def locked(path, default, write=True, sync=True):
+    """Yield the JSON in `path` (or `default`) under an exclusive lock; save it on exit when write=True."""
+    path = Path(path)
+    with lock(path):
         try:
             obj = json.loads(path.read_text()) if path.exists() else default
         except Exception:
             obj = default
         yield obj
         if write:
-            replace_json(path, obj)
+            replace_json(path, obj, sync=sync)
 
 
 def read(path, default):

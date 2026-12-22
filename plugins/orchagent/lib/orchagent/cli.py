@@ -216,10 +216,12 @@ def _age(ts):
 
 
 def _what(it):
+    """What the item is about, and the rest of the tool's input."""
     if it.get("type") == "question":
-        return it.get("question", "")
+        return it.get("question", ""), {}
     inp = it.get("input") or {}
-    return f"{it.get('tool')}: {inp.get('command') or inp.get('file_path') or json.dumps(inp)}"
+    main = next((k for k in ("command", "file_path") if inp.get(k)), None)
+    return f"{it.get('tool')}: {inp[main] if main else json.dumps(inp)}", {k: v for k, v in inp.items() if main and k != main}
 
 
 def cmd_pending(cfg, a):
@@ -229,11 +231,20 @@ def cmd_pending(cfg, a):
         return
     from .request_screen import one_line, shortened
     for it in items:
-        what = shortened(_what(it), 4000, prose=it.get("type") == "question")
-        if what != shortened(_what(it), 10 ** 9, prose=it.get("type") == "question"):
-            what += f" (cut; full text: {cfg.state_dir / 'queue' / it['id']}.json)"
+        def said(text, prose=False):
+            line = shortened(text, 4000, prose)
+            whole = line == shortened(text, 10 ** 9, prose)
+            return line if whole else f"{line} (cut; full text: {cfg.state_dir / 'queue' / it['id']}.json)"
+
+        what, rest = _what(it)
+        what = said(what, it.get("type") == "question")
         print(f"{it['id']:<6} {it['status']:<9} {_age(it.get('createdAt')):>4}  {one_line(it.get('project') or '-')}  "
               f"[{one_line(it.get('rule') or it.get('type'))}]  {what}")
+        for k, v in rest.items():
+            print(f"         - {one_line(k)}: {said(v if isinstance(v, str) else json.dumps(v))}")
+        for name in ("cwd", "branch") if it.get("type") == "permission" else ():
+            if it.get(name):
+                print(f"         {'Folder' if name == 'cwd' else 'Branch'}: {one_line(it[name])}")
         if it.get("category") == "auto" or it.get("rev"):
             print(f"         {'version %s: ' % it['rev'] if it.get('rev') else ''}{shortened((it.get('escalation') or {}).get('why') or '', 400, prose=True)}")
         if it.get("recommend"):

@@ -20,6 +20,18 @@ from orchagent import relay as orch_relay  # noqa: E402
 WEB = HERE / "web"
 CFG = DATA = INBOX = INSIGHTS = OVERRIDES = None
 PORT = 7420
+def with_view(item):
+    """An open item with all of it as text (request_screen.plain). Without it the dashboard doesn't let it be approved."""
+    from orchagent import request_screen
+    if item.get("status") not in queue.OPEN:
+        return item
+    try:
+        return {**item, "view": request_screen.plain(item)}
+    except Exception as e:
+        print(f"{item.get('id')}: can't be shown: {e!r}", flush=True)
+        return item
+
+
 class BadRequest(Exception):
     pass
 
@@ -139,7 +151,7 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/managed":
             return self.send(200, launcher.overview(CFG))
         if u.path == "/api/queue":
-            return self.send(200, queue.list(CFG, (q.get("status") or [None])[0] or None))
+            return self.send(200, [with_view(i) for i in queue.list(CFG, (q.get("status") or [None])[0] or None)])
         if u.path == "/api/delegations":
             return self.send(200, policy.list_delegations(CFG))
         if u.path == "/api/config":

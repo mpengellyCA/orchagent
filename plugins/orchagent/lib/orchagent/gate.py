@@ -50,6 +50,7 @@ MIXED = ("orchAgent: the master may approve {rule} here, but this command also d
 MOVED_ON = ("orchAgent: request {id} was decided, but what this call would do changed while it waited. Nothing ran. Retry "
             "the same call: it is checked again.")
 TOO_MANY = ("orchAgent: this command names too many files to approve; split it. Nothing ran, and no request was filed.")
+CODE_DIFFERS = "the changed code is different now"
 NOT_RECORDED = "the files it names weren't recorded when this was filed; they may have changed"
 MAX_NAMED, MAX_LOOKS = 5000, 500_000  # files and folders a command may name, and paths tried to find them
 # files whose content is compared, and up to how many bytes; others are known by their inode's state
@@ -153,6 +154,7 @@ def _decision_out(cfg, item):
         if item.get("rule") == review.RULE:
             if not _review_current(cfg, item):
                 return _pr_out("deny", CHANGED_AGAIN.format(id=item["id"]))
+        if "reviewHashes" in item:
             review.accept(cfg, item)  # the approved files' contents count as reviewed
         updated = None
         if d.get("scope") == "session":
@@ -376,10 +378,24 @@ def _review_item(cfg, ctx, fp, extra):
         it = queue.get(cfg, it["id"]) or it
         if it.get("status") == "decided" and not it.get("consumed") and not _denied(it):
             queue._update(cfg, it["id"], lambda i: i.update(codeChanged=True))
-    if item and queue.update_open(cfg, item["id"], extra):  # the code changed since it was queued
-        return item
+    if item and queue.revise(cfg, item["id"], CODE_DIFFERS, **extra):
+        return queue.get(cfg, item["id"])
     # none, or decided meanwhile: that decision was on the code as it was; this is a new request
     return _create(cfg, ctx, fp, "judge", review.RULE, **extra)
+
+
+def _floor_item(cfg, ctx, fp, rule, extra):
+    """The open item of a floor call, a new one if there is none. `extra`: the changed code it would run, if that was
+    flagged (_review_extra). The user sees both, and their approval covers exactly that code."""
+    item = _open_item(cfg, ctx, fp, "floor")
+    if item and extra and item.get("reviewHashes") != extra["reviewHashes"]:
+        queue.revise(cfg, item["id"], CODE_DIFFERS if "reviewHashes" in item else "it runs changed code that was flagged",
+                     **extra)
+        item = queue.get(cfg, item["id"])
+    item = item or _create(cfg, ctx, fp, "floor", rule, **extra)
+    if item.get("status") == "pending":
+        item = queue.escalate(cfg, item["id"], _floor_why(cfg, ctx, fp, rule))
+    return item
 
 
 def _denied(item):
@@ -520,13 +536,20 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
         branch = _branch(cwd)
         return branch, policy.evaluate(cfg, project, tool, inp, cwd, branch or None)
 
+    @functools.cache
+    def flagged():
+        """What the check of the changed code that this would run found (review.check_run), or None."""
+        branch, v = check()
+        return review.runs_code(v) and not review.just_checked(cfg, sid, fp, event.get("tool_use_id")) and \
+            review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch or None) or None
+
     def fits(hit):
         if _denied(hit):
             return True
         if hit.get("category") == "auto":  # the user approved it as an ordinary call
             return same(hit) and check()[1].category not in ("floor", "deny")
         if hit.get("category") == "floor":
-            return same(hit) and (not auto or check()[1].category == "floor")
+            return same(hit) and (not auto or check()[1].category == "floor") and review.covers(hit, flagged())
         return not auto and not held
 
     def recheck(cur):
@@ -557,11 +580,10 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
     if (auto or v.category == "floor") and _too_many(tool, inp, cwd):
         return _pr_out("deny", TOO_MANY)
     extra = {}
-    if review.runs_code(v) and \
-            not review.just_checked(cfg, sid, fp, event.get("tool_use_id")):
-        rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch or None)
-        if rv:  # it would run code the session changed that didn't pass the guards: the master decides
-            extra = _review_extra(rv, v)
+    rv = flagged()
+    if rv:  # it would run code the session changed that didn't pass the guards: the master decides, or the floor's user
+        extra = _review_extra(rv, v)
+        if v.category != "floor":
             v = policy.Verdict("judge", review.RULE)
     if auto and v.category != "floor" and not extra:  # Claude Code wants a yes: from the user, also for routine calls
         # but for the session's own reports: the user would hear of nothing while auto mode is paused
@@ -583,14 +605,13 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
         return None
 
     # 4. queue it (one open item per fingerprint)
-    item = _review_item(cfg, ctx, fp, extra) if extra else \
+    item = _floor_item(cfg, ctx, fp, v.rule, extra) if v.category == "floor" else \
+        _review_item(cfg, ctx, fp, extra) if extra else \
         (_open_item(cfg, ctx, fp, v.category) if v.category in queue.USER_ONLY else
          queue.find_open(cfg, sid, fp, sessions.lineage(entry), v.category)) or \
         _create(cfg, ctx, fp, v.category, v.rule)
 
     if v.category == "floor":  # needs the user: never held
-        if item.get("status") != "escalated":
-            item = queue.escalate(cfg, item["id"], _floor_why(cfg, ctx, fp, v.rule))
         if sessions.master_alive(cfg):
             return _pr_out("deny", queued_message(item, cfg))
         if _in_tmux(entry):
@@ -932,8 +953,7 @@ def _checked(cfg, event, ctx):
     branch = _branch(cwd) if tool == "Bash" else None
     v = policy.evaluate(cfg, project, tool, inp, cwd, branch or None)
     fp, same = queue.fingerprint(tool, inp), _same_call(tool, inp, cwd)
-    # for the others PermissionRequest says it, if Claude Code asks: in auto mode it doesn't
-    if v.category == "deny" and (_in_tmux(entry) or _auto(event)):
+    if v.category == "deny":
         return v, _ptu_out("deny", f"orchAgent policy never allows this ({v.rule}). Find another way.")
     if v.rule in UNFINISHED:
         # the floor check didn't finish: never let it through unchecked. Claude Code answers a PreToolUse ask
@@ -943,13 +963,15 @@ def _checked(cfg, event, ctx):
         return v, _ptu_out("deny", UNCHECKED_BG.format(why=v.rule))
     if (v.category == "floor" or _auto(event)) and _too_many(tool, inp, cwd):  # auto: before the classifier blocks it
         return v, _ptu_out("deny", TOO_MANY)
-    if review.runs_code(v):
-        rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch or None)
+    rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch or None) \
+        if review.runs_code(v) else None
+    if rv:
+        review.forget_run(cfg, sid)  # an earlier clean check must not stand in for this one
+    if review.runs_code(v) and v.category != "floor":
         if not rv:
             if review.runner_only(v):
                 review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
             return v, None
-        review.forget_run(cfg, sid)  # an earlier clean check must not stand in for this one
         # only an approval of exactly this code (the files may have changed after it was given)
         hit = _claim_early(cfg, event, sid, entry, fp,
                            accept=lambda h: h.get("rule") == review.RULE and review.covers(h, rv))
@@ -979,13 +1001,13 @@ def _checked(cfg, event, ctx):
     # only an approval given for a floor request unlocks a floor call: not a master/judge approval, and not a
     # user's approval of the same command when it wasn't a floor (the branch or a symlink changed since)
     hit = _claim_early(cfg, event, sid, entry, fp,
-                       accept=lambda h: h.get("category") == "floor" and (_denied(h) or same(h)))
+                       accept=lambda h: h.get("category") == "floor" and
+                       (_denied(h) or same(h) and review.covers(h, rv)))
     if hit:
+        if rv and not _denied(hit):
+            review.accept(cfg, hit)
         return v, _ptu_decision(hit)
-    item = _open_item(cfg, ctx, fp, "floor") or \
-        _create(cfg, ctx, fp, "floor", v.rule)
-    if item.get("status") != "escalated":
-        item = queue.escalate(cfg, item["id"], _floor_why(cfg, ctx, fp, v.rule))
+    item = _floor_item(cfg, ctx, fp, v.rule, _review_extra(rv, v) if rv else {})
     if sessions.master_alive(cfg):
         return v, _ptu_out("deny", queued_message(item, cfg))
     if is_interactive(entry):

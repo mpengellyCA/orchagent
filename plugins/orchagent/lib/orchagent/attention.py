@@ -193,8 +193,20 @@ def _save(cfg, state):
 
 # ---------------------------------------------------------------- bringing it
 
+def _tell_rebuilt(cfg):
+    path = cfg.state_dir / sessions.REBUILT
+    d = store.read(path, None)
+    if not isinstance(d, dict) or d.get("told"):
+        return
+    kept = f" The damaged file is {d['kept']}." if d.get("kept") else ""
+    if notify("orchAgent's list of sessions was damaged", f"It was rebuilt with {d.get('sessions')} session(s) from what they "
+              f"reported themselves. Check the dashboard: join or retire what is wrong.{kept}") is not False:
+        store.write(path, {**d, "told": store.now()})
+
+
 def step(cfg, now: float) -> None:
     """Bring what has become due, and keep the status bars right."""
+    _tell_rebuilt(cfg)
     needs = _needs(cfg, now)
     before, saved = _load(cfg, needs)
     there = _show_status(cfg, needs)

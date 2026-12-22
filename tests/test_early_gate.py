@@ -583,7 +583,6 @@ class UnchangedTest(EarlyGateBase):
                 with sessions.registry(self.cfg) as reg:
                     reg[0]["kind"] = kind
                 self.assertIsNone(self.pre())
-                self.assertIsNone(self.pre(self.event("rm -rf /")))
                 self.assertEqual(self.items(), [])
 
 

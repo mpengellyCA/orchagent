@@ -278,24 +278,12 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual([line.strip() for line in out.splitlines() if "not listed" in line],
                          ["4 more flagged line(s) not listed: tests/test_a.py 4"])
 
-    @unittest.skipUnless(shutil.which("node"), "node is not installed")
-    def test_dashboard_counts_what_it_does_not_list(self):
-        web = Path(review.__file__).resolve().parents[2] / "server" / "web" / "app.js"
-        function = re.search(r"^function reviewNotListed\(.*?^}", web.read_text(), re.M | re.S).group()
-        for item, count in (({"review": [{}] * 3}, 0), ({"review": [{}] * 50, "reviewLeftOut": {"a": 2, "b": 5}}, 17)):
-            r = subprocess.run(["node", "-p", f"{function}\nreviewNotListed({json.dumps(item)})"], capture_output=True,
-                               text=True, check=True)
-            self.assertEqual(int(r.stdout), count)
-        self.assertIn("more flagged line(s) not listed", web.read_text())
-
     def test_the_other_readers_keep_their_length(self):
         self.write("tests/test_a.py", "import os; os.system('" + "x" * 500 + "')\n")
         self.assertEqual(self.ptu("pytest"), "held")
         _, out, _ = run_cli("pending")
         self.assertIn("xxx", out)
         self.assertLess(max(map(len, out.splitlines())), 200)
-        web = Path(review.__file__).resolve().parents[2] / "server" / "web" / "app.js"
-        self.assertIn("esc(r.text.slice(0, 160))", web.read_text())
 
     def test_html_comment_forms(self):
         for body in ["<!--> <script>require('child_process')</script>\n", "<!---> fetch('https://x.example')\n"]:
@@ -322,6 +310,60 @@ class ReviewTest(unittest.TestCase):
         self.assertIsNone(self.ptu("pytest"))
         self.write("src/c.c", '#define RUN system("id")\n')  # in C, # is a directive: still checked
         self.assertEqual(self.ptu("pytest"), "held")
+
+    def test_code_that_changes_while_its_request_is_open_is_a_new_version(self):
+        w = events.Watcher(self.cfg)
+        w.poll()
+        self.write("tests/test_a.py", "import subprocess\nsubprocess.run(['ls'])\n")
+        self.ptu("pytest -q")
+        self.assertIn("APPROVAL p1 ", "".join(w.poll()))
+        self.assertEqual(self.ptu("pytest -q"), "held")
+        self.assertEqual(w.poll(), [])
+        self.write("tests/test_a.py", "import subprocess\nsubprocess.run(['sh', '-c', open('x').read()])\n")
+        self.ptu("pytest -q")
+        item, = queue.list(self.cfg, "open")
+        self.assertEqual(item["rev"], 1)
+        self.assertIn("the changed code is different now", item["escalation"]["why"])
+        with self.assertRaises(queue.Changed):
+            queue.decide(self.cfg, "p1", "allow", "once", "master", "only ls")
+        line, = w.poll()
+        self.assertIn("APPROVAL p1 ", line)
+        self.assertIn("--version 1", line)
+        self.assertEqual(w.poll(), [])
+        self.assertEqual(events.Watcher(self.cfg, resume=True).poll(), [])  # after a restart: not again
+        queue.decide(self.cfg, "p1", "allow", "once", "master", "ok", rev=1)
+        self.assertEqual(self.ptu("pytest -q"), "allow")
+
+    FLOOR = "pytest -q && git push origin feat"
+
+    def test_a_floor_command_that_runs_changed_code_shows_both(self):
+        for hook in (self.ptu, self.pr):
+            with self.subTest(hook.__name__):
+                self.write("tests/test_a.py", f"import subprocess\nsubprocess.run(['ls', '{hook.__name__}'])\n")
+                self.assertEqual(hook(self.FLOOR), "deny")
+                item = queue.list(self.cfg, "open")[-1]
+                self.assertEqual((item["category"], item["rule"], item["status"]), ("floor", "floor:push", "escalated"))
+                self.assertIn(hook.__name__, json.dumps(item["review"]))
+                self.assertIn("Changed code:", "".join(request_screen.pages(item, 110, 99)))
+                self.write("tests/test_a.py", f"import subprocess\nsubprocess.run(['rm', '{hook.__name__}'])\n")
+                self.assertEqual(hook(self.FLOOR), "deny")
+                item = queue.list(self.cfg, "open")[-1]
+                self.assertEqual((item["rev"], "'rm'" in json.dumps(item["review"])), (1, True))
+                queue.decide(self.cfg, item["id"], "allow", "once", "user", "", rev=1)
+                self.assertEqual(hook(self.FLOOR), "allow")
+                self.assertEqual(hook("pytest -q"), None if hook == self.ptu else "allow")  # the code counts as reviewed
+
+    def test_a_floor_approval_does_not_cover_other_code(self):
+        for hook in (self.ptu, self.pr):
+            with self.subTest(hook.__name__):
+                self.assertEqual(hook(self.FLOOR), "deny")
+                queue.decide(self.cfg, queue.list(self.cfg, "open")[-1]["id"], "allow", "once", "user", "")
+                self.write("tests/test_a.py", f"import subprocess\nsubprocess.run(['git', 'push', '{hook.__name__}'])\n")
+                self.assertEqual(hook(self.FLOOR), "deny")
+                item = queue.list(self.cfg, "open")[-1]
+                self.assertIn(hook.__name__, json.dumps(item["review"]))
+                queue.decide(self.cfg, item["id"], "deny", "once", "user", "no")
+                self.assertEqual(hook(self.FLOOR), "deny")
 
     def test_an_approval_does_not_cover_code_changed_after_it(self):
         self.write("tests/test_a.py", "import subprocess\n")
