@@ -135,6 +135,7 @@ def _no_config(event, error, data, bad):
     cfgs = [config.Config(state_dir=d) for d in folders]
     entry = next(filter(None, (sessions.managed_entry(c, data.get("session_id"), data.get("cwd") or os.getcwd())
                                for c in cfgs)), None)
+    entry = entry or next(filter(None, (sessions.resumed(c, data.get("session_id"), save=False) for c in cfgs)), None)
     _state["managed"] = bool(entry) or _found()
     if not _state["managed"] or _may_read(config, cfgs[0], data):
         return
@@ -199,7 +200,7 @@ def is_orch_prompt(prompt):
 REMINDER = ("[orchAgent] You are the orchAgent master. By default, hand the work in this message to a session: a new "
             "one, unless it depends on a session's unfinished work. Do it yourself only when the user asks you to do it "
             "yourself.")
-EVENT_LINE = re.compile(r"(APPROVAL|ASK|ANSWERED_IN_SESSION|BLOCKED|BLOCKED_AUTO|AUTO_OFF|DONE|REPORT|NEEDS_INPUT|IDLE|"
+EVENT_LINE = re.compile(r"(APPROVAL|ASK|ANSWERED_IN_SESSION|BLOCKED|BLOCKED_AUTO|AUTO_OFF|CODE_UNCHECKED|DONE|REPORT|NEEDS_INPUT|IDLE|"
                         r"STALLED|CHECKIN|INBOX|DELIVER|DIGEST|WATCHING|WATCH_BUSY|WATCH_ERROR) ")
 
 
@@ -262,6 +263,8 @@ def main():
     if event == "PreToolUse":
         _users_word("forget", cfg)  # first, whatever happens then: what the user was asked ends with the next call
     managed = sessions.managed_entry(cfg, sid, cwd)
+    if not managed and event in ("SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest"):
+        managed = sessions.resumed(cfg, sid)  # (the others may be a stopped process's last ones)
     if not managed and _found():
         raise ValueError("managed.json is damaged or lacks this session")
     if managed and event == "SessionStart":
@@ -288,7 +291,9 @@ def main():
     if not managed and not cfg.in_workspace(cwd):
         return
     pid = sessions.claude_ancestor_pid() if event in ("SessionStart", "UserPromptSubmit") else None
-    base = {"cwd": cwd, "transcript": data.get("transcript_path"), "managed": bool(managed),
+    base = {"cwd": cwd, "transcript": data.get("transcript_path"),
+            "managed": bool(managed) or (None if sessions.releasing(cfg, sid) else False),  # None: it stays as it was
+            "stopped": False if managed else None,
             "managedName": (managed or {}).get("name"),
             "managedEntry": sessions.for_live(managed) if managed else None, "pid": os.getppid(),
             "claudePid": pid, "claudeStarted": sessions.process_started(pid) if pid else None,

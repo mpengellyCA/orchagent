@@ -92,10 +92,12 @@ Approvals given before the upgrade may not count: you are asked again.
 
 This should work, but hasn't been tried.
 
-1. Stop all tmux sessions: `tmux -L orchagent kill-server`. Their conversations are kept.
-2. Settle the open `auto:*` requests first: 0.2.8 lets the master approve them.
-3. Install 0.2.8 again and run its `orch service install`.
-4. Delete `~/.local/bin/orchagent`, which then points nowhere.
+1. Settle the open `auto:*` requests: 0.2.8 lets the master approve them.
+2. Close the master, and stop the watcher: `systemctl --user stop orchagent-watch`. It would start sessions with
+   waiting messages again.
+3. Stop all tmux sessions: `tmux -L orchagent kill-server`. Their conversations are kept.
+4. Install 0.2.8 again and run its `orch service install`.
+5. Delete `~/.local/bin/orchagent`, which then points nowhere.
 
 ## 0.2.8 (2026-12-21)
 

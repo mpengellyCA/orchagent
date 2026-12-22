@@ -64,23 +64,29 @@ def _from_live(cfg) -> list:
     states = [store.read(p, None) for p in (cfg.state_dir / "live").glob("*.json")]
     states = [d for d in states if isinstance(d, dict) and d.get("managed") is True and d.get("sessionId")]
     for d in sorted(states, key=lambda d: str(d.get("updatedAt"))):
-        sid, e = d["sessionId"], d.get("managedEntry")
-        if not isinstance(e, dict):  # from before 0.3.0
-            cwd = str(d.get("cwd") or "")
-            if cwd == str(cfg.state_dir):  # the inbox agent
-                continue
-            e = {"key": sid[:10], "id": sid[:8], "name": d.get("managedName") or sid[:8], "cwd": cwd,
-                 "project": cfg.project_of(cwd), "kind": "joined", "createdAt": store.now()}
-        if e.get("kind") == "inbox":
-            continue
-        # the changed-code baselines (review._save); without them HEAD must not pass for one
-        bases = {**(e.get("review") or {}), **(d.get("reviewBases") or {})}
-        if "review" not in e and not bases:
-            e["reviewLost"] = True
-        e["review"] = bases
-        ids = lineage(found.get(e.get("key"))) | lineage(e)
-        found[e.get("key")] = {**e, "sessionId": sid, "previousIds": sorted(ids - {sid}), "status": "active"}
+        sid, e = d["sessionId"], _entry_from(cfg, d)
+        if e:
+            ids = lineage(found.get(e.get("key"))) | lineage(e)
+            found[e.get("key")] = {**e, "previousIds": sorted(ids - {sid})}
     return list(found.values())
+
+
+def _entry_from(cfg, d):
+    """The active entry that one session's live state tells of, or None."""
+    sid, e = d["sessionId"], d.get("managedEntry")
+    if not isinstance(e, dict):  # from before 0.3.0
+        cwd = str(d.get("cwd") or "")
+        if cwd == str(cfg.state_dir):  # the inbox agent
+            return None
+        e = {"key": sid[:10], "id": sid[:8], "name": d.get("managedName") or sid[:8], "cwd": cwd,
+             "project": cfg.project_of(cwd), "kind": "joined", "createdAt": store.now()}
+    if e.get("kind") == "inbox":
+        return None
+    # the changed-code baselines (review._save); without them HEAD must not pass for one
+    bases = {**(e.get("review") or {}), **(d.get("reviewBases") or {})}
+    if "review" not in e and not bases:
+        e["reviewLost"] = True
+    return {**e, "review": bases, "sessionId": sid, "previousIds": sorted(lineage(e) - {sid}), "status": "active"}
 
 
 def entries(cfg) -> list:
@@ -154,6 +160,75 @@ def for_live(entry) -> dict:
     return {**{k: v for k, v in entry.items() if k not in ("history", "needsShown", "wakeMail")},
             "review": {repo: {k: r[k] for k in ("base", "since", "seen") if k in r}
                        for repo, r in (entry.get("review") or {}).items()}}
+
+
+def _process_left(cfg, entry) -> bool:
+    """May the process of a session that orchAgent runs still be there?"""
+    own = entry.get("process") or {}
+    if is_running(own.get("pid"), own.get("started")) or any(running_processes(cfg, i) for i in lineage(entry)):
+        return True
+    from . import tmux_sessions
+    return entry.get("kind") == "tmux" and tmux_sessions.may_exist(entry)
+
+
+def release(cfg, x):
+    """A session was stopped, retired or removed (`x`: its entry, in the registry's lock): _from_live must not bring it
+    back, under any id it had. While orchAgent's own process of it is still running it would, so that a lost registry
+    doesn't set it free: then the watcher does this once it has ended."""
+    if unattended(x) and _process_left(cfg, x):
+        x["releasing"] = True
+        return
+    x.pop("releasing", None)
+    for i in lineage(x):
+        if _live_path(cfg, i).exists():
+            # `stopped`: managed again as soon as it runs (resumed)
+            live_update(cfg, i, managed=False, stopped=unattended(x) and x.get("status") == "stopped")
+
+
+def finish_release(cfg, key):
+    e = next((x for x in entries(cfg) if x.get("key") == key and x.get("releasing")), None)
+    if not e or e.get("status") != "active" and _process_left(cfg, e):
+        return
+    with registry(cfg) as reg:
+        for x in reg:
+            if x.get("key") == key and x.pop("releasing", None) and x.get("status") != "active":
+                release(cfg, x)
+
+
+def releasing(cfg, session_id) -> bool:
+    return any(e.get("releasing") and session_id in lineage(e) for e in entries(cfg))
+
+
+def resumed(cfg, session_id, save=True):
+    """For a hook of a session that managed_entry doesn't know: the entry of a stopped session that runs again, made active,
+    whoever reopened it and whether or not the registry still has it. Else None."""
+    live = live_get(cfg, session_id)
+
+    def mine(x):
+        return unattended(x) and session_id in lineage(x)
+    if not live.get("stopped") and not any(mine(x) and x.get("status") == "stopped" for x in entries(cfg)):
+        return None
+    lost = {**live, "sessionId": session_id}
+    if not save:
+        return _entry_from(cfg, lost)
+    try:
+        with registry(cfg) as reg:
+            x = next((x for x in reg if mine(x)), None)
+            if x is None:
+                x = _entry_from(cfg, lost)
+                if not x:
+                    return None
+                reg[:] = [y for y in reg if y.get("key") != x["key"]] + [x]
+            elif x.get("status") not in ("stopped", "active"):
+                return None  # retired or removed since
+            x["status"] = "active"
+            x.pop("releasing", None)
+            x.setdefault("history", []).append({"ts": store.now(), "event": "runs again"})
+            x = dict(x)
+    except OSError:  # it can't be opened
+        x = _entry_from(cfg, lost)
+    live_update(cfg, session_id, managed=True, stopped=False)
+    return x
 
 
 def unattended(entry) -> bool:
@@ -566,8 +641,10 @@ def register(cfg, session_id, name, cwd, kind) -> dict:
                  "cwd": str(cwd), "project": project, "kind": kind, "createdAt": store.now()}
             reg.append(e)
         e.update({"status": "active", "name": name, "cwd": str(cwd)})
+        e.pop("closing", None)  # it was retired, and is back
+        e.pop("releasing", None)
         out = dict(e)
-    live_update(cfg, session_id, managed=True, managedName=name, managedEntry=for_live(out), cwd=str(cwd))
+    live_update(cfg, session_id, managed=True, stopped=False, managedName=name, managedEntry=for_live(out), cwd=str(cwd))
     return out
 
 
@@ -580,11 +657,15 @@ def _gone(cfg, entry, quiet=600):
 
 
 def unregister(cfg, session_id):
+    ids = {session_id}
     with registry(cfg) as reg:
         for x in reg:
             if x.get("sessionId") == session_id:
                 x["status"] = "removed"
-    live_update(cfg, session_id, managed=False)
+                ids |= lineage(x)
+    for i in ids:  # at once, though it is running: it asked to be let go
+        if i == session_id or _live_path(cfg, i).exists():
+            live_update(cfg, i, managed=False, stopped=False)
 
 
 def registry_ok(cfg) -> bool:

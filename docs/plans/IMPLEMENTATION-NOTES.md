@@ -211,7 +211,8 @@ These get the normal review (the classifier in auto mode, else the master), not 
 The floors also ask when it isn't needed: for a message that names such a command beside shell syntax the
 parser isn't sure of; for a Python program that reads `~/.claude/settings.json` or the master's CLAUDE.md and
 writes another file; and for a commit after a `cd` into a folder that doesn't exist yet, or after a checkout
-whose target can't be read from the command.
+whose target can't be read from the command. An MCP call that only mentions the dashboard's address in its text
+(a note about `localhost:7420`) is asked about too.
 
 **Approvals.**
 

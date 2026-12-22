@@ -202,7 +202,7 @@ class Watcher:
                 self.turn_end[sid] = ended
                 if prev is not None and not self.first and not reported_this_turn:
                     self.digest.setdefault(label, []).append("turn ended")
-            elif died:
+            elif ended:
                 self.turn_end[sid] = ended
             elif sid not in self.turn_end:
                 self.turn_end[sid] = ""

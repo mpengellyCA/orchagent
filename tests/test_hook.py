@@ -135,6 +135,52 @@ for call in json.load(sys.stdin):
             self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
         self.assertIn("NotADirectoryError", (self.cfg.state_dir / "hook-errors.log").read_text())
 
+    def test_a_stopped_session_that_runs_again_is_managed_from_its_first_call(self):
+        config, path = self.t.path.read_text(), self.cfg.state_dir / "managed.json"
+        env = {"HOME": str(self.t.root)}
+        for kind in ("background", "tmux"):
+            for registry in ("good", "damaged", "missing", "can't be opened", "no config"):
+                for event in ("PreToolUse", "SessionStart"):
+                    with self.subTest(kind, registry=registry, event=event):
+                        shutil.rmtree(self.cfg.state_dir, ignore_errors=True)
+                        self.manage()
+                        with sessions.registry(self.cfg) as reg:
+                            reg[0].update(kind=kind, tmux="orch-none")
+                        self.hook("SessionStart", {}, env)
+                        with sessions.registry(self.cfg) as reg:
+                            reg[0]["status"] = "stopped"
+                            sessions.release(self.cfg, reg[0])
+                        self.hook("SessionEnd", {}, env)  # a late one doesn't bring it back
+                        self.assertEqual(sessions.entries(self.cfg)[0]["status"], "stopped")
+                        if registry == "damaged":
+                            path.write_text("{broken")
+                        elif registry != "good" and registry != "no config":
+                            path.unlink()
+                            path.mkdir() if registry != "missing" else None
+                        elif registry == "no config":
+                            self.t.path.write_text("[[[")
+                        if event == "SessionStart" and registry != "no config":
+                            self.assertIn("MANAGED", self.hook(event, {}, env))
+                        self.assertEqual(self.tool(env=env, command="git push origin x")[0], "deny")
+                        self.t.path.write_text(config)
+        self.manage()
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["status"] = "retired"
+            sessions.release(self.cfg, reg[0])
+        self.assertIsNone(self.tool(env=env, command="git push origin x"))
+
+    def test_a_retired_session_keeps_its_mark_while_it_runs(self):
+        self.manage()
+        self.hook("SessionStart", {})
+        with sessions.registry(self.cfg) as reg:
+            reg[0].update(status="retired", releasing=True)
+        self.assertIsNone(self.tool(command="git push origin x"))  # let go, as before
+        self.assertIs(sessions.live_get(self.cfg, "s1")["managed"], True)
+        with sessions.registry(self.cfg) as reg:
+            reg[0].pop("releasing")
+        self.tool(command="ls")
+        self.assertIs(sessions.live_get(self.cfg, "s1")["managed"], False)
+
     def test_a_broken_config_with_the_default_state_folder(self):
         state = self.t.root / ".local" / "share" / "orchagent"
         with TempConfig(state_dir=str(state)) as t:
@@ -435,7 +481,7 @@ class MasterReminderTest(unittest.TestCase):
 
     def test_not_on_automatic_prompts(self):
         self.master()
-        for text in ("APPROVAL p42 demo-app Bash: ls (judge)", "WATCH_ERROR x", "[orchAgent] You have a message.",
+        for text in ("APPROVAL p42 demo-app Bash: ls (judge)", "WATCH_ERROR x", "CODE_UNCHECKED task (demo-app): x", "[orchAgent] You have a message.",
                      "<task-notification>\nDONE x\n</task-notification>", "Another Claude session sent a message"):
             with self.subTest(text):
                 self.assertEqual(self.prompt(text), "")

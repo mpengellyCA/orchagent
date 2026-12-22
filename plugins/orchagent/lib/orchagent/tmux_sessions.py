@@ -372,6 +372,8 @@ def close_idle(cfg, now: float) -> list[str]:
     the next message reopens the conversation. Returns the keys closed. Also ends retired and removed ones (close_released)."""
     closed = []
     for e in sessions.entries(cfg):
+        if e.get("releasing"):
+            sessions.finish_release(cfg, e["key"])
         if e.get("closing") and e.get("status") in ("retired", "removed"):
             close_released(cfg, e["key"])
     for e in _entries(cfg):
@@ -404,11 +406,18 @@ def _unfinished(cfg, e) -> str:
     """The work that the session's process still has: how it ended, if it has ended. "" when it is idle."""
     live = sessions.live_get(cfg, e["sessionId"])
     turn, end = store.parse_ts(live.get("turnStartedAt")), store.parse_ts(live.get("turnEndedAt"))
+    if live.get("state") == "ended" and live.get("reason") in ("prompt_input_exit", "logout") and \
+            (store.parse_ts(live.get("endedAt")) or 0) > max(turn or 0, e.get("wokenAt") or 0):
+        return ""  # the user closed it, perhaps after Escape, for which no Stop hook runs
     if not launcher._turn_started_since(cfg, e, 1):
         return "before its first turn"
     if e.get("wokenAt") and not launcher._turn_started_since(cfg, e, e["wokenAt"]):
         return "before it began on its message"
     return "in the middle of a turn" if turn and (not end or end < turn) else ""
+
+
+def may_exist(e) -> bool:
+    return not tmuxctl.gone(e["tmux"])
 
 
 def _is_gone(cfg, e):
@@ -472,6 +481,7 @@ def close_released(cfg, key) -> bool:
                 return False
             tmuxctl.kill(e["tmux"])
         _update(cfg, key, "closed", lambda x: x.pop("closing", None))
+        sessions.finish_release(cfg, key)
         return True
     finally:
         lock.close()
@@ -504,7 +514,10 @@ def stop(cfg, key) -> None:
             if time.monotonic() >= end:
                 raise RuntimeError(f"couldn't stop {e['name']}: it is still running, and still managed")
             time.sleep(0.2)
-        _update(cfg, key, "stopped", lambda x: x.update(status="stopped"))
+        def stopped(x):
+            x["status"] = "stopped"
+            sessions.release(cfg, x)
+        _update(cfg, key, "stopped", stopped)
     finally:
         if lock:
             lock.close()

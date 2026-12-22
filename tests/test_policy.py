@@ -891,6 +891,13 @@ class PolicyTest(unittest.TestCase):
                           ("./x/git push", "floor:push"), ("f() ( git push )", "floor:push"), ("./x; trap 'git push' EXIT", "floor:push"), ("./x; bash <<< 'git push'", "floor:push"))
         self.assertEqual(self.bash("T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT").category, "judge")
 
+    def test_a_program_run_by_its_path_that_runs_an_interpreter(self):
+        for inner in ("python3 -c 'import os; os.system(\"git push origin x\")'", "node -e 'x(\"git push\")'", "perl -e 'system(\"git push\")'",
+                      "ruby -e 'system(\"git push\")'", "php -r 'exec(\"git push\");'"):
+            with self.subTest(inner):
+                self.assertEqual(self.bash("vendor/bin/sail " + inner).rule, "floor:push")
+        self.assertEqual(self.bash(".venv/bin/python -m pytest && git commit -F - <<'EOF'\ndrop the .env fallback\nEOF").category, "judge")
+
     def test_a_program_run_by_its_path_that_runs_another(self):
         self.assert_rules(*((cmd, "floor:push") for cmd in (
             "vendor/bin/sail bash -c 'git push'", "./bin/run bash -c 'git push'", "./x timeout 5 git push", "./x 'env' A=b git push")))

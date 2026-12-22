@@ -737,7 +737,8 @@ class _TooMuch(Exception):
 _UNQUOTE = str.maketrans("", "", "'\"\\")
 _MOVES = re.compile(r"\b(cd|pushd|popd|switch|checkout|stash|rebase|branch|symbolic-ref)\b")  # may change the folder or the branch
 # what runs a command given as arguments or a string, at a place only its own option parsing tells
-_RUNS = r"(?:^|[\s/])(?:(?:ba|z|da|k)?sh|eval|flock|watch|xargs|sudo|doas|run0|timeout|env|setsid|nohup)\s"
+_RUNS = (r"(?:^|[\s/])(?:(?:ba|z|da|k)?sh|eval|flock|watch|xargs|sudo|doas|run0|timeout|env|setsid|nohup|"
+         r"python[\d.]*|node|perl|ruby|php)\s")
 _RUNNER = re.compile(_RUNS + r"|^\s*(?:(?:\w+=\S*|then|do|else|if|while|until|!|time)\s+)*+\d*[<>]")  # or a redirection before it
 
 

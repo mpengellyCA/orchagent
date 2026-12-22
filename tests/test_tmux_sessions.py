@@ -962,6 +962,76 @@ class LifeCycleTest(SessionBase):
                     self.assertFalse(self.tmux.alive)
                     self.assertNotIn("closing", self.entry())
 
+    def seen_by_its_hooks(self, sid=SID):
+        sessions.live_update(self.cfg, sid, managed=True, managedEntry=sessions.for_live(self.entry()))
+
+    def lose(self):
+        """The registry; and what is made of it."""
+        (self.cfg.state_dir / "managed.json").write_text("{broken")
+        return [(e["sessionId"], e["status"]) for e in sessions.entries(self.cfg)]
+
+    def test_a_lost_registry_brings_back_no_stopped_session(self):
+        self.live(state="idle", turnStartedAt=self.iso(-60), turnEndedAt=self.iso(-50))
+        self.seen_by_its_hooks()
+        tmux_sessions.stop(self.cfg, KEY)
+        self.post()
+        self.assertEqual(self.lose(), [])
+        self.clock.now += 700
+        with mock.patch.object(launcher, "resume_cwd", return_value=str(self.proj)):
+            tmux_sessions.flush(self.cfg)
+        self.assertEqual(self.tmux.did("start"), [])
+        # but it is managed as soon as it runs again
+        self.assertEqual(sessions.resumed(self.cfg, SID)["key"], KEY)
+        self.assertEqual((self.entry()["status"], self.entry()["tmux"]), ("active", NAME))
+        self.assertEqual(self.lose(), [(SID, "active")])
+
+    def test_a_lost_registry_brings_back_no_retired_session_under_an_earlier_id(self):
+        for end in (lambda: run_cli("retire", KEY, "done", sid=None), lambda: launcher.forget(self.cfg, KEY),
+                    lambda: sessions.unregister(self.cfg, "new-id")):
+            sessions.live_update(self.cfg, SID, state="idle", turnStartedAt=self.iso(-60), turnEndedAt=self.iso(-50))
+            with sessions.registry(self.cfg) as reg:
+                reg[0].update(status="active", sessionId=SID, previousIds=[])
+            good = (self.cfg.state_dir / "managed.json").read_text()
+            self.tmux.alive = True
+            self.seen_by_its_hooks()
+            sessions._adopt(self.cfg, KEY, "new-id", "switched in the app")  # /clear
+            sessions.live_update(self.cfg, "new-id", state="idle", turnStartedAt=self.iso(-60), turnEndedAt=self.iso(-50))
+            self.seen_by_its_hooks("new-id")
+            end()
+            self.assertEqual(self.lose(), [])
+            self.assertIsNone(sessions.resumed(self.cfg, SID))
+            (self.cfg.state_dir / "managed.json").write_text(good)
+
+    def test_a_released_session_that_still_runs_is_held_until_it_ends(self):
+        for end in (lambda: run_cli("retire", KEY, "done", sid=None), lambda: launcher.forget(self.cfg, KEY)):
+            with sessions.registry(self.cfg) as reg:
+                reg[0].update(status="active")
+            self.tmux.alive, self.tmux.client = True, True
+            self.live(state="idle", turnStartedAt=self.iso(-60), turnEndedAt=self.iso(-50))
+            self.seen_by_its_hooks()
+            end()
+            self.close()
+            self.assertTrue(sessions.releasing(self.cfg, SID))
+            good = (self.cfg.state_dir / "managed.json").read_text()
+            self.assertEqual(self.lose(), [(SID, "active")])  # held, as before
+            (self.cfg.state_dir / "managed.json").write_text(good)
+            self.tmux.client = False
+            self.close()
+            self.assertFalse(sessions.releasing(self.cfg, SID))
+            self.assertEqual(self.lose(), [])
+            (self.cfg.state_dir / "managed.json").write_text(good)
+
+    def test_retired_joined_again_and_left_is_not_closed(self):
+        self.live(state="idle", turnStartedAt=self.iso(-60), turnEndedAt=self.iso(-50))
+        self.tmux.client = True
+        run_cli("retire", KEY, "x", sid=None)
+        sessions.register(self.cfg, SID, "task", str(self.proj), "tmux")
+        sessions.unregister(self.cfg, SID)
+        self.tmux.client = False
+        self.clock.now += 700
+        self.close()
+        self.assertEqual(self.tmux.did("kill"), [])
+
     def test_a_retired_session_that_joined_again_is_left_alone(self):
         self.live(state="busy")
         run_cli("retire", KEY, "finished", sid=None)
@@ -1379,6 +1449,37 @@ class EndedTest(SessionBase):
                 case()
                 tmux_sessions.note_ended(self.cfg, self.clock.now)
                 self.assertNotIn("ended", self.entry())
+
+    def test_the_user_closing_it_is_not_a_death(self):
+        def closed(reason, turn=-60, woken=None, ended=None, **live):
+            with sessions.registry(self.cfg) as reg:
+                reg[0].pop("ended", None)
+                reg[0]["wokenAt"] = woken
+            self.live(state="busy", turnStartedAt=turn and self.iso(turn), turnEndedAt="", endedAt="", reason="")
+            sessions.session_ended(self.cfg, SID, None, endedAt=ended or store.now(), reason=reason)
+            self.tmux.alive = False
+            tmux_sessions.note_ended(self.cfg, self.clock.now)
+            return self.entry().get("ended")
+        for reason in ("prompt_input_exit", "logout"):  # after Escape, for which no Stop hook runs
+            self.assertIsNone(closed(reason))
+            self.assertIsNotNone(closed(reason, ended=self.iso(-90)))  # an earlier end: this turn began after it
+            self.assertIsNotNone(closed(reason, woken=time.time() + 60))
+        self.assertIsNotNone(closed("other"))
+        self.die(state="busy", turnStartedAt=self.iso(-60), turnEndedAt="", endedAt="", reason="prompt_input_exit")
+        self.assertIsNotNone(self.entry().get("ended"))  # killed: no hook ran
+
+    def test_a_death_keeps_the_others_in_the_digest(self):
+        with sessions.registry(self.cfg) as reg:
+            reg.append({**reg[0], "key": "other", "sessionId": "s-other", "name": "second", "tmux": "orch-other"})
+        sessions.live_update(self.cfg, "s-other", state="busy", turnStartedAt=self.iso(-60))
+        w = events.Watcher(self.cfg, clock=lambda: self.clock.now, resume=True)
+        w.poll()
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["ended"] = {"at": 1, "how": "in the middle of a turn"}
+        w.poll()
+        sessions.live_update(self.cfg, "s-other", state="idle", turnEndedAt=self.iso(-5))
+        w.poll()
+        self.assertEqual(w.digest, {"second (demo-app)": ["turn ended"]})
 
     def test_several_at_once_are_one_line(self):
         with sessions.registry(self.cfg) as reg:

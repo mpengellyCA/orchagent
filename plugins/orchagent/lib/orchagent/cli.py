@@ -434,9 +434,8 @@ def cmd_retire(cfg, a):
             if x.get("key") == e.get("key") if e.get("key") else x.get("sessionId") == e["sessionId"]:
                 x["status"] = "retired"
                 x["closing"] = x.get("kind") == "tmux"
+                sessions.release(cfg, x)
                 x.setdefault("history", []).append({"ts": store.now(), "event": "retired", "reason": reason})
-    if e.get("sessionId"):
-        sessions.live_update(cfg, e["sessionId"], managed=False)
     print(f"{e.get('name')}: retired ({reason}); no more oversight lines for it")
     if e.get("kind") == "tmux":
         from . import tmux_sessions

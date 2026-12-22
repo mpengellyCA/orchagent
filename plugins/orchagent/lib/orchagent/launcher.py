@@ -579,6 +579,7 @@ def stop(cfg, key):
         for x in reg:
             if x.get("key") == key:
                 x["status"] = "stopped"
+                sessions.release(cfg, x)
                 x.setdefault("history", []).append({"ts": store.now(), "event": "stopped"})
     return {"ok": True}
 
@@ -589,7 +590,7 @@ def forget(cfg, key):
             if x.get("key") == key:
                 x["status"] = "removed"
                 x["closing"] = x.get("kind") == "tmux"
-                sessions.live_update(cfg, x.get("sessionId"), managed=False)
+                sessions.release(cfg, x)
     from . import tmux_sessions
     tmux_sessions.close_released(cfg, key)
     return {"ok": True}
