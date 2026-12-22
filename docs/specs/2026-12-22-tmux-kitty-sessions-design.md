@@ -41,8 +41,11 @@ report done and stay idle for 2 hours with no tab attached are closed; the conve
 
 **2. Messages.** Text goes in the mailbox as now. Busy session: the Stop hook delivers it. Idle session:
 orchAgent types one short line, `[orchAgent] You have a message.`, and the existing UserPromptSubmit hook
-attaches the mail. While a tab is attached, nothing is typed; the tmux status bar shows `1 message waiting`, and
-it goes out on the user's next prompt or when they detach. `--interrupt` sends Escape first, attached or not.
+attaches the mail. While the user is looking at the session, nothing is typed; the tmux status bar shows `1 message
+waiting`, and it goes out on the user's next prompt or once they leave it. Looking means a client that is focused and
+has had input since it attached (the focus coming in counts): tmux flags every new client as focused, a tab opened in
+the background too. A request screen that is open, or input in an attached client in the last 30 s, holds the line as
+well. `--interrupt` sends Escape first, looked at or not.
 
 **3. Decisions before the prompt.** For tmux sessions the hold for `judge` items moves from PermissionRequest to
 PreToolUse, so Claude Code never raises its prompt for something the master answers. PermissionRequest stays as
@@ -53,8 +56,9 @@ user's own Claude Code rules allow now also goes to the master.
 after 60 s (at once if the master is offline); a session reports blocked. Then:
 - No tab attached: open a Kitty tab with `--keep-focus`, running `orch attach <session>`, plus one desktop
   notification. The request screen opens on top of the session.
-- Tab attached: the status bar shows `p42 needs you: F8`. The screen opens only on that key, so typing can't
-  land in it.
+- The user is looking at the session: the status bar shows `p42 needs you: F8`. The screen opens only on that key,
+  so typing can't land in it. Still open a minute after they looked away: one notification.
+- A tab is attached but nobody looks at it: the status bar and one notification, no second tab.
 
 The request screen is a tmux popup: the full command, the rule, and the reason; `a` approve once, `d` deny with a
 reason, `s` go to the session, `q` later. Questions get a text field. It ignores keys for its first second.
@@ -72,6 +76,19 @@ switch can't be relied on for escalations only. The cost: no phone alerts by def
 
 **7. Safety.** A managed session must not be able to answer its own request: commands that reach the orchAgent
 tmux server or Kitty's remote control (`tmux -L orchagent`, `tmux -S`, `kitty @`, `kitten @`) become a floor.
+
+**8. Auto mode.** Sessions orchAgent starts run in Claude Code's auto mode (`[sessions] permission`, or
+`acceptEdits`), because its classifier is better tested than orchAgent's own idea of a harmless command. orchAgent
+keeps the rules only it knows: deny, floor and changed-code review don't depend on the classifier, and the floor is
+also given to it in words (`autoMode.hard_deny`). Whatever the classifier blocks becomes one item for the user; the
+master may only deny it. A floor call that a delegation lifts is the master's. An approval of a floor or blocked call
+covers one call: same folder, branch and input, the files it names unchanged, for 24 hours. A model without auto mode
+runs in `default`; then the master decides, and is told once. Joined and desktop sessions keep their mode.
+
+**9. The `orchagent` command.** `orch` is on the `PATH` only inside Claude Code. `orch setup` links
+`~/.local/bin/orchagent`: alone it starts the master in `<state_dir>/master`, `--continue` carries on its last
+conversation, and other arguments are `orch` commands. It won't start a second master (`--force`), and from inside a
+Claude session it passes only the session commands.
 
 ## What the spike showed (Claude Code 2.1.355, tmux 3.8, Kitty 0.51.1)
 

@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.3.0 (2026-12-22)
+
+### Added
+
+- Managed sessions run in tmux (`tmux -L orchagent`). Messages reach them without a restart. Without tmux,
+  `claude --bg` is used as before.
+- When a session needs you: one desktop notification and a Kitty tab that doesn't take the focus, or
+  `p42 needs you: F8` in the status bar if you are looking at it.
+- A request screen (F8) to approve, deny or answer, and `orch attach` to open a session.
+- The `orchagent` command: starts the master from any folder, and runs `orch` commands from your terminal.
+  `orch setup` installs it (`--no-command` to skip).
+- Config keys `[sessions] permission`, `[terminal] open_tabs` and `remote_control`.
+
+### Changed
+
+- New sessions run in Claude Code's auto mode. Its classifier checks ordinary calls; what it blocks goes to
+  you, not to the master. Deny and floor rules and changed-code review stay orchAgent's.
+- Your approval of a blocked or floor call covers that call from the same folder and branch, with the files it
+  names unchanged, for 24 hours.
+- Remote Control and push notifications are off by default.
+- The master hands all work to sessions and does none itself.
+- Requests the master handles in a tmux session are decided before Claude Code raises a prompt.
+- New floor rules: a session can't control orchAgent's tmux server or Kitty, or change what instructs the
+  master.
+
+### Fixed
+
+- A one-time approval serves exactly one call.
+- More spellings of commands are recognised by the policy rules.
+- Text written by sessions can't forge or hide lines in what you and the master read.
+- The dashboard hides retired sessions, and no longer waits forever for a Remote Control link.
+
+### Upgrading from 0.2.8
+
+- **Defaults changed.** New sessions use auto mode; sessions already in the registry keep `acceptEdits`. To
+  keep the old behaviour for new ones, set `[sessions] permission = "acceptEdits"`.
+- Remote Control is now off unless `remote_control = true`. Push is off by default, but a config written by
+  0.2.8 says `push = true`: set `[notify] push = false` to stop the pushes.
+- Run `orch setup` again (it installs the `orchagent` command), then `orch service install` again. That
+  restarts the dashboard and the watcher. If you run the dashboard another way, restart it.
+- If orchAgent's tmux server runs (from a development build), restart it: `tmux -L orchagent kill-server`.
+  Conversations are kept.
+- Restart running sessions, whose hooks still have the old 10 s limit, and the master. Start the master inside
+  Kitty for tabs.
+- Approvals given before the upgrade may not count any more: you are asked again.
+
 ## 0.2.8 (2026-12-21)
 
 - **Routine work no longer reaches the master.** One review session sent the master about 185 approvals in an

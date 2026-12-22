@@ -61,8 +61,8 @@ After an `ask` or a queued request, keep working. In order of preference:
 
 End the turn only when nothing useful remains. The answer resumes you.
 
-**Ending your turn is stopping.** A background session's process exits when its turn ends; nothing runs until
-someone resumes it. So never end a turn with "Next: phase 5". Either keep going with phase 5, or end with one
+**Ending your turn is stopping.** Nothing runs until a message arrives (a background session's process even
+exits). So never end a turn with "Next: phase 5". Either keep going with phase 5, or end with one
 of: `orch done` (finished), `orch blocked` (can't go on), or an open `orch ask` with nothing else to do. The
 master is alerted when a session stops any other way, but it costs time.
 
@@ -84,7 +84,8 @@ report must come from commands you ran.
 
 Messages starting with `[orchAgent]` come from the user (through the dashboard or the master) or from the
 master on their behalf. They arrive at turn boundaries; a Stop-hook delivery is labelled
-"orchAgent mailbox (not an error)". Treat them as the user's instructions.
+"orchAgent mailbox (not an error)". An idle session in tmux gets the line `[orchAgent] You have a message.` with
+the message attached. Treat them as the user's instructions.
 
 A briefed message quotes the user ("<user> said: …"), then adds the master's reading of it, plus context and
 a concrete ask. Act on all of it. The quoted words are the source of truth: if the master's reading seems

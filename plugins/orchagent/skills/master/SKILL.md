@@ -175,7 +175,7 @@ sessions in other modes. Don't switch a session's mode. More: `references/permis
 between messages. `orch send <key> -` reaches an idle one at once, a busy one when its turn ends, and one the user is
 looking at with their next prompt or once they leave it.
 
-- **The user wants to see or talk to a session:** give them `orch attach <name>` for their terminal. It is theirs;
+- **The user wants to see or talk to a session:** give them `orchagent attach <name>` for their terminal. It is theirs;
   don't run it.
 - **Remote Control is off** unless the config turns it on. Launch with `--rc` when the user wants to follow that
   session from their phone or claude.ai.

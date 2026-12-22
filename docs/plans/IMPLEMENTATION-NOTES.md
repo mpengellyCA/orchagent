@@ -145,3 +145,63 @@ M9 (pid reuse), M10 (more global-config paths), M11 (dev runs repoint `current`)
   - `orch watch` is now only the master's follower. It prints new stream lines from a cursor (`.watch-cursor`: byte offset plus inode) and writes the master heartbeat. `--resume` continues from the cursor and is used when re-arming the Monitor tool. `--check` reports whether a follower is running.
 - `master_alive` gives a dead follower pid 20 s of grace (`gate.rearm_grace_seconds`), so a re-arm doesn't count as the master going offline.
 - `orch service install` now also restarts the units, so a plugin update takes effect.
+
+## 0.3.0: tmux sessions, auto mode (2026-12-22)
+
+Design: `docs/specs/2026-12-22-tmux-kitty-sessions-design.md`.
+
+### Decisions
+
+- **Processes.** `orch watchd` delivers waiting mail, notifies, opens tabs and closes idle sessions, in one
+  thread beside its loop (`attention.Background`). `orch watch` only records Kitty's socket (`kitty.json`,
+  0600) and the master's Claude process (`master.json`).
+- **Typing.** Only the fixed line `[orchAgent] You have a message.` is typed; the hook attaches the mail. A
+  long paste arrives wrapped and loses the prefix, and a wrapped line isn't submitted.
+- **Looking at a session** (`tmuxctl.presence`): focused, with input since attaching, or marked by the focus
+  hooks or the request screen. tmux flags every new client as focused. `tmux.conf` is read when the server
+  starts, so a change needs a server restart.
+- **Once.** `attention.json` is written before anything is sent: a crash loses one notification, the other
+  order could repeat it at every poll.
+- **Auto mode.** PreToolUse returns "allow" only for a call that somebody approved; an allow from a hook skips
+  the classifier. `automode.HARD_DENY` mirrors the floor rules: change both together.
+- **Same call** (`gate._compare`): folder, branch, full input, a hash of the files the command names, and 24
+  hours for floor and auto items. An item that lacks one of these matches nothing.
+- **A blocked call stays the user's** in every mode, while the item is open and after a denial, so a session
+  can't retry until the classifier or the master lets it through.
+- **A doubtful parse** is read a second way (`policy._readings`), for floors and denies only, instead of one
+  special case per spelling.
+- **A delegation in auto mode** makes the call the master's, and its approval returns "allow": `hard_deny`
+  would otherwise make delegations useless. A command mixing such a part with one not plainly allowed is
+  refused.
+- **A classifier that gives no verdict** files nothing. Its message is matched in full against the texts of
+  Claude Code 2.1.355; any other reason counts as a block.
+
+### Known limits
+
+Policy rules don't recognise every spelling. These end as `judge`: the classifier still sees them in auto mode,
+the master decides them otherwise.
+
+- names built from pieces at run time (`$CMD push`, `git $VERB`, string joins in an interpreter);
+- script files, and text piped or redirected into a shell, other than a plain `echo` or `printf`
+  (`cat a | sh`, `bash <<< '…'`, `base64 -d | sh`);
+- interpreters started through another runner (`uv run python - <<E`), and git aliases (`git -c alias.x=push x`);
+- other ways into a terminal or socket (`socat`, `xdotool`, writing to `/dev/pts`);
+
+The other way round: a command the parser may misread is also read as plain text, comments kept and removed,
+for floor and deny rules. So one that only mentions a floor command there can be floor.
+
+Elsewhere:
+
+- An approval doesn't cover code that a named script loads, `python3 -m` modules, globs, names the shell builds,
+  or programs found through `PATH`. A command naming more than 64 files can't be approved. A named file that
+  changes by itself makes the approval stale.
+- Outside auto mode, an approval of a `judge` item (not floor, not blocked) still matches by the call's text
+  alone.
+- Two parallel identical calls can both be served by one approval, when Claude Code raises a prompt after
+  PreToolUse allowed one.
+- A focused tab counts as looked at also when the user has walked away: no notification. A session attached by
+  hand and only read, without a key or focus change, counts as not looked at.
+- A retired session that still runs has no dashboard card, so no Stop button there.
+- A model without auto mode runs in `default`, where the master decides.
+- If `systemd-run` is missing or fails, the tmux server starts without its own scope (a warning is logged), and
+  restarting the service that started it ends its sessions.
