@@ -2511,11 +2511,46 @@ def _in_time(items, command, notes, cwd, branch):
         yield from ((x, *at) for x in _every_command(command))
 
 
-def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
-    rs = rules(cfg)
+# orch by any name, then its verb: one of the user's own, or one that only the shell knows
+_USER_VERB = re.compile(r"""(?:(?<![\w-])orch(?:agent)?(?:\.(?:master_)?cli)?|\bcli\.py)["']?[\s"',\])]+(?:-\S+\s+)*"""
+                        r"""(?:user-(?:decide|answer)(?![\w-])|[^\s"',]*[$`*?{\[])""")
+
+
+class _ForUserVerb:
+    """A rule's pattern, only where the user's verbs are run."""
+
+    def __init__(self, pattern):
+        self.pattern = pattern
+
+    def search(self, text):
+        direct = re.match(r"""(?:[^\s"'=]*/)?(?=orch(?:agent)?\s)""", text)  # then what follows its verb is only text
+        return self.pattern.search(text) and (_USER_VERB.match(text, direct.end()) if direct else _USER_VERB.search(text))
+
+
+def runs_user_verb(cfg, command, cwd) -> bool:
+    """Does this command run `orch user-decide` or `user-answer`, in any spelling floor:orch-control knows? Also True if
+    that can't be told. For a command that names one of them: a mere mention is False."""
+    rs = [{**r, "pattern": _ForUserVerb(r["pattern"])} for r in rules_from(cfg, TEMPLATE)
+          if r["name"] == "floor:orch-control" and r["tool"].match("Bash") and r["pattern"]
+          and r["check"] != "writes"]  # (that one is about files)
+    # a program that hands it over as a list: subprocess.run(["orch", "user-decide", …])
+    rs.append({**rs[0], "check": None, "programs": True, "pattern": _ForUserVerb(re.compile(
+        r"^(?:[^\s\"'=]*/)?(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua)\s(?:.*\s)?(?:-\w*[ceEr]\b|<<)", re.S))})
+    try:
+        v = _evaluate(cfg, None, "Bash", {"command": command}, cwd, None, rs)
+    except Exception:
+        return True
+    return "\x00" in command or v is not None and (v.category == "floor" or v.rule.startswith("judge:"))
+
+
+def _evaluate(cfg, project, tool, tool_input, cwd, branch, only=None) -> Verdict:
+    """`only`: these rules instead of the policy's, and no delegation."""
+    rs = rules(cfg) if only is None else only
     deleg_cache = {}
 
     def delegs(proj):
+        if only is not None:
+            return []
         if proj not in deleg_cache:
             deleg_cache[proj] = list_delegations(cfg, proj) if proj else []
         return deleg_cache[proj]

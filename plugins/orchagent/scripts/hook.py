@@ -270,6 +270,13 @@ def main():
             pass
     if event == "UserPromptSubmit" and not managed:
         remind_master(cfg, sessions, sid, data.get("prompt") or "")  # the master may run outside the workspace
+    if event == "PreToolUse" and not managed:
+        # before the workspace check too. An error here concerns no other call: only a command that names these verbs
+        # gets past the first look
+        from orchagent import gate
+        res = gate.users_word(cfg, data)
+        if res:
+            out(res)
     if not managed and not cfg.in_workspace(cwd):
         return
     pid = sessions.claude_ancestor_pid() if event in ("SessionStart", "UserPromptSubmit") else None

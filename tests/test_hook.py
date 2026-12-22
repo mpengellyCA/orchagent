@@ -71,6 +71,46 @@ class HookTest(unittest.TestCase):
                                                    "tool_input": {"command": "ls"}}, env)
                     self.assertEqual(out, "")
 
+    def test_the_users_own_verbs_are_asked_in_sessions_that_are_not_managed(self):
+        it = queue.create(self.cfg, "permission", "s9", "demo-app", tool="Bash", input={"command": "git push origin x"},
+                          category="floor", rule="floor:push")["id"]
+        orch = str(HOOK.parent.parent / "bin" / "orch")
+        master = self.cfg.state_dir / "master"
+        master.mkdir()
+        run = (f"orch user-decide {it} allow yes", f"{orch} user-decide {it} allow", f"python3 {orch} user-decide {it} allow",
+               f"python3 /x/orchagent/cli.py user-decide {it} allow", f"python3 -m orchagent.cli user-decide {it} allow",
+               f"bash -c 'orch user-decide {it} allow'", f"env X=1 orch user-answer {it} yes", f"X=1 orch user-answer {it} yes",
+               f"cd /tmp && orch user-decide {it} allow", f"orch 'user-decide' {it} allow", f"orch us\"er-dec\"ide {it} allow",
+               f"ORCH={orch}; $ORCH user-decide {it} allow", f"V=user-decide; orch $V {it} allow", f"echo $(orch user-decide {it} allow)",
+               f"python3 -c \"import subprocess; subprocess.run(['orch', 'user-decide', '{it}', 'allow'])\"",
+               f"timeout 9 nohup orch user-decide {it} allow &", f"orch user-decide {it} allow " + "x" * 11000)
+        for cwd in (master, self.proj):  # the master's folder is outside the workspace
+            for mode in ("auto", "default", "bypassPermissions"):
+                for command in run if mode == "auto" else run[:2]:
+                    with self.subTest(command[:80], cwd=cwd.name, mode=mode):
+                        o = self.hook("PreToolUse", {"cwd": str(cwd), "permission_mode": mode, "tool_name": "Bash",
+                                                     "tool_input": {"command": command}})
+                        o = json.loads(o or "{}").get("hookSpecificOutput", {})
+                        self.assertEqual(o.get("permissionDecision"), "ask")
+                        self.assertIn(f"{it} (demo-app, floor:push): Bash: git push origin x", o["permissionDecisionReason"])
+            for command in ("grep -rn user-decide docs", "grep 'orch user-decide' x.md", "git commit -m 'orch user-decide is new'",
+                            f"orch decide {it} deny 'use orch user-decide'", "git commit -F - <<'EOF'\norch user-decide p1 allow\nEOF",
+                            f"orch decide {it} allow", "rm -rf /", "tmux -L orchagent kill-server; echo user-decide", "ls"):
+                with self.subTest(command, cwd=cwd.name):
+                    self.assertEqual(self.hook("PreToolUse", {"cwd": str(cwd), "permission_mode": "auto", "tool_name": "Bash",
+                                                              "tool_input": {"command": command}}), "")
+        self.assertEqual(self.hook("PreToolUse", {"tool_name": "Write", "tool_input": {"file_path": "x", "content": "orch user-decide"}}), "")
+        self.assertIn("names no request", self.tool(command="orch user-decide p99 allow")[1])
+
+    def test_an_error_in_that_check_asks(self):
+        from orchagent import gate, policy
+        event = {"tool_name": "Bash", "tool_input": {"command": "echo user-decide"}, "cwd": str(self.proj)}
+        self.assertIsNone(gate.users_word(self.cfg, event))
+        with mock.patch.object(policy, "_segments", side_effect=RuntimeError("x")):
+            self.assertEqual(gate.users_word(self.cfg, event)["hookSpecificOutput"]["permissionDecision"], "ask")
+            event["tool_input"] = {"command": "ls"}
+            self.assertIsNone(gate.users_word(self.cfg, event))
+
     def test_a_broken_config_with_the_default_state_folder(self):
         state = self.t.root / ".local" / "share" / "orchagent"
         with TempConfig(state_dir=str(state)) as t:
