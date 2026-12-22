@@ -18,6 +18,7 @@ log = logging.getLogger(__name__)
 BUSY = ("busy", "needs_input")
 QUIET_SECONDS = 60      # "busy" without a hook call for this long may be a turn the user ended with Escape
 TURN_SECONDS = 600      # how long a started process or typed line may take to begin its turn
+STOP_SECONDS = 10       # how long Claude may take to shut down
 INTERRUPT_SECONDS = 5   # how long Escape may take to bring the prompt back
 LOCK_SECONDS = 10
 CLOSE_SECONDS = 7200
@@ -99,6 +100,11 @@ def reopen(cfg, key, with_line: bool) -> bool:
 
 def _reopen(cfg, e, with_line):
     """Under the lock: "" when it was reopened, else why not."""
+    pid = sessions.running_pid(cfg, e["sessionId"])
+    if pid:  # the user resumed it in a terminal of their own, or in another session; or it is still shutting down
+        if with_line:
+            _update(cfg, e["key"], None, lambda x: x.update(status="active"))  # its hooks ignore a stopped session
+        return f"it is running outside orchAgent's tmux (pid {pid}) and gets this at its next prompt or turn end"
     cwd = launcher.resume_cwd(cfg, e)
     if not cwd:  # a blank session would take the mail without knowing what it is about
         return "can't find this session's conversation to resume it (not starting a blank session)"
@@ -167,10 +173,14 @@ def _locked_deliver(cfg, key, interrupt=False, answered=False, flushing=False):
 
 
 def _deliver(cfg, key, interrupt, answered, flushing):
-    e = launcher.find(cfg, key)
-    name, sid = e["tmux"], e["sessionId"]
-    if not mailbox.pending(cfg, sid):
-        return "already delivered"
+    while True:
+        e = launcher.find(cfg, key)
+        name, sid = e["tmux"], e["sessionId"]
+        mailbox.gather(cfg, sessions.lineage(e), sid)  # posted under the old id while /clear or /resume changed it
+        if mailbox.pending(cfg, sid):
+            break
+        if launcher.find(cfg, key)["sessionId"] == sid:  # else a hook has just moved it to a new id
+            return "already delivered"
     active = e.get("status") == "active"
     pending_turn = _turn_pending(cfg, e)
     if not tmuxctl.exists(name):
@@ -250,6 +260,10 @@ def _show_waiting(cfg, e):
 
 # ---------------------------------------------------------------- the watcher's calls
 
+def _has_mail(cfg, e):
+    return any(mailbox.pending(cfg, i) for i in sessions.lineage(e))
+
+
 def _entries(cfg):
     return [e for e in sessions.active_entries(cfg) if e.get("kind") == "tmux"]
 
@@ -258,7 +272,7 @@ def flush(cfg) -> None:
     """Deliver waiting mail where that is possible now."""
     for e in _entries(cfg):
         try:
-            if mailbox.pending(cfg, e["sessionId"]):
+            if _has_mail(cfg, e):
                 _locked_deliver(cfg, e["key"], flushing=True)
             elif e.get("waitingShown"):
                 _show_waiting(cfg, e)
@@ -288,7 +302,8 @@ def close_idle(cfg, now: float) -> list[str]:
         if lock is None:
             continue
         try:
-            if _finished(cfg, e, now) and tmuxctl.exists(e["tmux"]) and not tmuxctl.attached(e["tmux"]):
+            e = launcher.find(cfg, e["key"])  # it may have been stopped, reopened or switched meanwhile
+            if e.get("status") == "active" and _finished(cfg, e, now) and tmuxctl.exists(e["tmux"]) and not tmuxctl.attached(e["tmux"]):
                 tmuxctl.kill(e["tmux"])
                 _update(cfg, e["key"], "closed (done and idle)")
                 closed.append(e["key"])
@@ -302,16 +317,25 @@ def _finished(cfg, e, now):
     reports, seen = live.get("reports"), store.parse_ts(live.get("updatedAt"))
     return bool(live.get("state") == "idle" and reports and reports[-1].get("kind") == "done"
                 # openedAt: just reopened, its hooks may not have run yet
-                and seen and now - max(seen, e.get("openedAt") or 0) >= CLOSE_SECONDS and not mailbox.pending(cfg, e["sessionId"])
+                and seen and now - max(seen, e.get("openedAt") or 0) >= CLOSE_SECONDS and not _has_mail(cfg, e)
                 and not any(i.get("sessionId") in sessions.lineage(e) for i in queue.list(cfg, "open")))
 
 
 def stop(cfg, key) -> None:
-    """End the session's process; the conversation is kept."""
-    # after a delivery in progress, or that could reopen it; marked before the kill, so no flush does either
-    lock = _lock(cfg, key, wait=True)
+    """End the session's process; the conversation is kept. RuntimeError if it is still running afterwards."""
+    lock = _lock(cfg, key, wait=True)  # a delivery in progress could reopen it
     try:
-        tmuxctl.kill(_update(cfg, key, "stopped", lambda x: x.update(status="stopped"))["tmux"])
+        e = launcher.find(cfg, key)
+        process = e.get("process") or {}
+        tmuxctl.kill(e["tmux"])
+        # stopped only once Claude is gone: hooks ignore a stopped session, so its last calls would be ungated. The
+        # tmux session goes first, and tmux timing out looks the same as no session, so the process counts too
+        end = time.monotonic() + STOP_SECONDS
+        while tmuxctl.exists(e["tmux"]) or sessions.is_running(process.get("pid"), process.get("started")):
+            if time.monotonic() >= end:
+                raise RuntimeError(f"couldn't stop {e['name']}: it is still running, and still managed")
+            time.sleep(0.2)
+        _update(cfg, key, "stopped", lambda x: x.update(status="stopped"))
     finally:
         if lock:
             lock.close()

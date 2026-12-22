@@ -567,6 +567,51 @@ class DeliverTest(SessionBase):
         self.assertEqual(self.tmux.actions, [("escape", NAME), ("type", NAME, LINE)])
 
 
+class SwitchedWhilePostingTest(SessionBase):
+    """A /clear or /resume hook gives the session another id between two steps of a delivery."""
+    NEW = "99999999-2222-4333-8444-555555555555"
+
+    def switch(self):
+        sessions.live_update(self.cfg, self.NEW, state="idle")
+        sessions._adopt(self.cfg, KEY, self.NEW, "test")
+
+    def delivered_once(self):
+        self.assertEqual(self.tmux.actions, [("type", NAME, LINE)])
+        self.assertEqual([m["text"] for m in mailbox.pending(self.cfg, self.NEW)], ["hello"])
+        self.assertEqual(self.pending(), [])
+
+    def test_message_posted_under_the_old_id(self):
+        real = mailbox.post
+
+        def post(*a, **k):
+            self.switch()  # after message() read the id
+            return real(*a, **k)
+        with mock.patch.object(mailbox, "post", post):
+            out = launcher.message(self.cfg, KEY, "hello")
+        self.assertIn("the session is reading it", out["delivery"])
+        self.delivered_once()
+
+    def test_switch_while_delivering(self):
+        real, switched = launcher.find, []
+
+        def find(cfg, key):
+            e = real(cfg, key)
+            if self.pending() and not switched:
+                switched.append(1)
+                self.switch()  # after _deliver read the entry; the mail moves along
+            return e
+        with mock.patch.object(launcher, "find", find):
+            out = launcher.message(self.cfg, KEY, "hello")
+        self.assertIn("the session is reading it", out["delivery"])
+        self.delivered_once()
+
+    def test_flush_finds_mail_under_an_old_id(self):
+        self.switch()
+        self.post()
+        tmux_sessions.flush(self.cfg)
+        self.delivered_once()
+
+
 class ReopenTest(SessionBase):
     def setUp(self):
         super().setUp()
@@ -576,7 +621,9 @@ class ReopenTest(SessionBase):
         moved = self.proj / "worktree"
         moved.mkdir()
         self.resume_dir.return_value = str(moved)
-        self.live(state="busy")  # it died in the middle of a turn
+        died = subprocess.Popen(["true"])
+        died.wait()
+        self.live(state="busy", claudePid=died.pid, claudeStarted=1)  # it died in the middle of a turn
         launcher.message(self.cfg, KEY, "hello")
         _, name, cwd, _, _, _ = self.tmux.did("start")[0]
         self.assertEqual((name, cwd), (NAME, str(moved)))
@@ -587,6 +634,46 @@ class ReopenTest(SessionBase):
         e = self.entry()
         self.assertEqual((e["sessionId"], e["cwd"], e["launchCwd"]), (SID, str(moved), str(self.proj)))
         self.assertEqual(self.tmux.did("type"), [])
+
+    def running_elsewhere(self, **state):
+        """The user runs the same conversation in a terminal of their own."""
+        p = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.live(**{"state": "idle", "claudePid": p.pid, "claudeStarted": sessions.process_started(p.pid), **state})
+        return p
+
+    def test_conversation_running_elsewhere_is_not_started_twice(self):
+        for state in ("idle", "busy"):
+            with self.subTest(state):
+                p = self.running_elsewhere(state=state)
+                out = launcher.message(self.cfg, KEY, state)["delivery"]
+                self.assertIn("left in its mailbox", out)
+                self.assertIn(f"running outside orchAgent's tmux (pid {p.pid})", out)
+                tmux_sessions.flush(self.cfg)
+                self.assertFalse(tmux_sessions.reopen(self.cfg, KEY, with_line=False))
+                self.assertEqual(self.tmux.actions, [])
+        self.assertEqual(self.pending(), ["idle", "busy"])
+        p.kill()
+        p.wait()
+        tmux_sessions.flush(self.cfg)  # it is gone now, and the mail still waits
+        self.assertEqual(len(self.tmux.did("start")), 1)
+
+    def test_ended_or_reused_process_does_not_block_reopening(self):
+        for case in ({"state": "ended"}, {"claudeStarted": 1}):
+            with self.subTest(case):
+                self.tmux.alive = False
+                self.tmux.actions.clear()
+                self.running_elsewhere(**case)
+                self.assertTrue(tmux_sessions.reopen(self.cfg, KEY, with_line=False))
+                self.assertEqual(len(self.tmux.did("start")), 1)
+
+    def test_message_to_a_stopped_session_running_elsewhere_reaches_its_hooks(self):
+        self.running_elsewhere()
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["status"] = "stopped"
+        launcher.message(self.cfg, KEY, "hello")
+        self.assertIsNotNone(sessions.managed_entry(self.cfg, SID))  # they ignore a stopped one
 
     def test_gone_without_transcript(self):
         self.resume_dir.return_value = None
@@ -733,6 +820,62 @@ class LifeCycleTest(SessionBase):
         self.addCleanup(held.close)
         self.assertEqual((self.close(), self.tmux.did("kill")), ([], []))
 
+    def test_close_idle_decides_on_the_current_entry(self):
+        self.finished()
+        real = launcher._wake_lock
+
+        def lock(cfg, key):
+            with sessions.registry(cfg) as reg:  # reopened for `orch attach` since close_idle read the registry
+                reg[0]["openedAt"] = self.clock.now
+            return real(cfg, key)
+        with mock.patch.object(launcher, "_wake_lock", lock):
+            self.assertEqual((self.close(), self.tmux.did("kill")), ([], []))
+
+    def test_close_idle_keeps_a_session_with_mail_under_an_old_id(self):
+        self.finished()
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["previousIds"] = ["s-old"]
+        mailbox.post(self.cfg, "s-old", "x")
+        self.assertEqual((self.close(), self.tmux.did("kill")), ([], []))
+
+    def test_stop_marks_it_only_once_it_is_gone(self):
+        real, seen = self.tmux.kill, []
+
+        def kill(name):
+            seen.append(self.entry()["status"])  # its hooks gate it until it is gone
+            real(name)
+        with mock.patch.object(self.tmux, "kill", kill):
+            launcher.stop(self.cfg, KEY)
+        self.assertEqual((seen, self.entry()["status"]), (["active"], "stopped"))
+
+    def test_stop_that_fails_says_so_and_keeps_it_managed(self):
+        def nothing(name):
+            pass
+        with mock.patch.object(self.tmux, "kill", nothing):
+            with self.assertRaisesRegex(RuntimeError, "still running"):
+                launcher.stop(self.cfg, KEY)
+        self.assertEqual(self.entry()["status"], "active")
+
+    def test_stop_waits_for_claude_itself(self):
+        # tmux answers before Claude has shut down; and when tmux times out, "no such session" proves nothing
+        p = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["process"] = {"pid": p.pid, "started": sessions.process_started(p.pid)}
+        with self.assertRaisesRegex(RuntimeError, "still running"):
+            launcher.stop(self.cfg, KEY)
+        self.assertEqual(self.entry()["status"], "active")
+        real = self.clock.sleep
+
+        def sleep(s):
+            real(s)
+            p.kill()
+            p.wait()
+        with mock.patch.object(self.clock, "sleep", sleep):
+            launcher.stop(self.cfg, KEY)
+        self.assertEqual(self.entry()["status"], "stopped")
+
     def test_stop_kills_tmux_session(self):
         with mock.patch.object(launcher, "run", side_effect=AssertionError("ran claude")):
             launcher.stop(self.cfg, KEY)
@@ -813,6 +956,11 @@ class SwitchedConversationTest(SessionBase):
         self.clock.sleep(5)
         tmux_sessions.flush(self.cfg)  # and the session is told about it
         self.assertEqual(self.tmux.actions, [("type", NAME, LINE)])
+
+    def test_hooks_record_which_process_runs_the_conversation(self):
+        self.run_claude(self.step("SessionStart", SID))
+        live, process = sessions.live_get(self.cfg, SID), self.entry()["process"]
+        self.assertEqual({"pid": live["claudePid"], "started": live["claudeStarted"]}, process)
 
     def test_any_first_hook_call_is_enough(self):
         self.assertIn("permissionDecision", self.run_claude(self.push(self.NEW))[0])

@@ -124,9 +124,10 @@ def main():
     _state["background"] = bool(managed) and managed.get("kind") == "background"
     if not managed and not cfg.in_workspace(cwd):
         return
+    pid = sessions.claude_ancestor_pid() if event in ("SessionStart", "UserPromptSubmit") else None
     base = {"cwd": cwd, "transcript": data.get("transcript_path"), "managed": bool(managed),
             "managedName": (managed or {}).get("name"), "pid": os.getppid(),
-            "claudePid": sessions.claude_ancestor_pid() if event in ("SessionStart", "UserPromptSubmit") else None,
+            "claudePid": pid, "claudeStarted": sessions.process_started(pid) if pid else None,
             "permissionMode": data.get("permission_mode")}
 
     if event == "SessionStart":

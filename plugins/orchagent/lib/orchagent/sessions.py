@@ -185,6 +185,19 @@ def process_started(pid):
         return None
 
 
+def is_running(pid, started) -> bool:
+    """Is this still the process that had `pid` and started then?"""
+    return bool(pid and started) and process_started(pid) == started
+
+
+def running_pid(cfg, session_id):
+    """The pid of the Claude process a conversation is open in, wherever that is, as its hooks reported it; None
+    when it has ended or died."""
+    d = live_get(cfg, session_id)
+    running = d.get("state") != "ended" and is_running(d.get("claudePid"), d.get("claudeStarted"))
+    return d["claudePid"] if running else None
+
+
 def _new_since(cfg, session_id, t):
     """Did this session start after time t? Only such a session can be the one just launched or woken: the
     master that ran `orch launch` in the same folder, or another session working there, is older."""
