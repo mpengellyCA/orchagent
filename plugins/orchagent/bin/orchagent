@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""orchagent: start the orchAgent master from any folder; other arguments are `orch`'s. Run `orchagent --help`."""
+import sys
+from pathlib import Path
+
+# through ~/.local/bin and <state_dir>/current, to the version of the plugin this file belongs to
+ROOT = Path(__file__).resolve().parent.parent
+if not (ROOT / "lib" / "orchagent" / "master_cli.py").is_file():
+    sys.exit(f"orchagent: the plugin at {ROOT} is gone or incomplete. In Claude Code, install orchAgent again "
+             "and run /orchagent:setup.")
+sys.path.insert(0, str(ROOT / "lib"))
+from orchagent import master_cli  # noqa: E402
+
+sys.exit(master_cli.main())

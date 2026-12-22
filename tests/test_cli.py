@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import TempConfig
 from orchagent import cli, config, mailbox, policy, queue, sessions, store
@@ -202,7 +203,8 @@ class CliTest(unittest.TestCase):
         self.assertIn("orchAgent isn't set up on this machine: run `orch setup`", err)
 
     def test_setup_writes_config_and_policy(self):
-        with tempfile.TemporaryDirectory() as d:
+        # a temp HOME: setup installs the `orchagent` command under it
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"HOME": d}):
             os.environ["ORCH_CONFIG"] = str(Path(d) / "cfg" / "config.toml")
             code, out, _ = run_cli("setup", "--user-name", "bob", "--workspace", str(Path(d) / "ws"),
                                    "--state-dir", str(Path(d) / "state"), sid=None)

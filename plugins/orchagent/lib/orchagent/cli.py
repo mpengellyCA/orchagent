@@ -501,6 +501,7 @@ def cmd_setup(a):
             vals.update({k: v for k, v in (raw.get("terminal") or {}).items() if k in config.TERMINAL})
         except Exception:
             pass
+    old_state = config._p(vals["state_dir"]) if vals.get("state_dir") else None
     if a.user_name:
         vals["user_name"] = a.user_name
     if a.workspace:
@@ -531,6 +532,9 @@ def cmd_setup(a):
     if cfg.trust_roots:
         print(f"  trust roots: {', '.join(map(str, cfg.trust_roots))} (background sessions launched in a folder "
               "under these are marked trusted in Claude Code)")
+    if not a.no_command:
+        from . import master_cli
+        print(master_cli.install_command(cfg, old_state))
     if policy.is_legacy_copy(pol):
         print(f"  note: {pol} is an edited copy of an older template, so it is still the whole policy and new\n"
               f"  shipped rules don't apply. To get them, keep only your changes in it (see\n"
@@ -620,6 +624,7 @@ def parser():
     s.add_argument("--state-dir")
     s.add_argument("--policy-dir")
     s.add_argument("--port", type=int)
+    s.add_argument("--no-command", action="store_true", help="don't install the `orchagent` command in ~/.local/bin")
     return p
 
 
