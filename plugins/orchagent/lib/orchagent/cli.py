@@ -503,7 +503,9 @@ def cmd_setup(a):
             vals.update({k: v for k, v in (raw.get("gate") or {}).items() if k in config.GATE})
             vals.update({k: v for k, v in (raw.get("notify") or {}).items() if k in config.NOTIFY})
             vals.update({k: v for k, v in (raw.get("terminal") or {}).items() if k in config.TERMINAL})
-            vals.update({k: v for k, v in (raw.get("sessions") or {}).items() if k in config.SESSIONS})
+            vals["permission"], warning = config.session_permission(raw)
+            if warning:
+                print(f"orch: {warning}", file=sys.stderr)
         except Exception:
             pass
     old_state = config._p(vals["state_dir"]) if vals.get("state_dir") else None
@@ -661,6 +663,9 @@ def main(argv=None):
         except config.NotConfigured:
             print(NOT_SET_UP, file=sys.stderr)
             return 2
+        if a.cmd not in ("_exec", "attach", "request"):  # those have a screen of their own
+            for warning in cfg.warnings:
+                print(f"orch: {warning}", file=sys.stderr)
         return COMMANDS[a.cmd](cfg, a) or 0
     except CliError as e:
         print(str(e), file=sys.stderr)

@@ -30,7 +30,8 @@ Run tools as usual; orchAgent routes what needs a decision to the master or the 
 - **A normal prompt**: the user is answering in person.
 - **Blocked by auto mode's classifier**: orchAgent has sent the call to the user. Don't work around it; carry on with
   other work. When `[orchAgent] p42 approved (once): retry it` arrives, retry the same call, even if Claude Code's
-  message says that approval can't lift the block: orchAgent lets that one call through.
+  message says that approval can't lift the block: orchAgent lets that one call through. Before that, a retry
+  is refused.
 
 Sessions that orchAgent starts run in Claude Code's auto mode, where its classifier judges ordinary calls. In another
 mode (`acceptEdits`, `default`), commands go to the master.

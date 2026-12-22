@@ -75,7 +75,10 @@ def _usage(arg):
 
 def _config():
     try:
-        return config.load()
+        cfg = config.load()
+        for warning in cfg.warnings:
+            print(f"orchagent: {warning}", file=sys.stderr)
+        return cfg
     except config.NotConfigured as e:
         print(NOT_SET_UP + (f" ({e})" if config.default_path().exists() else ""), file=sys.stderr)
         return None

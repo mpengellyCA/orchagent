@@ -44,6 +44,7 @@ class Config:
     open_tabs: str = "auto"  # "off": never open Kitty tabs
     remote_control: bool = False
     session_permission: str = "auto"  # the permission mode of the sessions orchAgent starts
+    warnings: list = field(default_factory=list)  # settings that were not valid, and what is used instead
     path: Path | None = None
 
     def in_workspace(self, cwd: str) -> bool:
@@ -107,6 +108,16 @@ def _int(v, name):
     return v
 
 
+def session_permission(raw):
+    """([sessions] permission, a warning or None). A bad value doesn't make the config invalid: without a config the hooks
+    don't check anything."""
+    table = raw.get("sessions", {})
+    v = table.get("permission", "auto") if isinstance(table, dict) else table
+    if v in ("auto", "acceptEdits") and isinstance(table, dict):
+        return v, None
+    return "auto", f'config: sessions.permission must be "auto" or "acceptEdits", not {v!r}; "auto" is used'
+
+
 def load(path: Path | None = None) -> Config:
     path = Path(path) if path else default_path()
     try:
@@ -122,9 +133,7 @@ def load(path: Path | None = None) -> Config:
         open_tabs = terminal.get("open_tabs", "auto")
         if open_tabs not in ("auto", "off"):
             raise NotConfigured('config: terminal.open_tabs must be "auto" or "off"')
-        permission = (raw.get("sessions") or {}).get("permission", "auto")
-        if permission not in ("auto", "acceptEdits"):
-            raise NotConfigured('config: sessions.permission must be "auto" or "acceptEdits"')
+        permission, warning = session_permission(raw)
         state = _p(raw.get("state_dir") or "~/.local/share/orchagent")
         hold = _int(gate.get("hold_seconds", 45), "gate.hold_seconds")
         roots = raw.get("workspace_roots", [])
@@ -154,6 +163,7 @@ def load(path: Path | None = None) -> Config:
             open_tabs=open_tabs,
             remote_control=bool(raw.get("remote_control", False)),
             session_permission=permission,
+            warnings=[warning] if warning else [],
             path=path,
         )
     except NotConfigured:

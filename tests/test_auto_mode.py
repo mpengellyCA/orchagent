@@ -158,7 +158,7 @@ class BlockedTest(AutoBase):
         self.assertEqual(code, 1)
         self.assertIn("only the user can approve it", err)
         self.assertEqual(self.items()[0]["status"], "escalated")
-        self.assertIsNone(self.pre())
+        self.assertEqual(self.verdict(self.pre())[0], "deny")
 
     def test_the_master_may_deny_with_advice(self):
         self.block()
@@ -172,12 +172,46 @@ class BlockedTest(AutoBase):
         why = self.items()[0]["escalation"]["why"]
         self.assertTrue("looks fine to me" in why and REASON in why, why)
 
+    def test_a_retry_while_it_is_open_is_not_a_new_try(self):
+        self.block()
+        for change in ({}, {"tool_input": {"command": JUDGE, "run_in_background": True}}):
+            d, why = self.verdict(self.pre(self.event(**change)))
+            self.assertEqual(d, "deny")
+            self.assertTrue("p1" in why and "alice's approval" in why, why)
+        with mock.patch.object(gate, "_branch", return_value=None):  # also when the branch isn't found
+            self.assertEqual(self.verdict(self.pre())[0], "deny")
+        self.assertEqual(len(self.items()), 1)
+
+    def test_after_a_denial_the_user_is_asked_again(self):
+        for by, mode in (("user", "auto"), ("master", "auto"), ("user", "acceptEdits")):
+            with self.subTest(by=by, mode=mode):
+                ev = self.event(f"touch {by}{mode}")
+                self.block(ev)
+                self.decide("deny", by=by, reason="use make")
+                n = len(self.items())
+                ev["permission_mode"] = mode
+                self.assertIn("use make", self.verdict(self.pre(ev))[1])
+                self.assertEqual(self.verdict(self.pre(ev))[0], "deny")
+                self.assertEqual(self.verdict(self.pre(ev))[0], "deny")
+                self.assertEqual(self.categories()[n:], [("auto", "escalated")])
+                self.assertIn("use make", self.items()[-1]["escalation"]["why"])
+                self.decide(by="user")
+                self.assertEqual(self.verdict(self.pre(ev))[0], "allow")
+
+    def test_a_denied_call_that_policy_allows_in_another_mode(self):
+        self.block(self.event(ALLOW))
+        self.decide("deny", by="user")
+        for _ in range(3):
+            self.assertEqual(self.verdict(self.pre(self.event(ALLOW, mode="acceptEdits")))[0], "deny")
+        self.assertEqual(self.categories(), [("auto", "decided"), ("auto", "escalated")])
+
     def test_a_delegation_does_not_cover_it(self):
         policy.add_delegation(self.cfg, "demo-app", "push yourself", allow_floor=["push"])
-        self.assertIsNone(self.pre(self.event(FLOOR)))  # not a floor call here: the classifier's
         self.block(self.event(FLOOR))
         with self.assertRaisesRegex(ValueError, "only the user"):
             self.decide()
+        self.assertIn("p1", self.verdict(self.pre(self.event(FLOOR)))[1])
+        self.assertEqual(len(self.items()), 1)
 
     def test_clear_between_block_and_approval(self):
         self.block()
@@ -229,6 +263,109 @@ class BlockedTest(AutoBase):
         self.decide(by="user")
         self.assertEqual(self.verdict(json.loads(self.hook("PreToolUse", ev)))[0], "allow")
         self.assertEqual(self.hook("PreToolUse", ev), "")
+
+
+class DelegationTest(AutoBase):
+    """The user lets the master decide what would be a floor call: then it does in auto mode too."""
+
+    def setUp(self):
+        super().setUp()
+        self.d = policy.add_delegation(self.cfg, "demo-app", "push yourself", allow_floor=["push"])
+        self.push = self.event(FLOOR)
+
+    def queued(self):
+        self.assertEqual(self.verdict(self.pre(self.push))[0], "deny")
+        item = self.items()[-1]
+        self.assertEqual((item["category"], item["status"], item["rule"]), ("judge", "pending", "delegated:d1"))
+        return item["id"]
+
+    def test_queued_then_approved_once(self):
+        p = self.queued()
+        self.assertEqual(self.queued(), p)
+        self.decide()
+        self.assertEqual(self.verdict(self.pre(self.push))[0], "allow")
+        self.assertNotEqual(self.queued(), p)
+
+    def test_the_user_at_the_session_changes_nothing(self):
+        sessions.live_update(self.cfg, "s1", lastPromptAt=store.now(), turnBy="human")
+        self.queued()
+
+    def test_only_the_same_call(self):
+        self.queued()
+        self.decide()
+        sub = self.repo / "sub"
+        sub.mkdir()
+        self.assertEqual(self.verdict(self.pre({**self.push, "cwd": str(sub)}))[0], "deny")
+        self.assertFalse(self.items()[0].get("consumed"))
+
+    def test_denied(self):
+        self.queued()
+        self.decide("deny", reason="tests first")
+        self.assertIn("tests first", self.verdict(self.pre(self.push))[1])
+        self.queued()
+
+    def test_revoked_before_the_retry(self):
+        self.queued()
+        self.decide()
+        policy.revoke_delegation(self.cfg, "d1")
+        self.assertEqual(self.verdict(self.pre(self.push))[0], "deny")
+        self.assertEqual(self.categories()[-1], ("floor", "escalated"))
+        with self.assertRaisesRegex(ValueError, "only the user"):
+            self.decide()
+        policy.add_delegation(self.cfg, "demo-app", "push again", allow_floor=["push"])
+        self.assertEqual(self.verdict(self.pre(self.push))[0], "deny")  # given under another permission
+        self.assertFalse(self.items()[0].get("consumed"))
+
+    def test_the_offline_judge_is_not_asked(self):
+        self.offline()
+        calls = []
+        self.pre(self.push, judge=judge_says("allow", calls))
+        self.assertEqual((calls, self.items()[0].get("decision")), ([], None))
+
+    def test_an_ordinary_approval_does_not_serve(self):
+        queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": FLOOR}, cwd=str(self.repo),
+                     branch="feat", category="judge", rule="judge")
+        self.decide()
+        self.queued()
+
+    def test_out_of_scope(self):
+        self.assertIsNone(self.pre(self.event(f"{FLOOR} && {JUDGE}")))  # part of it is no floor call: the classifier's
+        self.assertEqual(self.verdict(self.pre(self.event("sudo ls")))[0], "deny")
+        self.assertEqual(self.categories(), [("floor", "escalated")])
+        self.assertIsNone(self.pre())
+        self.assertIsNone(self.pre(self.event(ALLOW)))
+
+    def test_through_the_hook(self):
+        if self.kind != "tmux":
+            self.assertEqual(self.verdict(json.loads(BlockedTest.hook(self, "PreToolUse", self.push)))[0], "deny")
+            self.decide()
+            self.assertEqual(self.verdict(json.loads(BlockedTest.hook(self, "PreToolUse", self.push)))[0], "allow")
+
+
+class DelegationTmuxTest(DelegationTest):
+    def test_decided_during_the_hold(self):
+        self.assertEqual(self.verdict(self.pre(self.push, self.deciding()))[0], "allow")
+        self.assertEqual(self.notices, [])
+
+    def test_revoked_during_the_hold(self):
+        def both(n):
+            if n == 2:
+                policy.revoke_delegation(self.cfg, "d1")
+                self.decide()
+        self.assertEqual(self.verdict(self.pre(self.push, FakeTime(both)))[0], "deny")
+        self.assertFalse(self.items()[0].get("consumed"))
+
+
+class DelegationJoinedTest(DelegationTest):
+    kind = "joined"
+
+    def test_master_offline_asks_in_the_session(self):
+        self.offline()
+        self.assertEqual(self.verdict(self.pre(self.push))[0], "ask")
+
+
+class DelegationBackgroundTest(DelegationTest):
+    kind = "background"
 
 
 class OtherModeTest(AutoBase):
@@ -741,10 +878,26 @@ class SettingsTest(unittest.TestCase):
             p = config.write_default(t.root / "c.toml", permission="acceptEdits")
             self.assertEqual(config.load(p).session_permission, "acceptEdits")
             self.assertIn("[sessions]\npermission", p.read_text())
-            for bad in ('"plan"', '"bypassPermissions"', "1", '""'):
-                p.write_text(f"[sessions]\npermission = {bad}\n")
-                with self.subTest(bad=bad), self.assertRaisesRegex(config.NotConfigured, "sessions.permission"):
-                    config.load(p)
+            for bad in ('[sessions]\npermission = "plan"', '[sessions]\npermission = "bypassPermissions"',
+                        "[sessions]\npermission = 1", "[sessions]\npermission = []", 'sessions = "auto"'):
+                p.write_text(f"{bad}\n")
+                with self.subTest(bad=bad):
+                    cfg = config.load(p)  # an unreadable config would switch the gate off
+                    self.assertEqual(cfg.session_permission, "auto")
+                    self.assertIn("sessions.permission", cfg.warnings[0])
+            self.assertEqual(t.cfg.warnings, [])
+
+    def test_a_config_warning_is_shown(self):
+        with TempConfig() as t:
+            t.path.write_text(t.path.read_text().replace('permission = "auto"', 'permission = "atuo"'))
+            for cmd in (("snapshot",), ("pending",), ("status", "x")):
+                with self.subTest(cmd):
+                    code, out, err = run_cli(*cmd, sid="s1")
+                    self.assertEqual(code, 0)
+                    self.assertIn("sessions.permission", err)
+                    self.assertNotIn("sessions.permission", out)
+            self.assertIn("sessions.permission", run_cli("setup", "--no-command", sid=None)[2])
+            self.assertEqual(config.load(t.path).warnings, [])  # setup put it right
 
     def test_setup_keeps_it(self):
         with TempConfig() as t:

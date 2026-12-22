@@ -6,6 +6,7 @@ Code raises its prompt. Both return the full hook output object, or None for "pr
 
 In Claude Code's auto mode, its classifier judges what the floor, deny and changed-code rules leave: pre_tool_use prints
 nothing for it, permission_denied() takes what was blocked to the user, and only their approval lets the retry past.
+What a delegation lifts from the floor is the master's to decide there.
 """
 import functools
 import os
@@ -200,6 +201,47 @@ def _held_for_user(cfg, sid, entry, fp):
     """The open item of a call that auto mode stopped. While there is one, only the user's approval carries the call on,
     whatever mode the session is in now. By fingerprint: a small change to the call is no way around it."""
     return queue.find_open(cfg, sid, fp, sessions.lineage(entry), "auto")
+
+
+def _stopped_before(cfg, event, ctx, fp):
+    """PreToolUse output for a call that auto mode stopped earlier and that is still the user's, in any mode: its item is
+    open, or was denied. Else None. Otherwise a session could try until the classifier lets it through."""
+    sid, entry, cwd, tool, inp, project = ctx
+    item = _held_for_user(cfg, sid, entry, fp)
+    if not item:
+        last = queue.newest(cfg, sid, fp, sessions.lineage(entry), "auto")
+        if not last or last.get("status") != "decided" or not _denied(last):
+            return None
+        hit = _claim_early(cfg, event, sid, entry, fp, accept=_denied)
+        if hit:
+            return _ptu_decision(hit)  # first it hears why
+        reason = (last.get("decision") or {}).get("reason") or "no reason given"
+        item = _file_stopped(cfg, ctx, fp, f"it tries again what was denied as {last['id']}: {reason}")
+        if not item:  # decided this moment
+            return _ptu_out("deny", NOT_DECIDED.format(id=last["id"]))
+    return _ptu_out("deny", queued_message(item, cfg))
+
+
+def _file_stopped(cfg, ctx, fp, why):
+    """The open item for a call that auto mode stopped, a new one if there is none. None when a decision waits for the
+    call: the retry uses that."""
+    sid, entry, cwd, tool, inp, project = ctx
+    lineage = sessions.lineage(entry) - {sid}
+    branch, same = _branch(cwd), _same_call(tool, inp, cwd)
+    with store.locked(cfg.state_dir / "locks" / "auto-blocked", None, write=False):  # parallel calls
+        item = queue.find_open(cfg, sid, fp, lineage, "auto", same)
+        if item or queue.find_decision(cfg, sid, fp, lineage, _past_classifier(same)):
+            return item
+        item = queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch,
+                            fingerprint=fp, category="auto", rule="auto:blocked")
+        return queue.escalate(cfg, item["id"], why)
+
+
+def _delegated(v):
+    """The delegations without which this call would be the floor's, as a rule for its item; None when there are none, or
+    when another part of the call isn't allowed either (no delegation covers that part)."""
+    ids = sorted({r for r in (v.rule, *v.allows) if r.startswith("delegated:")}) if v.category == "allow" else []
+    return " ".join(ids) or None
 
 
 def is_interactive(entry):
@@ -438,6 +480,7 @@ def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, starte
         if tmux:
             # not what the master passed on to the user, and not a second time (see _ask_judge)
             if left >= 8 and cur.get("rule") != review.RULE and cur.get("category") != "auto" and \
+                    not str(cur.get("rule")).startswith("delegated:") and \
                     cur.get("status") == "pending" and not cur.get("judged"):
                 cur = _ask_judge(cfg, cur, judge, min(40, left - 5))
             return after_judge(cur)
@@ -543,11 +586,13 @@ def pre_tool_use(cfg, event, *, clock=time.monotonic, sleep=time.sleep, judge=ju
     fp = queue.fingerprint(tool, inp)
     if not res and _auto(event):
         hit = _claim_early(cfg, event, sid, entry, fp, accept=_past_classifier(_same_call(tool, inp, cwd)))
-        res = _ptu_decision(hit) if hit else None
+        res = _ptu_decision(hit) if hit else _stopped_before(cfg, event, ctx, fp)
+        lifted = _delegated(v)
+        if not res and lifted:
+            res = _decide_early(cfg, event, ctx, policy.Verdict("judge", lifted), clock, sleep, judge, on_hold, started,
+                                lifted)
     elif not res:
-        # blocked in auto mode, and the mode changed since: it stays the user's, whatever this mode would do
-        item = _held_for_user(cfg, sid, entry, fp)
-        res = _ptu_out("deny", queued_message(item, cfg)) if item else None
+        res = _stopped_before(cfg, event, ctx, fp)
     if not res and v.category == "judge" and _in_tmux(entry) and event.get("permission_mode") in EARLY_MODES and \
             (tool in EARLY_TOOLS or tool.startswith("mcp__")):
         res = _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started)
@@ -565,22 +610,33 @@ def _claim_early(cfg, event, sid, entry, fp, accept=None):
     return hit
 
 
-def _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started):
-    """A `judge` call that passed the checks: use its decision, or queue it and hold."""
+def _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started, lifted=None):
+    """A `judge` call that passed the checks: use its decision, or queue it and hold. `lifted`: in auto mode, the
+    delegations (see _delegated) that make it the master's instead of the user's. Then nothing is left to the classifier,
+    which knows of no delegation, and an approval needs the same delegations and the very same call."""
     sid, entry, cwd, tool, inp, project = ctx
     fp, same = queue.fingerprint(tool, inp), _same_call(tool, inp, cwd)
 
+    def fits(h):
+        if _denied(h):
+            return True
+        if lifted:
+            return h.get("category") == "judge" and h.get("rule") == lifted and same(h) and \
+                h["decision"].get("by") in ("master", "user")
+        return same(h) or h.get("category") not in queue.USER_ONLY
+
     def use():
-        hit = _claim_early(cfg, event, sid, entry, fp, accept=lambda h: _denied(h) or same(h)
-                           or h.get("category") not in queue.USER_ONLY)
+        hit = _claim_early(cfg, event, sid, entry, fp, accept=fits)
         return _ptu_decision(hit) if hit else None
 
     def settle(cur):
         # the wait was long enough for the branch, a link or the code to change: an approval of this call doesn't
         # cover what the checks would stop now
-        res = _checked(cfg, event, ctx)[1]
+        now, res = _checked(cfg, event, ctx)
         if res:
             return res, False
+        if lifted and _delegated(now) != lifted:
+            return _ptu_out("deny", NOT_DECIDED.format(id=cur["id"])), False
         held = _held_for_user(cfg, sid, entry, fp)  # a parallel call was blocked meanwhile
         if held:
             return _ptu_out("deny", queued_message(held, cfg)), False
@@ -590,11 +646,19 @@ def _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started):
     res = use()
     if res:
         return res
-    if _user_present(cfg, sid):
+    if _user_present(cfg, sid) and not lifted:
         return None  # the normal prompt, if Claude Code's own rules call for one
-    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), v.category) or \
+    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), v.category,
+                           (lambda i: i.get("rule") == lifted and same(i)) if lifted else None) or \
         queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=_branch(cwd),
                      fingerprint=fp, category=v.category, rule=v.rule)
+    if lifted and not _in_tmux(entry):  # not held, as a floor call isn't
+        if sessions.master_alive(cfg):
+            return _ptu_out("deny", queued_message(item, cfg))
+        if is_interactive(entry):
+            queue.mark_prompted(cfg, item["id"], "master offline: asked in the session")
+            return _ptu_out("ask", f"orchAgent: {lifted} lets the master approve this, and it is offline")
+        return _ptu_out("deny", QUEUED_OFFLINE.format(user=cfg.user_name, id=item["id"], rule=v.rule))
     if on_hold:
         on_hold()
     return _hold(cfg, item, entry, clock, sleep, judge, None, started, settle)
@@ -681,17 +745,8 @@ def permission_denied(cfg, event):
     ctx = _context(cfg, event)
     if not ctx:
         return
-    sid, entry, cwd, tool, inp, project = ctx
-    fp, lineage = queue.fingerprint(tool, inp), sessions.lineage(entry) - {sid}
-    branch, same = _branch(cwd), _same_call(tool, inp, cwd)
-    with store.locked(cfg.state_dir / "locks" / "auto-blocked", None, write=False):  # parallel calls
-        if queue.find_open(cfg, sid, fp, lineage, "auto", same) or \
-                queue.find_decision(cfg, sid, fp, lineage, _past_classifier(same)):
-            return  # with the user, or decided while the classifier was at it: the retry uses that
-        item = queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch,
-                            fingerprint=fp, category="auto", rule="auto:blocked")
-        reason = store.cut(str(event.get("reason") or "no reason given"), 500)
-        queue.escalate(cfg, item["id"], f"auto mode blocked it: {reason}")
+    reason = store.cut(str(event.get("reason") or "no reason given"), 500)
+    _file_stopped(cfg, ctx, queue.fingerprint(ctx[3], ctx[4]), f"auto mode blocked it: {reason}")
 
 
 def ran(cfg, event):
