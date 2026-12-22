@@ -86,19 +86,24 @@ def _git_root(folder):
 
 
 def _main_checkout(root):
-    """The main checkout of a git worktree, `root` itself for any other repository. Both have to point at each other: a
-    `.git` file alone could name any repository. A bare repository's worktree has no main checkout."""
+    """The main checkout of a git worktree, `root` itself for any other repository. What the folder says of itself proves
+    nothing: the main repository has to hold the worktree's entry, and the entry has to name this folder. A bare
+    repository's worktree has no main checkout."""
     dot_git = root / ".git"
     try:
-        if not dot_git.is_file():
+        if dot_git.is_symlink() or not dot_git.is_file():
             return root
-        git_dir = root / dot_git.read_text().removeprefix("gitdir:").strip()
-        if os.path.realpath(git_dir / (git_dir / "gitdir").read_text().strip()) != os.path.realpath(dot_git):
+        prefix, _, path = dot_git.read_text().partition(":")
+        if prefix != "gitdir" or not path.strip():
             return root
-        common = Path(os.path.realpath(git_dir / (git_dir / "commondir").read_text().strip()))
-    except (OSError, ValueError):  # a submodule has no `commondir`
+        entry = Path(os.path.realpath(root / path.strip()))
+        # a submodule has no `commondir`
+        common = Path(os.path.realpath(entry / (entry / "commondir").read_text().strip()))
+        names = os.path.realpath(entry / (entry / "gitdir").read_text().strip())
+    except (OSError, ValueError):
         return root
-    return common.parent if common.name == ".git" else root
+    vouched = common.name == ".git" and entry.parent == common / "worktrees" and names == str(dot_git)
+    return common.parent if vouched else root
 
 
 def trust_folder(directory) -> Path:

@@ -168,6 +168,54 @@ class TrustRuleTest(unittest.TestCase):
         (fake / ".git").write_bytes(b"\xff\x00")
         self.assertFalse(launcher.is_trusted(fake))
 
+    def test_only_the_main_repository_vouches_for_a_worktree(self):
+        app = self.repo(self.dev / "app")
+        git("-C", app, "worktree", "add", "-q", self.dev / "wt", "-b", "wt")
+        self.trust(app)
+        real = (self.dev / "wt" / ".git").read_text()
+
+        def fake(name, git_dir, text=None):
+            folder = self.folder(self.dev / name)
+            (folder / ".git").write_text(text or f"gitdir: {git_dir}\n")
+            if git_dir:
+                self.folder(git_dir)
+                (git_dir / "commondir").write_text(f"{app / '.git'}\n")
+                (git_dir / "gitdir").write_text(f"{folder / '.git'}\n")
+                (git_dir / "HEAD").write_text("ref: refs/heads/main\n")
+            return folder
+        folders = [fake("own-git-dir", self.dev / "made-up"),
+                   fake("own-worktrees", self.dev / "other" / "worktrees" / "x"),
+                   fake("no-prefix", self.dev / "made-up-2", str(self.dev / "made-up-2"))]
+        bare = fake("no-prefix-for-a-real-one", None, "x")
+        entry = app / ".git" / "worktrees" / "wt"
+        (bare / ".git").write_text(str(entry))
+        folders.append(bare)
+        linked = self.folder(self.dev / "linked")
+        (linked / ".git").symlink_to(self.dev / "wt" / ".git")
+        folders.append(linked)
+        for folder in folders:
+            with self.subTest(folder.name):
+                self.assertFalse(launcher.is_trusted(folder))
+                self.assertEqual(launcher.trust_folder(folder), folder)
+        self.assertTrue(launcher.is_trusted(self.dev / "wt"))
+        for name in ("gitdir", "commondir"):
+            good = (entry / name).read_bytes()
+            for odd in (b"", b"\xff\x00", b"a\x00b", None):
+                with self.subTest(name, odd=odd):
+                    (entry / name).unlink(missing_ok=True)
+                    if odd is None:
+                        (entry / name).mkdir()
+                    else:
+                        (entry / name).write_bytes(odd)
+                    self.assertFalse(launcher.is_trusted(self.dev / "wt"))
+            (entry / name).rmdir()
+            (entry / name).write_bytes(good)
+        self.assertEqual((self.dev / "wt" / ".git").read_text(), real)
+        self.assertTrue(launcher.is_trusted(self.dev / "wt"))
+        (self.dev / "wt" / ".git").chmod(0)
+        if os.geteuid():
+            self.assertFalse(launcher.is_trusted(self.dev / "wt"))
+
     def test_a_worktree_of_a_bare_repository(self):
         app = self.repo(self.dev / "app")
         git("clone", "-q", "--bare", app, self.dev / "bare.git")
