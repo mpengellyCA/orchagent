@@ -6,7 +6,6 @@
 #   disabled = true
 # removes the shipped rule(s) of that name (add `tool = "..."` to remove only that tool's rule).
 #
-# A heredoc an interpreter reads is also matched whole, against the rules with `programs = true` only.
 # Every rule has a name ("<category>:<what>"), a category, a tool regex and a pattern regex (or a check).
 #   category  deny   never allowed
 #             floor  always goes to the user (unless a delegation lifts it for one project)
@@ -35,6 +34,10 @@
 # when_branch_default = false  only when it is not
 # check = "delete_outside"     built-in check: rm with a target outside the session's repo
 # check = "sed_read_only"      built-in check: sed that can't write a file or run a command
+# check = "tmux_server"        built-in check: TMUX or TMUX_TMPDIR set for tmux, or exported
+# check = "find_runs"          built-in check: find -exec of anything but a plain text reader
+#                              (a rule with a check and a pattern needs both)
+# programs = true              also matched against a whole heredoc that an interpreter reads (other rules aren't)
 # local_only = true            allow only when git works in the session's repo (not -C elsewhere, no outside worktree)
 
 # ---- deny ----
@@ -123,53 +126,47 @@ tool = "Bash"
 # everything but what a managed session itself needs (status … ask, whoami, join, pending, snapshot): leave,
 # launch, send, watch, retire, decide … are the master's or the user's. Also orch run as a script and
 # anything that talks to the dashboard's port
-pattern = '''^orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b)[\w-]|^python[\d.]*\s+(?:-\S+\s+)*\S*(?:bin/orch|orchagent/cli\.py)\b|^python[\d.]*\s+(?:-\S+\s+)*-m\s+orchagent\b|\b(?:curl|wget|https?|xh|nc|ncat|socat)\b.*:{port}\b|\b(?:nc|ncat|socat|telnet)\b.*\b{port}\b'''
+pattern = '''^(?:[^\s"'=]*/)?orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b)[\w-]|^python[\d.]*\s+(?:-\S+\s+)*\S*(?:bin/orch|orchagent/cli\.py)\b|^python[\d.]*\s+(?:-\S+\s+)*-m\s+orchagent\b|\b(?:curl|wget|https?|xh|nc|ncat|socat)\b.*:{port}\b|\b(?:nc|ncat|socat|telnet)\b.*\b{port}\b'''
 
 [[rule]]
 name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
-# A session that can type into orchAgent's tmux server or drive Kitty could answer its own request. The
-# patterns below also allow for a kept assignment and a path (`HOME=x /usr/bin/tmux`).
+# A session that can type into orchAgent's tmux server or drive Kitty could answer its own request.
 # tmux: -S (any socket), or any -L that isn't plainly some other name (a variable or glob could be ours)
-pattern = '''^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?tmux\s+(?:(?:-[2CDhlNuUvV]+|-[2CDhlNuUvV]*[cfT]\s*(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])+|-[2CDhlNuUvV]*L\s*(?!["']?orchagent["']?(?:[\s<>)]|$))(?:[A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+')(?=[\s<>)]|$))\s+)*-[2CDhlNuUvV]*(?:S|L(?!\s*(?!["']?orchagent["']?(?:[\s<>)]|$))(?:[A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+')(?=[\s<>)]|$)))'''
+pattern = '''^(?:[^\s"'=]*/)?tmux\s+(?:(?:-[2CDhlNuUvV]+|-[2CDhlNuUvV]*[cfT]\s*(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])+|-[2CDhlNuUvV]*L\s*(?!["']?orchagent["']?(?:[\s<>)]|$))(?:[A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+')(?=[\s<>)]|$))\s+)*-[2CDhlNuUvV]*(?:S|L(?!\s*(?!["']?orchagent["']?(?:[\s<>)]|$))(?:[A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+')(?=[\s<>)]|$)))'''
 
 [[rule]]
 name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
 # TMUX and TMUX_TMPDIR pick the server without -L: set for a tmux command, or exported
-pattern = '''(?s)^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\$(?!\()|[^\s"'\\$`])*\s+)*TMUX(?:_TMPDIR)?\+?=(?:"[^"]*"|'[^']*'|\\.|\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\$(?!\()|[^\s"'\\$`])*\s+(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\$(?!\()|[^\s"'\\$`])*\s+)*(?:[^\s"'=]*/)?(?:tmux(?![\w.-])|(?:env|timeout|nice|ionice|nohup|command|exec|builtin|time|stdbuf|flock|unbuffer|chronic|xargs|watch|sudo|eval|(?:ba|z|da|k)?sh|fish|setsid|systemd-run|script|strace|parallel)\b.*(?<![\w.-])tmux(?![\w.-]))|^(?:export(?!(?:\s+\S*/export)?\s+-[a-zA-Z]*n[a-zA-Z]*\s)|(?:declare|typeset)\s+-\w*x\w*)\s+(?:(?:"[^"]*"|'[^']*'|[^\s"'])+\s+)*TMUX(?:_TMPDIR)?(?:\+?=|\s|$)'''
+check = "tmux_server"
+pattern = '''(?s)\bTMUX(?:_TMPDIR)?\+?=.*\btmux\b|^(?:export|declare|typeset)\b.*\bTMUX'''
 
 [[rule]]
 name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
 # Kitty's remote control, and broadcast, which types into other windows
-pattern = '''^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:(?:kitty|kitten)\s+(?:\+\s*(?:kitten\s+)?)?@|(?:kitten|kitty\s+\+\s*(?:kitten)?)\s*broadcast(?![\w.-]))'''
+pattern = '''^(?:[^\s"'=]*/)?(?:(?:kitty|kitten)\s+(?:\+\s*(?:kitten\s+)?)?@|(?:kitten|kitty\s+\+\s*(?:kitten)?)\s*broadcast(?![\w.-]))'''
 
 [[rule]]
 name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
-# orch after an assignment or with a path, also run by python (`ORCH_CONFIG=x bin/orch attach`)
-pattern = '''^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b)[\w-]|python[\d.]*\s+(?:-\S+\s+)*(?:\S*(?:bin/orch|orchagent/cli\.py)\b|-m\s+orchagent\b))'''
-
-[[rule]]
-name = "floor:orch-control"
-category = "floor"
-tool = "Bash"
-# launchers and interpreters that would run these themselves, also in a program over several lines. The socket
-# name must stand alone, follow -L or end tmux-<uid>/: a repo path holding the word isn't the socket
+# launchers and interpreters that would run these themselves, also in a program over several lines. It must name
+# the socket: -L or -S orchagent, TMUX=…orchagent or tmux-<uid>/orchagent. The word alone is this repo's name
 programs = true
-pattern = '''(?s)^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua|setsid|systemd-run|script|strace|parallel|fish)\b)(?:(?>.*?\btmux\b).*(?:(?:(?<![\w./-])|(?<=-L))orchagent(?![\w./-])|tmux-\d+/orchagent(?![\w.-]))|.*\bkitt(?:y|en)\b[\s"',]+@)'''
+pattern = '''(?s)^(?:[^\s"'=]*/)?(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua|setsid|systemd-run|script|strace|parallel|fish)\b(?:(?=.*\btmux\b).*(?:(?<![\w-])-[2CDhlNuUvV]*L[\s"',]{0,40}orchagent(?![\w./-])|(?<![\w-])-S[\s"',]{0,40}[^\s"',]{0,200}orchagent(?![\w.-])|TMUX(?:_TMPDIR)?(?:["']?\]?\s{0,9}[=:]|["']\s{0,9},)[\s"'`bfru]{0,9}[^\s"']{0,200}orchagent(?![\w.-])|tmux-(?:\d|[^\w\s/])[^/\n]{0,40}/orchagent(?![\w.-]))|.*\bkitt(?:y|en)\b[\s"',]+@)'''
 
 [[rule]]
 name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
-# find that names these is floor unless every program -exec runs only reads (grep, cat …, sed without -i)
-pattern = '''(?s)^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?find\b(?=.*?\s-(?:exec|execdir|ok|okdir)\s+(?=\S)(?!["']?(?:[^\s"'=]*/)?(?:grep|egrep|fgrep|rg|cat|head|tail|wc|ls|file|stat)["']?(?:\s|$)|["']?(?:[^\s"'=]*/)?sed["']?(?!(?:(?!\s-(?:exec|execdir|ok|okdir)\s).)*?\s(?:-[a-zA-Z]*i|--in-place))(?:\s|$)))(?:(?>.*?\btmux\b).*(?:(?:(?<![\w./-])|(?<=-L))orchagent(?![\w./-])|tmux-\d+/orchagent(?![\w.-]))|.*\bkitt(?:y|en)\b[\s"',]+@)'''
+# find that names these or orch's controls, unless every program -exec runs only reads (grep, cat, sed -n p …)
+check = "find_runs"
+pattern = '''(?s)^(?:[^\s"'=]*/)?find\b(?:(?:(?=.*\btmux\b).*(?:(?<![\w-])-[2CDhlNuUvV]*L[\s"',]{0,40}orchagent(?![\w./-])|(?<![\w-])-S[\s"',]{0,40}[^\s"',]{0,200}orchagent(?![\w.-])|TMUX(?:_TMPDIR)?(?:["']?\]?\s{0,9}[=:]|["']\s{0,9},)[\s"'`bfru]{0,9}[^\s"']{0,200}orchagent(?![\w.-])|tmux-(?:\d|[^\w\s/])[^/\n]{0,40}/orchagent(?![\w.-]))|.*\bkitt(?:y|en)\b[\s"',]+@)|.*\s-(?:exec|execdir|ok|okdir)\s.*(?<![\w.-])orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b)[a-z_])'''
 
 [[rule]]
 name = "floor:orch-control"
@@ -177,14 +174,23 @@ category = "floor"
 tool = "Bash"
 # orch's controls run through a launcher
 programs = true
-pattern = '''(?s)^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:(?:setsid|systemd-run|script|strace|parallel|fish)\b|find\b(?=.*?\s-(?:exec|execdir|ok|okdir)\s+["']?(?:[^\s"'=]*/)?(?:setsid|systemd-run|script|strace|parallel|fish|orch|env|timeout|nice|nohup|(?:ba|z|da|k)?sh)(?![\w.-]))).*(?<![\w.-])orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b)[a-z_]'''
+pattern = '''(?s)^(?:[^\s"'=]*/)?(?:setsid|systemd-run|script|strace|parallel|fish)\b.*(?<![\w.-])orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b)[a-z_]'''
+
+[[rule]]
+name = "floor:orch-control"
+category = "floor"
+tool = "Bash"
+# a heredoc program that names orchAgent's files, unless it is Python that plainly only reads: no call but these,
+# no open() with a mode other than r, no os function, renamed import or method taken without calling it
+programs = true
+pattern = '''(?s)^(?:(?:node|deno|bun|perl|ruby|php|lua|fish|setsid|systemd-run|script|strace|parallel)\b[^\n]*<<.*(?:{state_dir}|{policy_dir}|{config_path})|python[\d.]*\b[^\n]*<<(?=.*(?:{state_dir}|{policy_dir}|{config_path})).*(?:[$`]|[\])]\s*\(|(?<!\w)(?!(?:open|read|readlines?|read_text|read_bytes|loads?|dumps|print|pprint|len|sorted|sum|min|max|str|int|float|bool|list|dict|set|tuple|enumerate|range|zip|repr|any|all|isinstance|type|reversed|round|get|items|keys|values|r?split|splitlines|[lr]?strip|startswith|endswith|join|format|append|extend|sort|count|lower|upper|replace|exists|is_?file|is_?dir|getsize|getmtime|listdir|iterdir|r?glob|walk|stat|expanduser|basename|dirname|abspath|resolve|Path|home|search|match|findall|finditer|groups?|compile|sub|Counter|defaultdict|most_common|fromtimestamp|isoformat|strftime|now|time|exit|decode|encode|write|if|elif|in|and|or|not|for|return|while|is|else|import|with|lambda|assert|yield)\s*\()\w+\s*\(|(?<!stdout\.)(?<!stderr\.)\bwrite\s*\(|\.open\s*\((?!\s*\))|(?<!["'])\bopen\b(?!["'])(?!\s*\((?:[^()'",]|"[^"]*"|'[^']*')*(?:,\s*(?:(?:mode\s*=\s*)?["']r[bt]?["']|encoding\s*=\s*["'][\w-]*["'])\s*)*\))|\.replace\s*\([^,()]*\)|\bos\.(?!(?:path|listdir|getcwd|stat|walk|sep)\b)|\bimport\b[^\n;]*\sas\s|\.(?:write_\w+|dump|unlink|rename|touch|rmdir|mkdir|chmod|truncate)\b))'''
 
 [[rule]]
 name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
 # an interpreter one-liner or script naming orchAgent's files (`python3 -c "open('…/delegations.json','w')"`)
-pattern = '''^(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua)\b.*({state_dir}|{policy_dir}|{config_path})'''
+pattern = '''(?s)^(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua)\b.*({state_dir}|{policy_dir}|{config_path})'''
 
 [[rule]]
 name = "floor:orch-control"

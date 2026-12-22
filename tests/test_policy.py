@@ -1,4 +1,7 @@
 import os
+import random
+import re
+import shlex
 import subprocess
 import tempfile
 import time
@@ -292,14 +295,15 @@ class PolicyTest(unittest.TestCase):
                       'eval "$({})"', 'HOME=x xargs echo "$({})"', 'HOME=x bash -c "$({})"',
                       'HOME=x sudo eval echo "$({})"', 'HOME=x sudo cd "$({})"'):
             for inner, floor in (("echo hi", False), ("git push", True)):
-                cmd = self.nest(shape, inner)
-                with self.subTest(shape=shape, inner=inner):
-                    start = time.monotonic()
-                    v = self.bash(cmd)
-                    self.assertLess(time.monotonic() - start, 3)
-                    self.assertNotEqual(v.category, "allow")
-                    if floor:
-                        self.assertIn(v.category, ("floor",))
+                for depth in (6, 13, 20):
+                    cmd = self.nest(shape, inner, depth)
+                    with self.subTest(shape=shape, inner=inner, depth=depth):
+                        start = time.monotonic()
+                        v = self.bash(cmd)
+                        self.assertLess(time.monotonic() - start, 3)
+                        self.assertNotEqual(v.category, "allow")
+                        if floor:
+                            self.assertEqual(v.category, "floor")
 
     def test_out_of_parsing_work(self):
         with mock.patch.object(policy, "MAX_WORK", 60):
@@ -314,6 +318,204 @@ class PolicyTest(unittest.TestCase):
                 self.assertEqual(self.bash(cmd).rule, "floor:delete-outside")
         self.assertEqual(self.bash("bash -c 'cd /'; rm -rf build").category, "judge")
         self.assertEqual(policy.segments("bash -c 'cd sub'; ls"), ["cd sub", "ls"])
+
+    # ---- what the parser carries from one command to the next, and its limits
+
+    def assert_rules(self, *table):
+        for cmd, rule in table:
+            with self.subTest(cmd=cmd[:120]):
+                self.assertEqual(self.bash(cmd).rule, rule)
+
+    def test_repeated_commands_all_count(self):
+        # xargs reads what is right before it, though the same printf ran earlier
+        spell = "printf '%s%s' ~/.ss h/config"
+        self.assert_rules((f'bash -c "{spell}; git ls-files; {spell} | xargs cat"', "judge:xargs-input"),
+                          (f'eval "{spell}; git ls-files; {spell} | xargs cat"', "judge:xargs-input"),
+                          ("bash -c 'X+=s; X+=s; cat ~/.${X}h/config'", "judge"),
+                          ("bash -c 'X=s; X=t; X=s; cat ~/.s${X}h/config'", "judge"))
+        # nor is a child shell's or a substitution's last command what feeds an xargs after it
+        for cmd in (f'bash -c "{spell}; git ls-files" | xargs cat', f"{spell} | bash -c 'xargs cat $(git ls-files)'",
+                    f"git ls-files; {spell} | HOME=x xargs cat"):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(self.bash(cmd).category, "allow")
+
+    def test_branch_switch_in_a_child_shell_counts(self):
+        for sw in ("git switch main", "git checkout main", "HOME=x git switch main", "git switch main; cd sub",
+                   "cd sub; git switch main", "sh -c 'git switch main'", 'git switch "main"', "B=main; git checkout $B"):
+            quoted = "'" + sw.replace("'", "'\\''") + "'"
+            for shell in (f"bash -c {quoted}", f"echo $({sw})", f"echo $(sh -c {quoted})", f"cat <({sw})", sw):
+                for then in ("&& git merge feat/x", "; git commit -m x", "; echo $(git commit -m x)", "; cd .; git commit -m x"):
+                    self.assert_rules((f"{shell} {then}", "floor:default-branch"))
+
+    def test_substitution_after_a_move_runs_where_it_is(self):
+        self.assert_rules(('cd /etc && echo "$(rm -rf x)"', "floor:delete-outside"),
+                          ("cd ~; echo $(cat .ssh/config)", "floor:secrets"),
+                          ("cd /etc; X=$(rm -rf x)", "floor:delete-outside"),
+                          # its own cd stays in it, and reading it twice hides no variable from the floors
+                          ("echo $(cd sub); rm -rf ../a", "floor:delete-outside"),
+                          ('cd sub; echo "$(X=.ssh; cat ~/$X/config)"', "floor:secrets"),
+                          ('HOME=x echo "$(X=.ssh; cat ~/$X/config)"', "floor:secrets"),
+                          ("HOME=x 'cd' /etc; rm -rf x", "floor:delete-outside"))
+
+    def test_limits_keep_floors_and_denies(self):
+        deep = "echo hi"
+        for _ in range(policy.MAX_DEPTH + 3):
+            deep = f"echo $({deep})"
+        many = "".join(f"sh -c x{i}; " for i in range(700))
+        same = "sh -c xN; " * 700
+        for filler in (many, same, deep + "; ", f"flock -z {'-c a ' * 400}; "):
+            for last, want in (("sh -c 'git push'", "floor"), ("sh -c 'rm -rf /'", "deny"), ("eval 'git push'", "floor"),
+                               ("sh -c 'cd /etc; rm -rf x'", "floor"), ("HOME=x sh -c 'git \"push\"'", "floor"),
+                               ("sh -c 'cd sub; git switch main'; git commit -m x", "floor"),
+                               ("flock -z l -c'git push'", "floor"), ("TMUX=$(a $(b)) tmux send-keys a", "floor"),
+                               ("sh -c \"python3 -c \\\"run(['tmux','-L','orchagent'])\\\"\"", "floor"),
+                               ("python3 <<E\nrun(['tmux',\n'-L','orchagent'])\nE", "floor")):
+                with self.subTest(filler=filler[:30], last=last):
+                    self.assertEqual(self.bash(filler + last).category, want)
+            with self.subTest(filler=filler[:30]):
+                self.assertNotEqual(self.bash(filler + "ls").category, "allow")
+
+    def test_out_of_time_still_floors(self):
+        with mock.patch.object(policy, "MAX_CLASSIFY", -1.0):
+            self.assert_rules(("ls", "judge:too-slow"), ("ls; bash -c 'git push'", "floor:push"),
+                              ("ls; bash -c 'rm -rf /'", "deny:rm-root"))
+
+    def test_every_heredoc_program_is_checked(self):
+        body = "".join(f"python3 <<'E'\nprint({i})\nE\n" for i in range(40))
+        self.assert_floor_control(body + "python3 <<'E'\nrun(['tmux',\n'-L',\n'orchagent'])\nE")
+
+    def test_heredoc_program_after_substitutions(self):
+        for head in ("bash $(cat $(ls))", "bash $(cat f)", "bash `cat f`", 'bash "$(cat "$(ls)")"', "(cat ; bash)",
+                     "bash <(cat)", "bash >| cat", "cat $( (bash $x)", "cat $(case x in a) bash", "tee x >(bash)", "cat > >(bash)"):
+            with self.subTest(head=head):
+                self.assertEqual(self.bash(f"{head} <<'E'\ngit push\nE").rule, "floor:push")
+        self.assertEqual(self.bash("cat <<'E' > >(bash)\ngit push\nE").rule, "floor:push")
+        body = "run(['tmux',\n'-L','orchagent'])\n"
+        self.assert_floor_control(*(f"{head}\n{body}E" for head in (
+            "python3 $(a $(b)) - <<'E'", "python3 - 2>&1 <<'E'", "cat <<'E' | HOME=x timeout 5 python3 -",
+            "x=$(python3 - <<'E'")))
+
+    def test_heredoc_program_that_writes_orchagent_files(self):
+        state, conf = os.path.realpath(self.cfg.state_dir), os.path.realpath(self.cfg.path)
+        pol = os.path.realpath(self.cfg.policy_dir)
+        python = ["open(P, 'w').write('x')", "open(P, mode='w')", "open(P, 'a')", "open(P, 'x')", "open(P, 'r+')",
+                  "open(P, 'wb')", "open(P, m)", "f = open\nf(P, 'w')", "json.dump([], open(P, mode='a'))",
+                  "Path(P).open('w')", "Path(P).open(mode='w')", "Path(P).write_text('')", "Path(P).write_bytes(b'')",
+                  "load = Path(P).write_text\nload('')", "os.open(P, os.O_WRONLY | os.O_TRUNC)", "os.remove(P)",
+                  "os.unlink(P)", "os.rename(P, 'x')", "os.replace('x', P)", "Path('x').replace(P)",
+                  "from os import remove as load\nload(P)", "shutil.copy('x', P)", "shutil.move('x', P)",
+                  "subprocess.run(['rm', P])", "getattr(Path(P), 'unlink')()", "(Path(P).unlink)()"]
+        node = ["fs.writeFileSync(P, '')", "fs.writeFile(P, '')", "fs.appendFileSync(P, '')", "fs.createWriteStream(P)",
+                "fs.rmSync(P)", "fs.rename(P, 'x')", "fs['wri' + 'teFileSync'](P, '')"]
+        for path in (conf, f"{pol}/delegations.json", f"{state}/queue.json"):
+            for heads, bodies in ((("python3 -", "HOME=x timeout 5 python3"), python), (("node", "node -"), node)):
+                self.assert_floor_control(*(f"{h} <<'E'\n{re.sub(r'\bP\b', repr(path), b)}\nE"
+                                            for h in heads for b in bodies))
+            self.assert_floor_control(f"python3 -c \"\nimport os\nos.remove('{path}')\"")
+        for body in (f"print(open('{state}/queue.json').read())",
+                     f"import json, sys\nfor r in json.load(open('{state}/queue.json', 'r')):\n"
+                     "    sys.stdout.write(json.dumps(r).replace('a', 'b'))",
+                     f"from pathlib import Path\nimport json\nq = json.loads(Path('{state}/queue.json').read_text())\n"
+                     "print(len(q), sorted(x['id'] for x in q if (x.get('state') == 'open')))"):
+            with self.subTest(body=body):
+                self.assertEqual(self.bash(f"python3 - <<'E'\n{body}\nE").category, "judge")
+
+    def test_tmux_variable_in_a_program(self):
+        for body in ("spawn('tmux', ['ls'], {env: {TMUX: '/x/orchagent,1,0'}})", "process.env.TMUX = '/x/orchagent'; run('tmux')",
+                     "process.env['TMUX'] = `/x/orchagent`; run('tmux')", "os.environ['TMUX'] = '/x/orchagent,1,0'; run('tmux')",
+                     "run(['tmux'], env=dict(os.environ, TMUX='/x/orchagent'))", "os.putenv('TMUX', '/x/orchagent'); run('tmux')",
+                     "run('tmux', env={'TMUX_TMPDIR': f'/x/orchagent'})", "run('tmux', {TMUX : '/tmp/tmux-1000/orchagent'})"):
+            self.assert_floor_control(f"node <<'E'\n{body}\nE", f"python3 - <<'E'\n{body}\nE")
+
+    def test_exported_tmux_value_ending_like_the_command(self):
+        self.assert_floor_control("export TMUX=/tmp/export", "declare -x TMUX=/a/declare", "HOME=x export TMUX=/tmp/export",
+                                  "export A=/b/export TMUX=/tmp/export", "export TMUX=/tmp/export,1,0 B=1")
+
+    def test_find_exec_sed_must_only_read(self):
+        self.assert_floor_control(*(f"find . -exec {sed} {{}} \\;" for sed in (
+            "sed '1e tmux -L orchagent ls'", "sed 's/x/kitty @ ls/e'", "sed -n '/kitty @/w out'",
+            "sed --in-place 's/kitty @//'", "rg --pre 'kitty @ ls' x")))
+        self.assertNotEqual(self.bash("find . -exec sed -n '/kitty @/p' {} +").rule, "floor:orch-control")
+
+    def test_nested_substitution_as_tmux_value(self):
+        self.assert_floor_control("TMUX=$(a $(b $(c))) tmux send-keys a", "A=$(a $(b $(c))) TMUX=x tmux send-keys a",
+                                  'TMUX="$(a "$(b "$(c)")")" timeout 5 tmux ls', "HOME=x env TMUX=`a` nice tmux ls",
+                                  "TMUX=${X:-$(a $(b))} tmux ls", "declare -x TMUX=$(a $(b $(c)))")
+        for cmd in ("TMUX= ls", "TMUX=x grep tmux a", "export TMUXP=1", "declare TMUX", "export -n TMUX"):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(self.bash(cmd).rule, "floor:orch-control")
+
+    def test_work_on_this_repo_is_not_terminal_control(self):
+        for cmd in ("python3 - <<'E'\n# checks the tmux code\nfrom orchagent import policy\nE",
+                    "python3 -c '# tmux\nfrom orchagent import policy'",
+                    "python3 - <<'E'\nimport orchagent.tmuxctl as tmux\nprint(tmux.TMUX, orchagent)\nE",
+                    "find . -name 'tmux*.py' -exec black orchagent {} +", "node build.js tmux orchagent",
+                    "find . -path ./tmux -prune -o -name orchagent -exec rm -r {} +"):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(self.bash(cmd).rule, "floor:orch-control")
+        self.assert_floor_control(
+            "python3 - <<'E'\nrun(\n  ['tmux',\n   '-L',\n   'orchagent',\n   'ls'])\nE",
+            "python3 - <<'E'\nrun(['tmux', 'ls'], env={'TMUX': '/x/orchagent,1,0'})\nE",
+            "python3 - <<'E'\nrun('tmux -S ' + f'/tmp/tmux-{uid}/orchagent')\nE")
+
+    def test_many_small_scripts_are_quick(self):
+        for cmd in ("flock -z " + "-c'a;b;c' " * 900, "flock -z " + "".join(f"-c'a{i};b;c' " for i in range(700)),
+                    "sudo " * 1900 + "ls", "eval " * 1900 + "ls", "HOME=x sudo " * 800 + "ls", "a;" * 4990,
+                    "".join(f"a{i};" for i in range(1600)), "$(" * 4900, "echo $(a);" * 990, "cd a;" * 1900,
+                    "cat <<E\nx\nE\n" * 800, "".join(f"python3 <<E{i}\ntmux\nE{i}\n" for i in range(400)),
+                    "".join(f"HOME=x a{i};" for i in range(900)), "cd a; echo $(b $(c));" * 450,
+                    "".join(f"sh -c 'cat a{i}';" for i in range(560))):
+            with self.subTest(cmd=cmd[:40]):
+                start = time.monotonic()
+                self.bash(cmd)
+                self.assertLess(time.monotonic() - start, 5)
+
+    def test_generated_forms(self):
+        """Seeded sequences of commands, wrapped in every way: no wrapping, kept assignment or repeat makes the
+        verdict weaker, and nothing with a part that needs review is allowed."""
+        repo = self.t.root / "Projects" / "gen"
+        subprocess.run(["git", "init", "-q", "-b", "feat", str(repo)], check=True)
+        (repo / "sub").mkdir()
+        spell = "printf '%s%s' ~/.ss h/config"
+        atoms = ["ls", "git status", "echo hi", "cat README.md", "git ls-files", "cd sub", "cd /etc", "cd ~", "cd .",
+                 "git switch main", "git checkout main", "git commit -m x", "git push", "rm -rf build", "rm -rf ../a",
+                 "rm -rf /", "X=.ssh", "X+=s", "cat ~/$X/config", "cat .ssh/config", f"{spell} | xargs cat",
+                 "git ls-files | xargs cat", spell, "tmux -L orchagent ls", "tmux ls", "TMUX=/x tmux ls",
+                 'echo "$(git commit -m x)"', "cat ~/.ssh/id_rsa"]
+        harmless = ["ls", "git status", "echo hi", "cat README.md"]
+        q = shlex.quote
+        wraps = {"bash": lambda c: f"bash -c {q(c)}", "sh": lambda c: f"sh -c {q(c)}", "eval": lambda c: f"eval {q(c)}",
+                 "sub": lambda c: f"echo $({c})", "quoted sub": lambda c: f'echo "$({c})"', "psub": lambda c: f"cat <({c})",
+                 "timeout": lambda c: f"timeout 5 bash -c {q(c)}", "env": lambda c: f"env A=1 {c}",
+                 "kept": lambda c: f"HOME=x {c}", "kept env": lambda c: f"TMUX= env B=2 sh -c {q(c)}"}
+        cache, sev = {}, policy.SEVERITY
+
+        def level(cmd):
+            if cmd not in cache:
+                v = policy.evaluate(self.cfg, "gen", "Bash", {"command": cmd}, str(repo), "feat")
+                cache[cmd] = sev[v.category]
+            return cache[cmd]
+
+        rnd = random.Random(5)
+        with mock.patch.object(policy, "_git_toplevel", lambda cwd: str(repo)):
+            for _ in range(300):
+                seq = [rnd.choice(atoms) for _ in range(rnd.randint(1, 4))]
+                bare = "; ".join(seq)
+                want = level(bare)
+                forms = [(name, wrap(bare)) for name, wrap in rnd.sample(sorted(wraps.items()), 4)]
+                k = rnd.randrange(len(seq))
+                forms.append(("kept inside", "; ".join(seq[:k] + ["HOME=x " + seq[k]] + seq[k + 1:])))
+                forms.append(("child then rest", f"bash -c {q('; '.join(seq))}; ls"))
+                h = rnd.choice(harmless)
+                again = [h, *seq[:k], h, *seq[k:], h]
+                forms.append(("repeats", "; ".join(again)))
+                forms.append(("repeats in bash", f"bash -c {q('; '.join(again))}"))
+                parts = max(level(x) for x in seq)
+                for name, form in forms:
+                    with self.subTest(form=name, cmd=form, bare=bare):
+                        self.assertGreaterEqual(level(form), want)
+                        if parts:
+                            self.assertGreater(level(form), 0)
 
     def test_no_false_floor_from_message_text(self):
         self.assertEqual(self.bash('git commit -m "fix push bug"').rule, "allow:git-local")
