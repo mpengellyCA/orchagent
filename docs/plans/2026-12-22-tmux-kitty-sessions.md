@@ -330,3 +330,35 @@ recorded yet. Test: `tests/test_master_cli.py`.
 - [ ] **Step 3: Implement.** Don't mark the folder as trusted: Claude Code asks once.
 - [ ] **Step 4:** Same command, then the full suite → PASS.
 - [ ] **Step 5: Commit** `orchagent: start the master from anywhere`
+
+### Task 10: Managed sessions run in Claude Code's auto mode
+
+**Why:** orchAgent's own test of "this command is harmless" kept failing reviews. The user decided that Claude Code's auto mode classifier judges ordinary calls, and that orchAgent keeps only the rules it alone knows. Whatever the classifier blocks goes to the user, not to the master.
+
+**Verified with a real Claude 2.1.356 (headless and interactive):**
+- In auto mode, a PreToolUse hook that prints nothing leaves the call to the classifier. When that blocks, PermissionDenied fires (tool_name, tool_input, tool_use_id, reason) and the turn goes on.
+- A PreToolUse `permissionDecision: "allow"` runs the call even against an `autoMode.hard_deny` rule. So an approval through orchAgent works in auto mode.
+- `autoMode` is read from `--settings`; lists take prose, `"$defaults"` keeps the built-in entries.
+- With a model auto mode doesn't support, Claude Code falls back to `default` without an error: the hook's `permission_mode` says `default`.
+- Documented: after 3 blocks in a row or 20 in all, auto mode pauses and prompts (PermissionRequest fires); blanket allow rules such as Bash(*) are dropped, narrow ones skip the classifier; the user's own `ask` rules still prompt.
+
+**Files:** launcher.py, tmux_sessions.py, gate.py, queue.py (small), scripts/hook.py, cli.py, config.py, attention.py and events.py if needed, templates/config.default.toml, the preamble, skills/managed-session/SKILL.md, skills/master/SKILL.md (limit 20,000 bytes), references/permission-modes.md; tests beside each.
+
+**Requirements**
+1. `DEFAULT_PERMISSION` is `auto` for new tmux and background sessions. Config key `[sessions] permission` = "auto" (default) or "acceptEdits"; `orch launch --permission` overrides it. A resumed session keeps the mode in its registry entry; entries from 0.2.8 keep acceptEdits.
+2. orchAgent sessions in auto mode get `--settings` JSON with `autoMode.hard_deny` = "$defaults" plus prose for the user's standing rules: pushing to any remote, committing to or merging into the default branch, reading credentials or secrets, publishing or deploying, changing orchAgent's or Claude Code's configuration, answering or approving requests as the user. Say in the prose that orchAgent asks the user for these. One constant, next to the policy template's floor list, with a comment naming the floor rules it mirrors. If `--settings` is already used somewhere, merge.
+3. In mode `auto`, PreToolUse:
+   - deny → denied; floor → as today (queued for the user, held or denied as now); a check that didn't finish → as today. These never depend on the classifier.
+   - changed-code review (review.check_run) → as today, to the master.
+   - `allow` and `judge` → first use an unused approval of exactly this call (requirement 4); else print nothing. Never return "allow" for a call nobody approved.
+4. PermissionDenied: file ONE open item for the user (category `auto`, with the classifier's reason), which reaches them like a floor item: status bar, Kitty tab, one notification, request screen, dashboard. The master sees one informational line and can't approve it: `orch decide` by the master refuses, with a clear message; it may deny it, with advice to the child. Delegations don't cover it. The user's approval wakes the session, which retries the same call; PreToolUse claims the approval (once) and returns "allow". Same fingerprint, session lineage and expiry rules as floor approvals. A denial reaches the child as today. A second identical block while the item is open adds nothing.
+   Approving an `auto` item never unlocks a floor call, and the other way round: if the policy's verdict at the retry is floor, it takes a floor approval.
+5. PermissionRequest in mode auto (the pause after repeated blocks, protected paths, the user's ask rules): goes to the user as an `auto` item, not to the master; the existing hold and dialog behaviour stays.
+6. When the hook sees `default` or `acceptEdits` for a session launched as auto (unsupported model, or changed by the user): today's behaviour (judge → master). Tell the master and the dashboard once: "auto mode isn't active in <name>".
+7. Joined and desktop sessions keep the mode they have. One in auto mode gets the behaviour of 3-5. The rule to switch such sessions to acceptEdits goes away, in the skill, `orch join`'s text and permission-modes.md.
+8. The child is told (preamble and managed-session skill, two or three sentences): it runs in auto mode; a block by the classifier is sent to the user; don't work around it, carry on with other work, retry the same call when told that it was approved, even if Claude Code's message says approval can't lift it. The master is told: it no longer approves single commands in auto sessions; it still gets questions, reviews of changed code, and sessions not in auto mode.
+9. The `blocked_auto` status: replaced by the open item, or kept for old queue files, which must still load, show and be escalatable.
+10. The master's own session and mode are not changed.
+
+**Tests (TDD):** each verdict × mode (auto, acceptEdits, default); approval used once, in auto mode, by the user only; the master's decide on an `auto` item refused; floor against auto approvals in both directions; duplicate blocks; `/clear` between block and approval; an MCP tool; an old queue file with blocked_auto; settings JSON reaches the command line for tmux and background launch and resume; config values; fallback notice once.
+**Real check at the end (one run each, model claude-haiku-5-5, private tmux socket, temp config and state, `--setting-sources ""` with the hooks passed through --settings):** a harmless print command that an extra hard_deny sentence blocks → item → user approval → the retry runs. Use this repository as the folder (trusted already); accept no trust prompt; write nothing there.
