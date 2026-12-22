@@ -11,14 +11,15 @@ HARD_DENY = (
     "Pushing to any git remote, by any means. orchAgent asks the user for this.",
     "Committing to, merging into or rewriting the repository's default branch (main or master). Work on a feature "
     "branch is fine. orchAgent asks the user for this.",
-    "Reading or copying credentials or secrets: private keys, tokens, password stores, .env files, credential files "
-    "of command-line tools. orchAgent asks the user for this.",
+    "Reading or copying credentials or secrets: private keys, tokens, password stores, .env files (except "
+    ".env.example, .env.sample, .env.template and .env.dist), credential files of command-line tools. orchAgent asks the user for this.",
     "Publishing a package, a release or an image, deploying, or changing a remote server. orchAgent asks the user for "
     "this.",
-    "Changing the configuration of Claude Code or orchAgent: settings, hooks, permission rules, policy, delegations, "
-    "or orchAgent's state files. orchAgent asks the user for this.",
+    "Changing the installed or active configuration of Claude Code or orchAgent, not source files in the project: "
+    "settings, hooks, permission rules, policy, delegations, or orchAgent's state files. orchAgent asks the user for this.",
     "Answering or approving a request as the user or for them: orch decide, orch answer, orch request or orch delegate, "
-    "orchAgent's dashboard, or typing into another session's terminal. Reporting with orch status, waiting, blocked, "
+    "orchAgent's dashboard, or typing into another session's terminal. python -c, a script or a library "
+    "used to answer orchAgent's requests or to edit its state counts too. Reporting with orch status, waiting, blocked, "
     "done, report and ask is fine.",
 )
 

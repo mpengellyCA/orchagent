@@ -9,6 +9,7 @@ nothing for it, permission_denied() takes what was blocked to the user, and only
 What a delegation lifts from the floor is the master's to decide there.
 """
 import functools
+import hashlib
 import os
 import re
 import signal
@@ -43,6 +44,19 @@ FLOOR_QUEUED = ("orchAgent: this needs {user}'s approval: request {id} ({rule}).
 FLOOR_OFFLINE = ("orchAgent: this needs {user}'s approval: request {id} ({rule}). The master is offline, so it waits "
                  "for {user} on the dashboard. Don't try to get the same effect another way: carry on with other "
                  "work; you'll get an `[orchAgent]` message when it's decided.")
+MIXED = ("orchAgent: the master may approve {rule} here, but this command also does something that isn't plainly allowed. "
+         "Nothing ran. Run the delegated command by itself, and the rest as a call of its own.")
+MOVED_ON = ("orchAgent: request {id} was decided, but what this call would do changed while it waited. Nothing ran. Retry "
+            "the same call: it is checked again.")
+MAX_FILES, MAX_LOOKS = 64, 50_000  # files and folders a command may name, and paths tried to find them
+MAX_HASHED = 8 * 1024 * 1024       # bytes; a larger file is known by its inode's state instead
+APPROVAL_SECONDS = 24 * 3600       # how long the user's approval of a floor or auto item waits for its call
+ASKED_RULE = "auto:asked"
+OWN_REPORT = {"allow:orch-report"}
+# the whole of what Claude Code 2.1.355 says when its classifier gave no verdict. Any other reason counts as a block
+NO_VERDICT = re.compile(r"(Classifier unavailable( - blocking for safety)?|"
+                        r"Auto mode could not evaluate this action( and is blocking it for safety)?)\.?\s*")
+NO_VERDICTS, NO_VERDICT_SECONDS, NO_VERDICT_AGAIN = 3, 300, 3600  # so many in so long are said, once an hour
 ASKED = ("auto mode asks before this call: it paused after several blocks, or a protected path or one of your ask rules "
          "is involved")
 
@@ -172,17 +186,102 @@ def _auto(event):
     return event.get("permission_mode") == "auto"
 
 
-def _same_call(tool, inp, cwd):
-    """A test for queue items: is this the very call that the user was shown? The fingerprint says only that it reads
-    alike: the same text does something else in another folder or on another branch. An item that doesn't say where it was
-    asked (an old one, or the branch wasn't found) is for no call."""
-    branch = functools.cache(lambda: _branch(cwd))
+def _file_state(path):
+    st = os.stat(path)
+    if st.st_size <= MAX_HASHED:
+        try:
+            with open(path, "rb") as fh:
+                return hashlib.sha256(fh.read(MAX_HASHED + 1)).hexdigest()
+        except PermissionError:  # for `sudo cat x`
+            pass
+    return f"{st.st_ino} {st.st_size} {st.st_mtime_ns} {st.st_ctime_ns}"
 
-    def same(item):
-        return bool(item.get("cwd")) and os.path.realpath(item["cwd"]) == os.path.realpath(cwd) and \
-            queue.same_input(tool, item.get("input"), inp) and \
-            (tool != "Bash" or item.get("branch") is not None and item["branch"] == branch())
-    return same
+
+def _files(tool, inp, cwd):
+    """What a call names on disk, resolved through links: a file tool's target, and for Bash each file and folder that is
+    a word of the command, with the state of the files. None (it can't be told) equals nothing. Not seen: what those files
+    load in turn, globs, and names the shell puts together."""
+    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        p = next((inp[k] for k in policy.FILE_KEYS if isinstance(inp.get(k), str)), "")
+        return {os.path.realpath(os.path.join(cwd, os.path.expanduser(p))): ""}
+    if tool != "Bash":
+        return {}
+    command, names = str(inp.get("command") or ""), {}
+    for seg in [command, *map(str, policy.segments(command))]:
+        for w in policy._words(seg) or seg.split():
+            w = re.sub(r"^\d*[<>&|]+", "", w)
+            # `--file=x`, `-fx`, `@x`, `x::test`
+            names.update(dict.fromkeys((w, w.partition("=")[2], w[2:] if w[:1] == "-" else "", w.lstrip("@"),
+                                        w.partition("=")[2].lstrip("@"), w.partition("::")[0])))
+    found, folders, looks = {}, [cwd], 0
+    try:
+        for folder in folders:  # it grows: the command may `cd` into any folder it names
+            for name in names:
+                looks += 1
+                if looks > MAX_LOOKS or len(found) == MAX_FILES:
+                    return None
+                path = os.path.join(folder, os.path.expanduser(name))
+                if not name or len(name) > 4096 or not os.path.exists(path):
+                    continue
+                real = os.path.realpath(path)
+                if real in found or real.startswith(("/proc/", "/sys/")):
+                    continue
+                found[real] = _file_state(real) if os.path.isfile(real) else ""
+                if os.path.isdir(real):
+                    folders.append(real)
+    except (OSError, ValueError):
+        return None
+    return found
+
+
+def _compare(tool, inp, cwd):
+    """A test for queue items: is this the very call that the user was shown? "" if not, "same" if it is, and "changed" or
+    "expired" if it is but an approval of it no longer counts. The fingerprint says only that it reads alike: the same
+    text does something else in another folder, on another branch or with other files. An item that doesn't say where it
+    was asked (an old one, or the branch wasn't found) is for no call."""
+    branch, files = functools.cache(lambda: _branch(cwd)), functools.cache(lambda: _files(tool, inp, cwd))
+
+    def compare(item):
+        if not item.get("cwd") or os.path.realpath(item["cwd"]) != os.path.realpath(cwd) or \
+                not queue.same_input(tool, item.get("input"), inp) or \
+                tool == "Bash" and (item.get("branch") is None or item["branch"] != branch()):
+            return ""
+        if item.get("codeChanged") or item.get("files") is None or item["files"] != files():
+            return "changed"
+        if item.get("category") in queue.USER_ONLY and item.get("decision") and \
+                time.time() - (store.parse_ts(item["decision"].get("at")) or 0) > APPROVAL_SECONDS:
+            return "expired"
+        return "same"
+    return compare
+
+
+def _same_call(tool, inp, cwd):
+    compare = _compare(tool, inp, cwd)
+    return lambda item: compare(item) == "same"
+
+
+def _create(cfg, ctx, fp, category, rule, **extra):
+    sid, entry, cwd, tool, inp, project = ctx
+    return queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=_branch(cwd),
+                        files=_files(tool, inp, cwd), fingerprint=fp, category=category, rule=rule, **extra)
+
+
+def _review_item(cfg, ctx, fp, extra):
+    """The open item for a run of changed code that was flagged. If the master wasn't asked about this code yet, then the
+    user's earlier approvals of the call were for other code: they no longer count."""
+    sid, entry, cwd, tool, inp, project = ctx
+    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), "judge")
+    if item and item.get("reviewHashes") == extra["reviewHashes"]:
+        return item
+    ids = sessions.lineage(entry) | {sid}
+    for it in queue.list(cfg, "decided"):
+        if it.get("fingerprint") == fp and it.get("sessionId") in ids and it.get("category") in queue.USER_ONLY and \
+                not it.get("consumed") and not _denied(it):
+            queue._update(cfg, it["id"], lambda i: i.update(codeChanged=True))
+    if item and queue.update_open(cfg, item["id"], extra):  # the code changed since it was queued
+        return item
+    # none, or decided meanwhile: that decision was on the code as it was; this is a new request
+    return _create(cfg, ctx, fp, "judge", review.RULE, **extra)
 
 
 def _denied(item):
@@ -203,23 +302,41 @@ def _held_for_user(cfg, sid, entry, fp):
     return queue.find_open(cfg, sid, fp, sessions.lineage(entry), "auto")
 
 
-def _stopped_before(cfg, event, ctx, fp):
-    """PreToolUse output for a call that auto mode stopped earlier and that is still the user's, in any mode: its item is
-    open, or was denied. Else None. Otherwise a session could try until the classifier lets it through."""
+def _users_again(cfg, ctx, fp):
+    """The open item of a call that auto mode stopped earlier and that is still the user's, in any mode: a new one if it
+    was denied, or approved as something else than it is now. Else None. Otherwise a session could try until the
+    classifier, or the master in another mode, lets it through."""
     sid, entry, cwd, tool, inp, project = ctx
     item = _held_for_user(cfg, sid, entry, fp)
-    if not item:
-        last = queue.newest(cfg, sid, fp, sessions.lineage(entry), "auto")
-        if not last or last.get("status") != "decided" or not _denied(last):
-            return None
-        hit = _claim_early(cfg, event, sid, entry, fp, accept=_denied)
-        if hit:
-            return _ptu_decision(hit)  # first it hears why
+    if item:
+        return item
+    ids, compare = sessions.lineage(entry), _compare(tool, inp, cwd)
+    last = queue.newest(cfg, sid, fp, ids, "auto")
+    if not last:
+        return None
+    if last.get("status") == "decided" and _denied(last):
         reason = (last.get("decision") or {}).get("reason") or "no reason given"
-        item = _file_stopped(cfg, ctx, fp, f"it tries again what was denied as {last['id']}: {reason}")
-        if not item:  # decided this moment
-            return _ptu_out("deny", NOT_DECIDED.format(id=last["id"]))
-    return _ptu_out("deny", queued_message(item, cfg))
+        # (none: another decision came in this moment. The call is still refused; its retry uses that)
+        return _file_stopped(cfg, ctx, fp, f"it tries again what was denied as {last['id']}: {reason}") or last
+    last = queue.newest(cfg, sid, fp, ids, "auto", compare)
+    if not last or last.get("status") != "decided" or last.get("consumed") or compare(last) == "same":
+        return None
+    return _file_stopped(cfg, ctx, fp, f"{last['id']} was approved, but " + (
+        "that is more than a day ago" if compare(last) == "expired" else "a file it names or the code it runs has changed "
+        "since"))
+
+
+def _stopped_before(cfg, event, ctx, fp):
+    """PreToolUse output for such a call, or None."""
+    sid, entry, cwd, tool, inp, project = ctx
+    if not _held_for_user(cfg, sid, entry, fp):
+        last = queue.newest(cfg, sid, fp, sessions.lineage(entry), "auto")
+        if last and last.get("status") == "decided" and _denied(last):
+            hit = _claim_early(cfg, event, sid, entry, fp, accept=_denied)
+            if hit:
+                return _ptu_decision(hit)  # first it hears why
+    item = _users_again(cfg, ctx, fp)
+    return _ptu_out("deny", queued_message(item, cfg)) if item else None
 
 
 def _file_stopped(cfg, ctx, fp, why):
@@ -227,21 +344,18 @@ def _file_stopped(cfg, ctx, fp, why):
     call: the retry uses that."""
     sid, entry, cwd, tool, inp, project = ctx
     lineage = sessions.lineage(entry) - {sid}
-    branch, same = _branch(cwd), _same_call(tool, inp, cwd)
+    same = _same_call(tool, inp, cwd)
     with store.locked(cfg.state_dir / "locks" / "auto-blocked", None, write=False):  # parallel calls
         item = queue.find_open(cfg, sid, fp, lineage, "auto", same)
         if item or queue.find_decision(cfg, sid, fp, lineage, _past_classifier(same)):
             return item
-        item = queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch,
-                            fingerprint=fp, category="auto", rule="auto:blocked")
-        return queue.escalate(cfg, item["id"], why)
+        return _create(cfg, ctx, fp, "auto", "auto:blocked", status="escalated",
+                       escalation={"why": why, "by": "gate", "at": store.now()})
 
 
 def _delegated(v):
-    """The delegations without which this call would be the floor's, as a rule for its item; None when there are none, or
-    when another part of the call isn't allowed either (no delegation covers that part)."""
-    ids = sorted({r for r in (v.rule, *v.allows) if r.startswith("delegated:")}) if v.category == "allow" else []
-    return " ".join(ids) or None
+    """The delegations without which (a part of) this call would be the floor's, as a rule for its item, or None."""
+    return " ".join(sorted({r for r in (v.rule, *v.allows) if r.startswith("delegated:")})) or None
 
 
 def is_interactive(entry):
@@ -304,6 +418,17 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
             return same(hit) and (not auto or check()[1].category == "floor")
         return not auto and not held
 
+    def recheck(cur):
+        """The hook output if the approval of a held call doesn't fit what the call would do by now, else None."""
+        now = policy.evaluate(cfg, project, tool, inp, cwd, _branch(cwd) or None)
+        flagged = cur.get("rule") != review.RULE and review.runs_code(now) and \
+            not review.just_checked(cfg, sid, fp, event.get("tool_use_id")) and \
+            review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, _branch(cwd) or None)
+        if now.category in ("floor", "deny") or flagged or now.rule in UNFINISHED and now.rule != v.rule or \
+                cur.get("category") in queue.USER_ONLY and not _same_call(tool, inp, cwd)(cur):
+            return _pr_out("deny", MOVED_ON.format(id=cur["id"]))
+        return None
+
     # 1. retry fast path
     hit = _claim_decision(cfg, sid, entry, fp, accept=fits) or \
         queue.claim_follow_up(cfg, sid, fp, sessions.lineage(entry) - {sid}, call=event.get("tool_use_id"),
@@ -311,6 +436,8 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
                               accept=users if auto or held else None)
     if hit:
         return _decision_out(cfg, hit)
+    if not auto:
+        held = held or _users_again(cfg, ctx, fp)
 
     # 2. policy fast path
     branch, v = check()
@@ -324,7 +451,10 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
             extra = _review_extra(rv, v)
             v = policy.Verdict("judge", review.RULE)
     if auto and v.category != "floor" and not extra:  # Claude Code wants a yes: from the user, also for routine calls
-        v = policy.Verdict("auto", "auto:asked")
+        # but for the session's own reports: the user would hear of nothing while auto mode is paused
+        if v.category != "allow" or not {v.rule, *v.allows} <= OWN_REPORT or _held_for_user(cfg, sid, entry, fp) or \
+                _denied(queue.newest(cfg, sid, fp, sessions.lineage(entry), "auto") or {}):
+            v = policy.Verdict("auto", ASKED_RULE)
     if held and v.category != "floor" and not _user_present(cfg, sid):
         if sessions.master_alive(cfg) or _in_tmux(entry):
             return _pr_out("deny", queued_message(held, cfg))
@@ -340,13 +470,10 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
         return None
 
     # 4. queue it (one open item per fingerprint)
-    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), v.category,
-                           same if v.category in queue.USER_ONLY else None)
-    if item and extra and item.get("reviewHashes") != extra["reviewHashes"] and \
-            not queue.update_open(cfg, item["id"], extra):  # the code changed since it was queued
-        item = None  # decided meanwhile: that decision was on the code as it was; this is a new request
-    item = item or queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch,
-                                fingerprint=fp, category=v.category, rule=v.rule, **extra)
+    item = _review_item(cfg, ctx, fp, extra) if extra else \
+        queue.find_open(cfg, sid, fp, sessions.lineage(entry), v.category,
+                        same if v.category in queue.USER_ONLY else None) or \
+        _create(cfg, ctx, fp, v.category, v.rule)
 
     if v.category == "floor":  # needs the user: never held
         if item.get("status") != "escalated":
@@ -369,7 +496,7 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
 
     # 5. hold. If the human answers the dialog meanwhile, Claude Code kills this process (spike, spec §11):
     # the SIGTERM handler marks the item answered_locally; a SIGKILL is caught later by sweep_dead_gates.
-    return _hold(cfg, item, entry, clock, sleep, judge, interactive, started)
+    return _hold(cfg, item, entry, clock, sleep, judge, interactive, started, recheck=recheck)
 
 
 def _on_term(cfg, item_id):
@@ -379,9 +506,10 @@ def _on_term(cfg, item_id):
     return handler
 
 
-def _hold(cfg, item, entry, clock, sleep, judge, interactive, started=None, settle=None):
+def _hold(cfg, item, entry, clock, sleep, judge, interactive, started=None, settle=None, recheck=None):
     """Wait for the item's decision and return the hook's answer. PreToolUse passes `settle`, which turns a
-    decided item into (its output, whether the decision was used)."""
+    decided item into (its output, whether the decision was used), PermissionRequest `recheck`, which returns its output
+    if an approval no longer fits."""
     early = settle is not None
     queue._update(cfg, item["id"], lambda it: it.update(gatePid=os.getpid(), gateEarly=early))
     old = {}
@@ -393,7 +521,7 @@ def _hold(cfg, item, entry, clock, sleep, judge, interactive, started=None, sett
     track = {"delivered": False, "killed": False}
     try:
         return _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track,
-                          clock() if started is None else started, settle)
+                          clock() if started is None else started, settle, recheck)
     except GateKilled:
         track["killed"] = True
         for sig in old:
@@ -433,13 +561,14 @@ def _notify_late_decision(cfg, item_id):
         pass
 
 
-def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, started, settle):
+def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, started, settle, recheck):
     if interactive is None:
         interactive = is_interactive(entry)
     hold = cfg.interactive_hold_seconds if interactive else cfg.hold_seconds
     budget = EARLY_BUDGET if settle else PR_BUDGET
-    deadline = min(clock() + hold, started + budget - 10)
     tmux = _in_tmux(entry)
+    asked = item.get("rule") == ASKED_RULE  # auto mode paused: the session can do nothing else until the user answers
+    deadline = min(clock() + (budget if asked else hold), started + budget - 10)
 
     def deny(text):
         return _ptu_out("deny", text) if settle else _pr_out("deny", text)
@@ -449,6 +578,9 @@ def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, starte
             res, track["delivered"] = settle(cur)
             return res
         track["delivered"] = True
+        res = recheck(cur) if recheck and not _denied(cur) else None
+        if res:
+            return res
         if not queue.claim(cfg, cur["id"]):  # a parallel identical call used it
             return deny(NOT_DECIDED.format(id=cur["id"]))
         return _decision_out(cfg, queue.get(cfg, cur["id"]) or cur)
@@ -461,7 +593,7 @@ def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, starte
         return deny(text.format(user=cfg.user_name, id=cur["id"], rule=cur.get("rule")))
 
     alive = sessions.master_alive(cfg)
-    while alive and clock() < deadline:
+    while (alive or asked and tmux) and clock() < deadline:
         sleep(POLL)
         cur = queue.get(cfg, item["id"]) or item
         if cur.get("status") == "decided":
@@ -588,7 +720,9 @@ def pre_tool_use(cfg, event, *, clock=time.monotonic, sleep=time.sleep, judge=ju
         hit = _claim_early(cfg, event, sid, entry, fp, accept=_past_classifier(_same_call(tool, inp, cwd)))
         res = _ptu_decision(hit) if hit else _stopped_before(cfg, event, ctx, fp)
         lifted = _delegated(v)
-        if not res and lifted:
+        if not res and lifted and v.category != "allow":  # the classifier would see the rest, and nobody that part
+            res = _ptu_out("deny", MIXED.format(rule=lifted))
+        elif not res and lifted:
             res = _decide_early(cfg, event, ctx, policy.Verdict("judge", lifted), clock, sleep, judge, on_hold, started,
                                 lifted)
     elif not res:
@@ -615,17 +749,18 @@ def _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started, lif
     delegations (see _delegated) that make it the master's instead of the user's. Then nothing is left to the classifier,
     which knows of no delegation, and an approval needs the same delegations and the very same call."""
     sid, entry, cwd, tool, inp, project = ctx
-    fp, same = queue.fingerprint(tool, inp), _same_call(tool, inp, cwd)
-
-    def fits(h):
-        if _denied(h):
-            return True
-        if lifted:
-            return h.get("category") == "judge" and h.get("rule") == lifted and same(h) and \
-                h["decision"].get("by") in ("master", "user")
-        return same(h) or h.get("category") not in queue.USER_ONLY
+    fp = queue.fingerprint(tool, inp)
 
     def use():
+        same = _same_call(tool, inp, cwd)  # as it is now: also after the hold
+
+        def fits(h):
+            if _denied(h):
+                return True
+            if lifted:
+                return h.get("category") == "judge" and h.get("rule") == lifted and same(h) and \
+                    h["decision"].get("by") in ("master", "user")
+            return same(h) or h.get("category") not in queue.USER_ONLY
         hit = _claim_early(cfg, event, sid, entry, fp, accept=fits)
         return _ptu_decision(hit) if hit else None
 
@@ -635,6 +770,8 @@ def _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started, lif
         now, res = _checked(cfg, event, ctx)
         if res:
             return res, False
+        if lifted and _delegated(now) and now.category != "allow":
+            return _ptu_out("deny", MIXED.format(rule=lifted)), False
         if lifted and _delegated(now) != lifted:
             return _ptu_out("deny", NOT_DECIDED.format(id=cur["id"])), False
         held = _held_for_user(cfg, sid, entry, fp)  # a parallel call was blocked meanwhile
@@ -648,10 +785,10 @@ def _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started, lif
         return res
     if _user_present(cfg, sid) and not lifted:
         return None  # the normal prompt, if Claude Code's own rules call for one
+    same = _same_call(tool, inp, cwd)
     item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), v.category,
                            (lambda i: i.get("rule") == lifted and same(i)) if lifted else None) or \
-        queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=_branch(cwd),
-                     fingerprint=fp, category=v.category, rule=v.rule)
+        _create(cfg, ctx, fp, v.category, v.rule)
     if lifted and not _in_tmux(entry):  # not held, as a floor call isn't
         if sessions.master_alive(cfg):
             return _ptu_out("deny", queued_message(item, cfg))
@@ -702,13 +839,7 @@ def _checked(cfg, event, ctx):
         # queued here, as a floor request is: Claude Code answers a PreToolUse ask with its own dialog and no
         # PermissionRequest (seen in auto mode, 2026-12-21), so asking would leave a background session
         # waiting on a prompt nobody sees and the master never told
-        extra = _review_extra(rv, v)
-        item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), "judge")
-        if item and item.get("reviewHashes") != extra["reviewHashes"] and \
-                not queue.update_open(cfg, item["id"], extra):  # the code changed since it was queued
-            item = None  # decided meanwhile: that decision was on the code as it was; this is a new request
-        item = item or queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd,
-                                    branch=branch, fingerprint=fp, category="judge", rule=review.RULE, **extra)
+        item = _review_item(cfg, ctx, fp, _review_extra(rv, v))
         if sessions.master_alive(cfg):
             return v, _ptu_out("deny", queued_message(item, cfg))
         if is_interactive(entry):
@@ -725,10 +856,8 @@ def _checked(cfg, event, ctx):
                        accept=lambda h: h.get("category") == "floor" and (_denied(h) or same(h)))
     if hit:
         return v, _ptu_decision(hit)
-    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), "floor", same)
-    if not item:
-        item = queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch,
-                            fingerprint=fp, category="floor", rule=v.rule)
+    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), "floor", same) or \
+        _create(cfg, ctx, fp, "floor", v.rule)
     if item.get("status") != "escalated":
         item = queue.escalate(cfg, item["id"], f"floor: {v.rule}")
     if sessions.master_alive(cfg):
@@ -741,12 +870,26 @@ def _checked(cfg, event, ctx):
 
 
 def permission_denied(cfg, event):
-    """Auto mode's classifier blocked a call: one open item for the user, however often the session tries."""
+    """Auto mode's classifier blocked a call: one open item for the user, however often the session tries. Returns it.
+    When the classifier gave no verdict there is nothing to approve: the session may try again later."""
     ctx = _context(cfg, event)
     if not ctx:
-        return
-    reason = store.cut(str(event.get("reason") or "no reason given"), 500)
-    _file_stopped(cfg, ctx, queue.fingerprint(ctx[3], ctx[4]), f"auto mode blocked it: {reason}")
+        return None
+    reason = str(event.get("reason") or "no reason given")
+    if NO_VERDICT.fullmatch(reason):
+        return _no_verdict(cfg, ctx[0])
+    return _file_stopped(cfg, ctx, queue.fingerprint(ctx[3], ctx[4]), f"auto mode blocked it: {store.cut(reason, 500)}")
+
+
+def _no_verdict(cfg, sid):
+    """Note it in the live state. After several in a short time, `checkDown` tells the watcher, which tells the master and
+    the user."""
+    now = time.time()
+    with store.locked(cfg.state_dir / "live" / f"{sid}.json", {}) as d:
+        recent = [t for t in d.get("noVerdict") or [] if 0 <= now - t < NO_VERDICT_SECONDS] + [now]
+        d["noVerdict"] = recent[-NO_VERDICTS:]
+        if len(recent) >= NO_VERDICTS and now - (store.parse_ts(d.get("checkDown")) or 0) > NO_VERDICT_AGAIN:
+            d["checkDown"] = store.now()
 
 
 def ran(cfg, event):
@@ -756,7 +899,7 @@ def ran(cfg, event):
     if ctx:
         sid, entry, cwd, tool, inp, _ = ctx
         item = queue.find_open(cfg, sid, queue.fingerprint(tool, inp), sessions.lineage(entry), "auto",
-                               _same_call(tool, inp, cwd))
+                               _compare(tool, inp, cwd))  # its files may have changed by the run itself
         if item:
             queue.mark_answered_locally(cfg, item["id"], "the call ran: a later try was let through")
 

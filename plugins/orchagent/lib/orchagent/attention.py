@@ -15,9 +15,12 @@ import time
 from typing import NamedTuple
 
 from . import cli, kitty, queue, sessions, store, tmux_sessions, tmuxctl
+from .gate import ASKED_RULE
 from .request_screen import shortened
 
 log = logging.getLogger(__name__)
+ASKED_QUIET, BLOCKED_QUIET = 300, 30  # for calls auto mode asks about while it is paused, and for those it blocked
+DOWN_SECONDS = 600         # how long it is worth telling that auto mode's check doesn't answer
 FLOOR_SECONDS = 60         # how long the master has to settle a floor or auto item (a delegation, or a deny)
 ATTACH_SECONDS = 15        # how long a new tab may take to attach
 LEFT_SECONDS = 60          # how long after the user looked away something they left open is brought once more
@@ -57,6 +60,7 @@ class Need(NamedTuple):
     entry: dict   # the session's registry entry
     text: str
     since: float  # when it began to need the user
+    quiet: float = 0  # it waits this long after what was brought for the same session (see _joins)
 
 
 # ---------------------------------------------------------------- what needs the user
@@ -82,6 +86,8 @@ def _since(item, offline, now):
     """When an open item began to need the user, or None while it is the master's or the offline judge's. `offline`:
     since when the master is, or None."""
     created, escalation = store.parse_ts(item.get("createdAt")) or 0, item.get("escalation") or {}
+    if item.get("rule") == ASKED_RULE:
+        return created  # the session waits at it, and only the user can answer
     if item.get("status") == "escalated" and escalation.get("by") != "gate":
         return store.parse_ts(escalation.get("at")) or created
     if item.get("category") in queue.USER_ONLY and now >= created + FLOOR_SECONDS:
@@ -107,7 +113,8 @@ def _needs(cfg, now):
         # not the command: it can hold secrets, and approving takes reading all of it
         what = _said(item.get("question")) if item.get("type") == "question" else \
             f"{shortened(item.get('tool') or '-', 40)} needs your approval ({shortened(item.get('rule') or '-', 40)})"
-        out.append(Need(item["id"], e, f"{item['id']}: {what}", since))
+        quiet = 0 if item.get("category") != "auto" else ASKED_QUIET if item.get("rule") == ASKED_RULE else BLOCKED_QUIET
+        out.append(Need(item["id"], e, f"{item['id']}: {what}", since, quiet))
     for e in entries:
         if e.get("status") != "active" or not e.get("sessionId"):
             continue
@@ -117,6 +124,10 @@ def _needs(cfg, now):
         if at and states[-1]["kind"] == "blocked" and (store.parse_ts(live.get("turnStartedAt")) or 0) <= at:
             out.append(Need(f"blocked:{e.get('key')}:{states[-1]['ts']}", e, f"blocked: {_said(states[-1].get('text'))}",
                             at))
+        down = store.parse_ts(live.get("checkDown"))
+        if down and now - down < DOWN_SECONDS:
+            out.append(Need(f"check:{e.get('key')}:{live['checkDown']}", e, "Claude Code's auto mode check doesn't answer: "
+                            "the session's calls fail until it does", down))
         if e.get("kind") == "tmux":
             count, oldest = tmux_sessions.stuck_mail(cfg, e, now)
             if count:
@@ -167,6 +178,13 @@ def _remembered(cfg, key, at, now):
     return path.exists() and (item is None or item.get("status") in queue.OPEN)  # None: it couldn't be read
 
 
+def _joins(n, needs, announced, now):
+    """Is it better brought later, together with what comes next? The user was just told of this session, or (for a call
+    auto mode asks about) has another such request of it open."""
+    return any(0 <= now - announced[m.key] < n.quiet for m in needs if m.key in announced
+               and m.entry.get("key") == n.entry.get("key") and (n.quiet == BLOCKED_QUIET or m.quiet == n.quiet))
+
+
 def _save(cfg, state):
     store.write(cfg.state_dir / "attention.json", state)
 
@@ -193,7 +211,8 @@ def step(cfg, now: float) -> None:
             failed[n.key] = before["failed"][n.key]
             if 0 < failed[n.key][1] - now <= RETRY_SECONDS[-1]:
                 continue
-        fresh.append(n)
+        if not _joins(n, needs, announced, now):
+            fresh.append(n)
     current = {n.key for n in needs}
     state = {"announced": {key: at for key, at in announced.items() if key in current or _remembered(cfg, key, at, now)}
              | {n.key: now for n in fresh},

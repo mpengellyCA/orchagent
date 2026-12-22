@@ -106,7 +106,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(item["decision"], {**item["decision"], "behavior": "allow", "scope": "once",
                                             "by": "master", "reason": "routine local"})
         mail = mailbox.pending(self.cfg, "s1")
-        self.assertEqual(mail[-1]["text"], f"[orchAgent] {p['id']} approved (once): retry it")
+        self.assertEqual(mail[-1]["text"], f"[orchAgent] {p['id']} approved (once): retry the same call")
         p2 = self.perm()
         run_cli("decide", p2["id"], "deny", "use make", sid=None)
         self.assertEqual(mailbox.pending(self.cfg, "s1")[-1]["text"], f"[orchAgent] {p2['id']} denied: use make")

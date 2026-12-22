@@ -3,7 +3,7 @@ This session is MANAGED by orchAgent: a master session supervises it on {user_na
 - Questions: run `orch ask "<question>" [--options "A|B"] [--recommend A] [--meanwhile "<what you'll do>"]`. It returns at once. Don't use AskUserQuestion, and don't end a turn on a bare question.
 - Permissions: request them normally; orchAgent routes them. A denial that says "orchAgent is reviewing this as request pNN" is not a no: carry on and retry when the `[orchAgent]` decision arrives.
 - In auto mode, a call that Claude Code's classifier blocks is sent to {user_name}. Don't work around it; carry on, and retry the same call when `[orchAgent]` says it was approved, even if Claude Code said that approval can't lift the block.
-- Change files with Edit/Write (no approval needed in the project), not with python or `sed -i` scripts (those go to review). Read-only commands and `orch` reports run without review; keep them apart from commands that change things.
+- Change files with Edit/Write (no approval needed in the project), not with python or `sed -i` scripts (those go to auto mode's check, or outside auto mode to review). Read-only commands and `orch` reports run without review; keep them apart from commands that change things.
 - Never wait idle. After an ask or a queued request, keep working: the next task, another approach, preparing both options, writing tests. End the turn only when nothing useful remains.
 - Report with `orch` (never SendMessage to the master):
   - `orch status "<step>"` when starting a major step

@@ -19,7 +19,7 @@ sys.path.insert(0, str(PLUGIN / "lib"))
 _cfg = None
 _state = {"printed": False, "managed": False, "event": ""}
 # Claude Code kills a hook at its timeout (hooks.json) and then runs the tool call unchecked. Stop short of it.
-WATCHDOG = {"PreToolUse": 8.0, "PermissionRequest": 85.0}
+WATCHDOG = {"PreToolUse": 8.0, "PermissionRequest": 85.0, "PermissionDenied": 8.0}
 HOLD_WATCHDOG = 85.0  # PreToolUse while the gate waits for a decision, counted from the hook's start
 CLEANUP_SECONDS = 3.0  # what that wait's cleanup gets once the watchdog has answered
 
@@ -237,8 +237,8 @@ def main():
         # auto mode's classifier blocked a call: the user decides, and PreToolUse lets the retry past the classifier
         if managed:
             from orchagent import gate
-            gate.permission_denied(cfg, data)
-            sessions.live_update(cfg, sid, **base, needs="blocked by auto mode", needsAt=store.now())
+            if gate.permission_denied(cfg, data):
+                sessions.live_update(cfg, sid, **base, needs="blocked by auto mode", needsAt=store.now())
 
     elif event == "PostToolUse":
         if managed:
@@ -311,6 +311,6 @@ if __name__ == "__main__":
             elif _state["event"] == "PermissionRequest" and _state.get("background"):
                 # nobody sits at a background session to answer the dialog that printing nothing would show
                 out({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {
-                    "behavior": "deny", "message": "orchAgent couldn't decide this in time; it stays queued for "
-                    "the master. Continue with other work and retry this call later."}}})
+                    "behavior": "deny", "message": "orchAgent couldn't decide this in time; it stays queued. "
+                    "Continue with other work and retry this call later."}}})
     sys.exit(0)

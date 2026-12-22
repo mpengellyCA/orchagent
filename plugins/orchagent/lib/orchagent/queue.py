@@ -360,11 +360,12 @@ def find_open(cfg, session_id, fp, lineage=(), category=None, accept=None):
     return None
 
 
-def newest(cfg, session_id, fp, lineage=(), category=None):
+def newest(cfg, session_id, fp, lineage=(), category=None, accept=None):
     """The latest permission item for this call, whatever became of it."""
     ids = {session_id, *lineage}
     return next((it for it in reversed(list_items(cfg)) if it.get("sessionId") in ids and it.get("type") == "permission"
-                 and it.get("fingerprint") == fp and category in (None, it.get("category"))), None)
+                 and it.get("fingerprint") == fp and category in (None, it.get("category"))
+                 and (not accept or accept(it))), None)
 
 
 def pid_alive(pid) -> bool:

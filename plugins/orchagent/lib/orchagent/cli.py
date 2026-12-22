@@ -76,22 +76,24 @@ def notify_child(cfg, session_id, text):
 
 def apply_decision(cfg, item_id, behavior, scope, by, reason, shown=None):
     item = queue.decide(cfg, item_id, behavior, scope, by, reason, shown)
-    if behavior == "allow":
-        text = f"[orchAgent] {item_id} approved ({scope}): retry it"
-    else:
-        text = f"[orchAgent] {item_id} denied: {reason}"
     gate_pid = item.get("gatePid")
     if gate_pid and queue.pid_alive(gate_pid):
         return item  # the gate holding this request returns the decision itself; no retry notice needed
     if item.get("sessionId"):
-        notify_child(cfg, item["sessionId"], text)
+        notify_child(cfg, item["sessionId"], decision_notice(item))
     return item
 
 
 def decision_notice(item):
+    from .request_screen import one_line
     d = item["decision"]
     if d["behavior"] == "allow":
-        return f"[orchAgent] {item['id']} approved ({d['scope']}): retry it"
+        text = f"[orchAgent] {item['id']} approved ({d['scope']}): retry the same call"
+        if item.get("cwd"):  # an approval holds only there
+            text += f" from {one_line(item['cwd'])}"
+            if item.get("tool") == "Bash" and item.get("branch"):
+                text += f" on branch {one_line(item['branch'])}"
+        return text
     return f"[orchAgent] {item['id']} denied: {d.get('reason')}"
 
 

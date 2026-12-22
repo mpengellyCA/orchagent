@@ -61,7 +61,7 @@ class ServerQueueApiTest(unittest.TestCase):
         self.assertEqual(code, 200)
         d = queue.get(self.cfg, p["id"])["decision"]
         self.assertEqual((d["behavior"], d["scope"], d["by"]), ("allow", "session", "user"))
-        self.assertEqual(mailbox.pending(self.cfg, "s1")[-1]["text"], f"[orchAgent] {p['id']} approved (session): retry it")
+        self.assertEqual(mailbox.pending(self.cfg, "s1")[-1]["text"], f"[orchAgent] {p['id']} approved (session): retry the same call")
 
     def test_decide_endpoint_floor_session_scope_rejected_400(self):
         p = self.perm("floor", "floor:push", "git push")

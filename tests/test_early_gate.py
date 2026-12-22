@@ -108,7 +108,8 @@ class EarlyGateTest(EarlyGateBase):
     def test_retry_uses_once_grant(self):
         self.pre()
         self.decide()
-        self.assertEqual(self.notices, [f"[orchAgent] {self.items()[0]['id']} approved (once): retry it"])
+        self.assertEqual(self.notices, [f"[orchAgent] {self.items()[0]['id']} approved (once): retry the same call "
+                                        f"from {self.repo} on branch feat"])
         ft = FakeTime()
         self.assertEqual(self.verdict(self.pre(ft=ft))[0], "allow")
         self.assertEqual((ft.ticks, len(self.items())), (0, 1))
@@ -466,7 +467,8 @@ class LateTest(EarlyGateBase):
             return real(item, cfg)
         with mock.patch.object(gate, "queued_message", side_effect=message):
             self.assertEqual(self.verdict(self.pre())[0], "deny")
-        self.assertEqual(self.notices, [f"[orchAgent] {self.items()[0]['id']} approved (once): retry it"])
+        self.assertEqual(self.notices, [f"[orchAgent] {self.items()[0]['id']} approved (once): retry the same call "
+                                        f"from {self.repo} on branch feat"])
         self.assertEqual(self.verdict(self.pre(ft=FakeTime()))[0], "allow")
 
     def killed(self, sig, decide):
@@ -490,7 +492,8 @@ class LateTest(EarlyGateBase):
         self.assertEqual(self.notices, [])
         item = self.killed(signal.SIGTERM, decide=True)
         self.assertFalse(item.get("consumed"))
-        self.assertEqual(self.notices, [f"[orchAgent] {item['id']} approved (once): retry it"])
+        self.assertEqual(self.notices, [f"[orchAgent] {item['id']} approved (once): retry the same call "
+                                        f"from {self.repo} on branch feat"])
 
     def test_killed_during_the_recheck(self):
         real, armed = subprocess.run, []
@@ -508,7 +511,8 @@ class LateTest(EarlyGateBase):
             self.assertEqual(self.verdict(self.pre(ft=FakeTime(tick)))[0], "deny")
         item = self.items()[0]
         self.assertFalse(item.get("consumed"))
-        self.assertEqual(self.notices, [f"[orchAgent] {item['id']} approved (once): retry it"])
+        self.assertEqual(self.notices, [f"[orchAgent] {item['id']} approved (once): retry the same call "
+                                        f"from {self.repo} on branch feat"])
 
     def test_a_finishing_gate_leaves_a_parallel_ones_pid(self):
         other = subprocess.Popen(["sleep", "30"])

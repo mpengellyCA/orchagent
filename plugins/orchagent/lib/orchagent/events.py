@@ -91,6 +91,7 @@ class Watcher:
         self.first = True
         self.last_digest = clock()
         self.digest = {}       # session label → list of "kind: text"
+        self.auto_off = {}     # session key → (when it was first seen out of auto mode, in which turn)
         self.turn_end = {}     # sessionId → last turnEndedAt seen
 
     def _emit(self, out, key, line):
@@ -192,14 +193,31 @@ class Watcher:
             self._oversee(e, sid, live, label)
 
     def _auto_off(self, out, e, live, label):
-        """Say once, also over restarts, that a session isn't in the auto mode it was started in."""
-        if not self.resume or e.get("autoOffSaid") or not automode.missing(e, live):
-            return  # not resumed: a new master's look at what is open, whose other lines are dropped
+        """Say once, also over restarts, that a session isn't in the auto mode it was started in: when that lasts for a
+        minute or into another turn. Once it was back in auto mode, it is said again."""
+        if live.get("checkDown"):
+            self._emit(out, ("check", live["checkDown"], e.get("key")), f"AUTO_OFF {label}: Claude Code's auto mode check "
+                       f"doesn't answer in {_name(e.get('name'))}: its calls fail until it does, and it may retry them "
+                       "later. There is nothing to approve")
         from . import sessions
-        with sessions.registry(self.cfg) as reg:
-            for x in reg:
-                if x.get("key") == e.get("key"):
-                    x["autoOffSaid"] = store.now()
+
+        def said(at):
+            with sessions.registry(self.cfg) as reg:
+                for x in reg:
+                    if x.get("key") == e.get("key"):
+                        x["autoOffSaid"] = at
+        if not self.resume:
+            return  # a new master's look at what is open, whose other lines are dropped
+        if not automode.missing(e, live):
+            self.auto_off.pop(e.get("key"), None)
+            if e.get("autoOffSaid") and live.get("permissionMode") == "auto":
+                said(None)
+            return
+        now, turn = self.clock(), live.get("turnStartedAt")
+        since, first = self.auto_off.setdefault(e.get("key"), (now, turn))
+        if e.get("autoOffSaid") or now - since < 60 and turn == first:
+            return
+        said(store.now())
         out.append(f"AUTO_OFF {label}: auto mode isn't active in {_name(e.get('name'))} (it runs in "
                    f"{_name(live.get('permissionMode'))}): you decide its calls, as APPROVAL lines")
 

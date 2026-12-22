@@ -25,13 +25,15 @@ orch ask "<question>" [--options "A|B|C"] [--recommend A] [--meanwhile "<what yo
 Run tools as usual; orchAgent routes what needs a decision to the master or the user. The outcomes:
 - **Allowed**: the call runs.
 - **"orchAgent is reviewing this as request p42 …"**: not a no. It's queued. Carry on with other work.
-  When `[orchAgent] p42 approved (once): retry it` arrives, retry the *same* call (same command). If it says
-  `denied: <reason>`, take the alternative it suggests.
+  When `[orchAgent] p42 approved (once): retry the same call from <folder> on branch <branch>` arrives, do exactly
+  that. If it says `denied: <reason>`, take the alternative it suggests.
 - **A normal prompt**: the user is answering in person.
 - **Blocked by auto mode's classifier**: orchAgent has sent the call to the user. Don't work around it; carry on with
-  other work. When `[orchAgent] p42 approved (once): retry it` arrives, retry the same call, even if Claude Code's
+  other work. When `[orchAgent] p42 approved (once): …` arrives, retry the same call, even if Claude Code's
   message says that approval can't lift the block: orchAgent lets that one call through. Before that, a retry
-  is refused.
+  is refused. The approval is for the files as they were: if you change a script the call runs, or wait more than a
+  day, the user is asked again.
+- **Auto mode's check doesn't answer** ("Classifier unavailable"): nobody blocked the call. Try it again later.
 
 Sessions that orchAgent starts run in Claude Code's auto mode, where its classifier judges ordinary calls. In another
 mode (`acceptEdits`, `default`), commands go to the master.
