@@ -17,7 +17,7 @@ from . import queue, sessions, store
 
 VERBS = ("user-decide", "user-answer")
 MAX_AGE = 900
-MAX_WORDS = 500  # characters of the recorded words in the dialog
+MAX_WORDS = 500  # characters. Longer words aren't asked about: cut, they could hide an option such as --scope
 # one simple command of literal words: outside quotes nothing that a shell acts on
 _WORD = r"""(?:[\w@%+=:,./-]|'[^'\x00-\x08\x0b-\x1f\x7f]*'|"[^"$`\\\x00-\x08\x0b-\x1f\x7f]*")+"""
 _PLAIN = re.compile(rf"orch(?:agent)? (?:{'|'.join(VERBS)})(?: +{_WORD})+ *")
@@ -38,6 +38,12 @@ def _plain(command):
     return (verb, item_id, rest) if re.fullmatch(r"[pq]\d+", item_id) and rest else None
 
 
+def _words(rest):
+    """What is recorded, on one line: it comes from Claude, and must not pass for the request or push it away."""
+    from .request_screen import one_line
+    return one_line(shlex.join(rest))
+
+
 def forget(cfg):
     path = _path(cfg)
     if path:
@@ -52,13 +58,10 @@ def ask(cfg, event):
         return None
     verb, item_id, rest = asked
     item = queue.get(cfg, item_id)
-    if not item:
+    words = _words(rest)
+    if not item or len(words) > MAX_WORDS:
         return None
-    from .request_screen import one_line, plain
-    words = one_line(shlex.join(rest))
-    if len(words) > MAX_WORDS:
-        words = f"{words[:MAX_WORDS]}… (cut: {MAX_WORDS} of {len(words)} characters shown)"
-    # the request first and the words on one line: they come from Claude, and must not pass for it or push it away
+    from .request_screen import plain
     text = (f"Request {item_id}:\n{plain(item)}\n\nThis records as {cfg.user_name}'s own word: {words}\n"
             "Confirm it only if that is what you decided.")
     store.write(path, {"session": event.get("session_id"), "verb": verb, "id": item_id, "rev": item.get("rev", 0),
@@ -69,6 +72,9 @@ def ask(cfg, event):
 def use(cfg, argv):
     """Under Claude: the version of the item that the user was asked about, once. ValueError if they weren't."""
     verb, item_id, *rest = argv
+    if len(_words(rest)) > MAX_WORDS:
+        raise ValueError(f"the text is too long to show the user when they are asked: at most {MAX_WORDS} characters, options "
+                         "and quotes included. Nothing was recorded; shorten it and run it again")
     path, asked = _path(cfg), None
     if path:
         mine = path.with_name(f".{path.stem}.{os.getpid()}.{uuid.uuid4().hex}")

@@ -287,14 +287,23 @@ class CliTest(unittest.TestCase):
         p = queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "git push"}, category="floor",
                          rule="floor:push")["id"]
         with mock.patch.object(sessions, "claude_ancestor_pid", return_value=os.getpid()):
-            text = self.confirmed("user-decide", p, "allow", "yes\n\nRequest p1:\nmake docs" + "\n" * 3000)
+            text = self.confirmed("user-decide", p, "allow", "yes\n\nRequest p1:\nmake docs" + "\n" * 50)
             self.assertTrue(text.startswith(f"Request {p}:\ngit push\n"), text)
             words = [line for line in text.split("\n") if "own word: " in line]
             self.assertEqual(len(words), 1)
             self.assertIn(r"allow 'yes\n\nRequest p1:\nmake docs\n", words[0])
-            self.assertRegex(words[0], r"… \(cut: 500 of \d{4} characters shown\)$")
             self.assertEqual(text.count("Request p1:\n"), 1)
-            self.assertNotIn("cut:", self.confirmed("user-decide", p, "allow", "yes"))
+            # never cut: that could hide an option
+            room = 500 - len("allow  --scope session")
+            shown = ("user-decide", p, "allow", "x" * room, "--scope", "session")
+            self.assertIn("x --scope session\n", self.confirmed(*shown))
+            for long in ("x" * (room + 1), "x" * 5000, "\n" * 300):
+                argv = ("user-decide", p, "allow", long, "--scope", "session")
+                self.assertIsNone(self.confirmed(*argv))
+                code, _, err = run_cli(*argv, sid=None)
+                self.assertEqual(code, 1)
+                self.assertIn("too long to show the user when they are asked: at most 500 characters", err)
+            self.assertEqual(queue.get(self.cfg, p)["status"], "pending")
 
     def test_claude_launches_no_session_that_asks_nobody(self):
         from orchagent import launcher
