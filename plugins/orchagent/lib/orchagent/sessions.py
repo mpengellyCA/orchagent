@@ -190,12 +190,18 @@ def is_running(pid, started) -> bool:
     return bool(pid and started) and process_started(pid) == started
 
 
+def running_processes(cfg, session_id) -> list:
+    """The Claude processes a conversation is open in, wherever they are, as their hooks reported them."""
+    return _running(live_get(cfg, session_id))
+
+
+def _running(live, other_than=None):
+    return [p for p in live.get("processes") or [] if p["pid"] != other_than and is_running(**p)]
+
+
 def running_pid(cfg, session_id):
-    """The pid of the Claude process a conversation is open in, wherever that is, as its hooks reported it; None
-    when it has ended or died."""
-    d = live_get(cfg, session_id)
-    running = d.get("state") != "ended" and is_running(d.get("claudePid"), d.get("claudeStarted"))
-    return d["claudePid"] if running else None
+    """The pid of one of them, or None when the conversation has ended or its processes died."""
+    return next((p["pid"] for p in running_processes(cfg, session_id)), None)
 
 
 def _new_since(cfg, session_id, t):
@@ -329,11 +335,30 @@ def live_update(cfg, session_id, **fields):
     if not session_id:
         return {}
     with store.locked(_live_path(cfg, session_id), {}) as d:
-        d.update({k: v for k, v in fields.items() if v is not None})
-        d["sessionId"] = session_id
-        d["updatedAt"] = store.now()
-        d.setdefault("firstSeenAt", time.time())
-        return dict(d)
+        return _update_live(d, session_id, fields)
+
+
+def _update_live(d, session_id, fields):
+    d.update({k: v for k, v in fields.items() if v is not None})
+    if fields.get("claudePid") and fields.get("claudeStarted"):
+        # claudePid is the latest one; the user may have the same conversation open in a terminal too
+        d["processes"] = _running(d, fields["claudePid"]) + [{"pid": fields["claudePid"],
+                                                              "started": fields["claudeStarted"]}]
+    d["sessionId"] = session_id
+    d["updatedAt"] = store.now()
+    d.setdefault("firstSeenAt", time.time())
+    return dict(d)
+
+
+def session_ended(cfg, session_id, ended_pid, **fields):
+    """The conversation was closed in process `ended_pid`. It has ended unless another process still has it open: then
+    the live state stays that one's."""
+    with store.locked(_live_path(cfg, session_id), {}) as d:
+        d["processes"] = _running(d, ended_pid)
+        if d["processes"]:
+            d["claudePid"], d["claudeStarted"] = d["processes"][-1]["pid"], d["processes"][-1]["started"]
+        else:
+            _update_live(d, session_id, {**fields, "state": "ended"})
 
 
 def turn_interrupted(cfg, session_id, turn_started_at):

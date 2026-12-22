@@ -358,7 +358,8 @@ class SessionBase(Base):
         p = subprocess.Popen(["sleep", "60"])
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
-        self.live(**{"state": "idle", "claudePid": p.pid, "claudeStarted": sessions.process_started(p.pid), **state})
+        self.live(**{"state": "idle", "processes": [{"pid": p.pid, "started": sessions.process_started(p.pid)}],
+                     **state})
         return p
 
 
@@ -632,7 +633,7 @@ class ReopenTest(SessionBase):
         self.resume_dir.return_value = str(moved)
         died = subprocess.Popen(["true"])
         died.wait()
-        self.live(state="busy", claudePid=died.pid, claudeStarted=1)  # it died in the middle of a turn
+        self.live(state="busy", processes=[{"pid": died.pid, "started": 1}])  # it died in the middle of a turn
         launcher.message(self.cfg, KEY, "hello")
         _, name, cwd, _, _, _ = self.tmux.did("start")[0]
         self.assertEqual((name, cwd), (NAME, str(moved)))
@@ -663,7 +664,7 @@ class ReopenTest(SessionBase):
         self.assertEqual(len(self.tmux.did("start")), 1)
 
     def test_ended_or_reused_process_does_not_block_reopening(self):
-        for case in ({"state": "ended"}, {"claudeStarted": 1}):
+        for case in ({"state": "ended", "processes": []}, {"processes": [{"pid": os.getpid(), "started": 1}]}):
             with self.subTest(case):
                 self.tmux.alive = False
                 self.tmux.actions.clear()
@@ -867,7 +868,7 @@ class LifeCycleTest(SessionBase):
         process = {"pid": p.pid, "started": sessions.process_started(p.pid)}
         with sessions.registry(self.cfg) as reg:
             reg[0]["process"] = process
-        self.live(claudePid=process["pid"], claudeStarted=process["started"])  # the hooks report the same one
+        self.live(processes=[process])  # the hooks report the same one
         with self.assertRaisesRegex(RuntimeError, "still running, and"):
             launcher.stop(self.cfg, KEY)
         self.assertEqual(self.entry()["status"], "active")
@@ -934,6 +935,119 @@ for step in json.loads(sys.argv[1]):
         out.append(r.stdout + r.stderr)
 print(json.dumps(out))
 """
+
+
+# The same, staying open: one step per line on stdin, one answer per line on stdout.
+OPEN_CLAUDE = """import json, subprocess, sys
+for line in sys.stdin:
+    r = subprocess.run([sys.executable, HOOK, json.loads(line)["hook_event_name"]], input=line,
+                       capture_output=True, text=True)
+    print(json.dumps(r.stdout + r.stderr), flush=True)
+"""
+
+
+class TwoProcessesTest(SessionBase):
+    """One conversation open in orchAgent's tmux and in the user's own terminal, each running the real hooks."""
+    NEW = "99999999-2222-4333-8444-555555555555"
+
+    def setUp(self):
+        super().setUp()
+        hook = SERVER_DIR.parent / "scripts" / "hook.py"
+        self.claude.write_text(f"HOOK = {str(hook)!r}\n" + OPEN_CLAUDE)
+
+    def open(self, argv):
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+        def close():
+            p.kill()
+            p.communicate()
+        self.addCleanup(close)
+        self.hook(p, "SessionStart", source="resume")
+        return p
+
+    def open_tmux(self):
+        spec = self.spec(KEY)
+        spec.parent.mkdir(parents=True, exist_ok=True)
+        spec.write_text(json.dumps([sys.executable, str(self.claude)]))
+        p = self.open([sys.executable, str(ORCH), "_exec", KEY])
+
+        def kill(name):
+            if self.tmux.alive:
+                self.exit(p)
+            self.tmux.alive = False
+        self.tmux.kill = kill
+        return p
+
+    def open_terminal(self):
+        return self.open([sys.executable, str(self.claude)])
+
+    def hook(self, p, event, sid=SID, **fields):
+        p.stdin.write(json.dumps({"hook_event_name": event, "session_id": sid, "cwd": str(self.proj), **fields}) + "\n")
+        p.stdin.flush()
+        return json.loads(p.stdout.readline())
+
+    def exit(self, p):
+        self.hook(p, "SessionEnd", reason="other")
+        p.stdin.close()
+        p.wait()
+
+    def state(self, sid=SID):
+        return sessions.live_get(self.cfg, sid)["state"]
+
+    def check_terminal_survives_a_stop(self, terminal):
+        with self.assertRaisesRegex(RuntimeError, rf"elsewhere \(pid {terminal.pid}\)"):
+            launcher.stop(self.cfg, KEY)
+        self.assertEqual((self.entry()["status"], self.state()), ("active", "idle"))
+        self.assertEqual(sessions.live_get(self.cfg, SID)["claudePid"], terminal.pid)
+        self.assertIn("permissionDecision", self.hook(terminal, "PreToolUse", tool_name="Bash", tool_input={
+            "command": "git push --force origin main"}))
+        self.assertIn(f"pid {terminal.pid}", launcher.message(self.cfg, KEY, "hello")["delivery"])
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual(self.tmux.did("start"), [])  # no third one
+        self.exit(terminal)
+        self.assertEqual(self.state(), "ended")
+        launcher.stop(self.cfg, KEY)
+        self.assertEqual(self.entry()["status"], "stopped")
+
+    def test_stop_with_the_terminal_opened_last(self):
+        self.open_tmux()
+        self.check_terminal_survives_a_stop(self.open_terminal())
+
+    def test_stop_with_the_terminal_opened_first(self):
+        terminal = self.open_terminal()
+        self.open_tmux()
+        self.check_terminal_survives_a_stop(terminal)
+
+    def test_stop_finds_a_terminal_that_live_state_lost_during_the_kill(self):
+        terminal = self.open_terminal()
+        self.open_tmux()
+        kill = self.tmux.kill
+
+        def killed(name):
+            kill(name)
+            self.live(state="ended", processes=[])
+        self.tmux.kill = killed
+        with self.assertRaisesRegex(RuntimeError, rf"elsewhere \(pid {terminal.pid}\)"):
+            launcher.stop(self.cfg, KEY)
+        self.assertEqual(self.entry()["status"], "active")
+
+    def test_a_dead_process_does_not_keep_it_open(self):
+        terminal = self.open_terminal()
+        tmux = self.open_tmux()
+        terminal.kill()  # no SessionEnd
+        terminal.wait()
+        self.exit(tmux)
+        self.assertEqual(self.state(), "ended")
+        self.assertIsNone(sessions.running_pid(self.cfg, SID))
+
+    def test_a_normal_stop_and_clear_end_the_conversation(self):
+        tmux = self.open_tmux()
+        self.hook(tmux, "SessionEnd", reason="clear")
+        self.assertEqual(self.state(), "ended")
+        self.hook(tmux, "SessionStart", sid=self.NEW, source="clear")
+        self.assertEqual((self.state(), self.state(self.NEW)), ("ended", "idle"))
+        launcher.stop(self.cfg, KEY)
+        self.assertEqual(self.entry()["status"], "stopped")
 
 
 class SwitchedConversationTest(SessionBase):

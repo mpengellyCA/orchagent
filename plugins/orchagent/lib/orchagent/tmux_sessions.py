@@ -321,11 +321,18 @@ def _finished(cfg, e, now):
                 and not any(i.get("sessionId") in sessions.lineage(e) for i in queue.list(cfg, "open")))
 
 
+def _elsewhere(cfg, e):
+    """The running processes that have any of the session's conversations open, other than its own."""
+    return [p for i in sessions.lineage(e) for p in sessions.running_processes(cfg, i) if p != e.get("process")]
+
+
 def stop(cfg, key) -> None:
     """End the session's process; the conversation is kept. RuntimeError if it is still running afterwards."""
     lock = _lock(cfg, key, wait=True)  # a delivery in progress could reopen it
     try:
-        tmuxctl.kill(launcher.find(cfg, key)["tmux"])
+        e = launcher.find(cfg, key)
+        elsewhere = _elsewhere(cfg, e)  # before the kill, whose hooks change live state
+        tmuxctl.kill(e["tmux"])
         # stopped only once Claude is gone: hooks ignore a stopped session, so its last calls would be ungated. The
         # tmux session goes first, and tmux timing out looks the same as no session, so the process counts too
         end = time.monotonic() + STOP_SECONDS
@@ -333,7 +340,7 @@ def stop(cfg, key) -> None:
             e = launcher.find(cfg, key)
             process = e.get("process") or {}
             if not tmuxctl.exists(e["tmux"]) and not sessions.is_running(process.get("pid"), process.get("started")):
-                pid = next(filter(None, (sessions.running_pid(cfg, i) for i in sessions.lineage(e))), None)
+                pid = next((p["pid"] for p in elsewhere + _elsewhere(cfg, e) if sessions.is_running(**p)), None)
                 if not pid:
                     break
                 raise RuntimeError(f"{e['name']}: its conversation is still running elsewhere (pid {pid}), so it stays "

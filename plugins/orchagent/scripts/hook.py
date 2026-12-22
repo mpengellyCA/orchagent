@@ -270,7 +270,8 @@ def main():
         sessions.live_update(cfg, sid, **base, state="idle", turnEndedAt=store.now(), tool="")
 
     elif event == "SessionEnd":
-        sessions.live_update(cfg, sid, **base, state="ended", endedAt=store.now(), reason=data.get("reason"))
+        sessions.session_ended(cfg, sid, sessions.claude_ancestor_pid(), **base, endedAt=store.now(),
+                               reason=data.get("reason"))
 
 
 def _log_error(e):
