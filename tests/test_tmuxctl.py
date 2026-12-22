@@ -50,10 +50,9 @@ class TmuxTest(unittest.TestCase):
         self.addCleanup(self.kill_server)  # runs first, and also when the test fails
 
     def kill_server(self):
-        _, path = tmuxctl.tmux("display-message", "-p", "#{socket_path}")
         subprocess.run(["tmux", "-L", SOCKET, "kill-server"], capture_output=True)
-        if path.strip().endswith("/" + SOCKET):
-            Path(path.strip()).unlink(missing_ok=True)
+        # tmux leaves the socket file behind, also when the server exited by itself
+        Path(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", SOCKET).unlink(missing_ok=True)
 
     def script(self, name, body):
         path = self.dir / name
@@ -115,28 +114,73 @@ class TmuxTest(unittest.TestCase):
             got = self.dump([])
             self.assertIn(f"/{SOCKET},", got["env"]["TMUX"])
 
-    def fake_systemd_run(self, body):
+    def fake_systemd_run(self, body, path=None):
         bin_dir = self.dir / "bin"
         bin_dir.mkdir()
         stub = bin_dir / "systemd-run"
         stub.write_text(f"#!/bin/sh\necho \"$@\" >> '{self.dir}/systemd-run.log'\n{body}\n")
         stub.chmod(0o755)
-        return mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"})
+        return mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{path or os.environ['PATH']}"})
+
+    def systemd_run_calls(self):
+        return (self.dir / "systemd-run.log").read_text().splitlines()
 
     def test_server_start_goes_through_systemd_run_once(self):
-        with self.fake_systemd_run('shift 4\nexec "$@"'):
+        with self.fake_systemd_run('shift 4\nexec "$@"'), self.assertNoLogs(tmuxctl.log):
             self.start(["sleep", "60"], "orch-a")
             self.start(["sleep", "60"], "orch-b")
-        log = (self.dir / "systemd-run.log").read_text().splitlines()
-        self.assertEqual(len(log), 1)
-        self.assertTrue(log[0].startswith("--user --scope --quiet --expand-environment=no tmux "), log[0])
+        probe, start = self.systemd_run_calls()  # nothing for the second session
+        self.assertEqual(probe, "--user --scope --quiet --expand-environment=no true")
+        self.assertTrue(start.startswith("--user --scope --quiet --expand-environment=no tmux "), start)
         self.assertTrue(tmuxctl.exists("orch-b"))
 
-    def test_failing_systemd_run_falls_back(self):
-        with self.fake_systemd_run("exit 1"):
+    def test_systemd_run_without_expand_environment(self):
+        body = ('case "$*" in *--expand-environment*)\n'
+                "  echo \"systemd-run: unrecognized option '--expand-environment=no'\" >&2; exit 1;; esac\n"
+                'shift 3\nexec "$@"')
+        with self.fake_systemd_run(body), self.assertNoLogs(tmuxctl.log):
             self.start(["sleep", "60"])
-        self.assertTrue((self.dir / "systemd-run.log").exists())
+        self.assertTrue(self.systemd_run_calls()[-1].startswith("--user --scope --quiet tmux "))
         self.assertTrue(tmuxctl.exists("orch-t"))
+
+    def test_no_scope_starts_directly_and_warns(self):
+        body = "echo 'Failed to connect to user scope bus' >&2\nexit 1"
+        with self.fake_systemd_run(body), self.assertLogs(tmuxctl.log, "WARNING") as logs:
+            self.start(["sleep", "60"])
+        self.assertIn("Failed to connect to user scope bus", logs.output[0])
+        self.assertIn("restart", logs.output[0])
+        self.assertEqual(len(self.systemd_run_calls()), 1)
+        self.assertTrue(tmuxctl.exists("orch-t"))
+
+    def test_missing_systemd_run_starts_directly_and_warns(self):
+        (self.dir / "tmux").symlink_to(shutil.which("tmux"))
+        sleep = shutil.which("sleep")
+        with mock.patch.dict(os.environ, {"PATH": str(self.dir)}), self.assertLogs(tmuxctl.log, "WARNING") as logs:
+            self.start([sleep, "60"])
+            self.assertTrue(tmuxctl.exists("orch-t"))
+        self.assertIn("systemd-run not found", logs.output[0])
+
+    def test_tmux_failure_inside_systemd_run_is_not_retried(self):
+        body = 'case "$*" in *" true") exit 0;; esac\necho "tmux says no" >&2\nexit 1'
+        with self.fake_systemd_run(body):
+            with self.assertRaisesRegex(RuntimeError, "tmux says no"):
+                self.start(["sleep", "60"])
+        self.assertFalse(tmuxctl.exists("orch-t"))
+
+    def hanging_systemd_run(self, before):
+        body = f'case "$*" in *" true") exit 0;; esac\n{before}\nexec sleep 30'
+        return self.fake_systemd_run(body)
+
+    def test_timeout_after_the_session_started_is_success(self):
+        with self.hanging_systemd_run('shift 4\n"$@"'), mock.patch.object(tmuxctl, "START_TIMEOUT", 1):
+            self.start(["sleep", "60"])
+        self.assertTrue(tmuxctl.exists("orch-t"))
+
+    def test_timeout_without_a_session_raises(self):
+        with self.hanging_systemd_run(":"), mock.patch.object(tmuxctl, "START_TIMEOUT", 0.5):
+            with self.assertRaises(RuntimeError):
+                self.start(["sleep", "60"])
+        self.assertFalse(tmuxctl.exists("orch-t"))
 
     def test_server_settings(self):
         with mock.patch.dict(os.environ, {"ORCH_BIN": "/opt/or ch/bin/orch"}):
@@ -189,6 +233,16 @@ class TmuxTest(unittest.TestCase):
                 self.draw(f"{RULE}\n❯ {row}\n{RULE}", 1, 2, name=f"orch-{i}")
                 self.assertFalse(tmuxctl.ready_for_input(f"orch-{i}"))
 
+    def test_not_ready_with_wrapped_placeholder(self):
+        self.draw(f'{RULE}\n❯ \x1b[2mTry "a long\n  suggestion"\x1b[0m\n{RULE}', 1, 2)
+        self.assertFalse(tmuxctl.ready_for_input("orch-t"))
+
+    def test_not_ready_without_the_bottom_rule(self):
+        for i, below in enumerate(["", "  ──", "── draft"]):
+            with self.subTest(below):
+                self.draw(f"{RULE}\n❯ \n{below}", 1, 2, name=f"orch-{i}")
+                self.assertFalse(tmuxctl.ready_for_input(f"orch-{i}"))
+
     def test_not_ready_with_draft(self):
         self.draw(f"{RULE}\n❯ fix the\n{RULE}", 1, 9)
         self.assertFalse(tmuxctl.ready_for_input("orch-t"))
@@ -222,7 +276,7 @@ class TmuxTest(unittest.TestCase):
         """A session that records the first line it receives at a prompt box (or, raw, the first key)."""
         out, ready = self.dir / "got", self.dir / "reading"
         read = ("tty.setraw(0); open(READY, 'w').close(); data = os.read(0, 100)" if raw else
-                "sys.stdout.buffer.write('\\x1b[2J\\x1b[H❯\\u00a0'.encode()); sys.stdout.flush()\n"
+                f"sys.stdout.buffer.write('\\x1b[2J\\x1b[H❯\\u00a0\\r\\n{RULE}\\x1b[1;3H'.encode()); sys.stdout.flush()\n"
                 "open(READY, 'w').close(); data = sys.stdin.buffer.readline()")
         body = ("import os, sys, tty\n"
                 f"READY = {str(ready)!r}\n"
@@ -249,26 +303,45 @@ class TmuxTest(unittest.TestCase):
         wait_for(out.exists)
         self.assertEqual(out.read_text(), text + "\n")
 
-    def test_type_line_never_presses_enter_on_a_dialog(self):
+    def raw_box(self, below, answer):
+        """A raw-mode session showing a prompt box with `below` under its first row. Every byte received is kept,
+        and answered by writing `answer` (a Python expression of the bytes, `data`)."""
         out, ready = self.dir / "got", self.dir / "reading"
+        screen = f"\x1b[2J\x1b[H❯\u00a0\r\n{below}\x1b[1;3H"
         body = ("import os, sys, tty\n"
-                "def show(text):\n"
-                "    sys.stdout.buffer.write(('\\x1b[2J\\x1b[H' + text).encode()); sys.stdout.flush()\n"
+                "def show(data):\n"
+                "    sys.stdout.buffer.write(data); sys.stdout.flush()\n"
                 "tty.setraw(0)\n"
-                "show('❯\\u00a0')\n"
+                f"show({screen!r}.encode())\n"
                 f"open({str(ready)!r}, 'w').close()\n"
                 "while True:\n"
                 "    data = os.read(0, 100)\n"
                 f"    with open({str(out)!r}, 'ab') as fh:\n"
                 "        fh.write(data)\n"
-                "    show(' ❯ 1. Yes\\r\\n   2. No\\x1b[1;3H')\n")
-        self.start([sys.executable, self.script("dialog.py", body)])
+                f"    show({answer})\n")
+        self.start([sys.executable, self.script("box.py", body)])
         wait_for(ready.exists)
-        wait_for(lambda: tmuxctl.ready_for_input("orch-t"))
-        self.assertFalse(tmuxctl.type_line("orch-t", tmuxctl.LINE))
+        wait_for(lambda: "❯" in tmuxctl.pane_text("orch-t"))
+        return out
+
+    def assert_typed_without_enter(self, out):
         tmuxctl.tmux("send-keys", "-t", "=orch-t:", "-l", "Z")  # anything sent before this has arrived too
         wait_for(lambda: out.read_bytes().endswith(b"Z"))
         self.assertEqual(out.read_bytes(), (tmuxctl.LINE + "Z").encode())
+
+    def test_type_line_never_presses_enter_on_a_dialog(self):
+        dialog = "\x1b[2J\x1b[H ❯ 1. Yes\r\n   2. No\x1b[1;3H"
+        out = self.raw_box(RULE, f"{dialog!r}.encode()")
+        wait_for(lambda: tmuxctl.ready_for_input("orch-t"))
+        self.assertFalse(tmuxctl.type_line("orch-t", tmuxctl.LINE))
+        self.assert_typed_without_enter(out)
+
+    def test_multi_line_draft_is_not_ready_and_gets_no_enter(self):
+        out = self.raw_box(f"  my unfinished draft\r\n{RULE}", "data")  # echoes what is typed
+        wait_for(lambda: "unfinished" in tmuxctl.pane_text("orch-t"))
+        self.assertFalse(tmuxctl.ready_for_input("orch-t"))
+        self.assertFalse(tmuxctl.type_line("orch-t", tmuxctl.LINE))
+        self.assert_typed_without_enter(out)
 
     def test_type_line_fails_on_a_tmux_error(self):
         with mock.patch.object(tmuxctl, "tmux", return_value=(1, "no")) as run:

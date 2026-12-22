@@ -1,4 +1,5 @@
 """Commands on orchAgent's own tmux server (`tmux -L orchagent`, or $ORCH_TMUX_SOCKET) and what a pane shows."""
+import logging
 import os
 import re
 import shlex
@@ -9,6 +10,9 @@ from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent.parent
 LINE = "[orchAgent] You have a message."
+START_TIMEOUT = 30
+TIMED_OUT = 124
+log = logging.getLogger(__name__)
 PROMPT = "❯"
 SGR = re.compile(r"\x1b\[([0-9;:]*)m")
 OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")  # hyperlinks
@@ -30,7 +34,9 @@ def _run(cmd, timeout, env=None):
     try:
         r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, env=env,
                            stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except subprocess.TimeoutExpired as e:
+        return TIMED_OUT, str(e)
+    except OSError as e:
         return 1, str(e)
     return r.returncode, r.stdout if r.returncode == 0 else r.stderr
 
@@ -53,6 +59,22 @@ def _pane(name):
     return f"={name}:"
 
 
+def _scope_prefix(env):
+    """(the systemd-run command that starts a process in its own scope, "") or (None, why there is none)."""
+    if not shutil.which("systemd-run"):
+        return None, "systemd-run not found"
+    base = ["systemd-run", "--user", "--scope", "--quiet"]
+    # Since systemd 258 a scope's $VARS are replaced unless turned off. Before 254 they never were, and the
+    # option is rejected. Probing with `true` also keeps tmux's own failures apart from systemd-run's.
+    for prefix in ([*base, "--expand-environment=no"], base):
+        code, out = _run([*prefix, "true"], START_TIMEOUT, env)
+        if code == 0:
+            return prefix, ""
+        if "expand-environment" not in out:
+            break
+    return None, out.strip()
+
+
 def new_session(name: str, cwd: str, argv: list[str], env: dict[str, str]) -> None:
     """Start a detached session running `argv` (no shell) with `env` added to its environment."""
     if not os.path.isdir(cwd):  # tmux would silently start in another directory
@@ -66,15 +88,16 @@ def new_session(name: str, cwd: str, argv: list[str], env: dict[str, str]) -> No
     cmd = _command([*args, "--", *map(_arg, argv)])
     server_env = dict(os.environ)
     server_env.setdefault("ORCH_BIN", str(PLUGIN_ROOT / "bin" / "orch"))  # for the F8 binding
-    code = None
-    if tmux("list-sessions")[0] != 0 and shutil.which("systemd-run"):
-        # A server started in its own scope survives a restart of the service that started it. Without
-        # --expand-environment=no, systemd-run would replace $VARS in argv.
-        code, out = _run(["systemd-run", "--user", "--scope", "--quiet", "--expand-environment=no", *cmd], 30,
-                         server_env)
-    if code != 0:
-        code, out = _run(cmd, 30, server_env)
-    if code != 0:
+    if tmux("list-sessions")[0] != 0:  # this call starts the server
+        # in its own scope it survives a restart of the service that started it
+        prefix, why = _scope_prefix(server_env)
+        if prefix:
+            cmd = [*prefix, *cmd]
+        else:
+            log.warning("starting the tmux server without its own systemd scope (%s): restarting the service "
+                        "that started it would kill every session in it", why)
+    code, out = _run(cmd, START_TIMEOUT, server_env)
+    if code != 0 and not (code == TIMED_OUT and exists(name)):
         raise RuntimeError(f"tmux could not start session {name}: {out.strip()}")
 
 
@@ -122,7 +145,8 @@ def _styled(rows):
 
 def _prompt_row(name):
     """(cursor column, what follows the prompt mark as _styled triples) when the cursor's row starts with the
-    mark in column 0; None otherwise, and on any doubt."""
+    mark in column 0 and the box's bottom rule is the next row, so the box holds one line; None otherwise, and on
+    any doubt."""
     # one tmux command, so the cursor and the text belong to the same moment
     code, out = tmux("display-message", "-p", "-t", _pane(name), "#{cursor_x} #{cursor_y} #{pane_in_mode}", ";",
                      "capture-pane", "-p", "-e", "-t", _pane(name))
@@ -132,9 +156,10 @@ def _prompt_row(name):
     try:
         x, y, in_mode = map(int, cursor.split())
         chars = _styled(rows[:y + 1])
+        below = SGR.sub("", OSC.sub("", rows[y + 1])).rstrip()
     except (ValueError, IndexError):
         return None
-    if in_mode or y >= len(rows) or not chars or chars[0][0] != PROMPT:
+    if in_mode or not chars or chars[0][0] != PROMPT or set(below) != {"─"}:
         return None
     return x, chars[1:]
 
@@ -155,7 +180,10 @@ def busy_on_screen(name: str) -> bool:
 
 def type_line(name: str, text: str) -> bool:
     """Type one line and submit it. The pause keeps Enter from being read as part of a paste. Enter is pressed
-    only if the prompt then shows exactly `text`, so it can't land on a dialog that appeared meanwhile."""
+    only if the prompt then shows exactly `text`, so it can't land on a dialog that appeared meanwhile.
+
+    Call ready_for_input immediately before: this does not check what is on screen before typing. False can
+    mean the typed text was left in the box."""
     if tmux("send-keys", "-t", _pane(name), "-l", "--", _arg(text))[0] != 0:
         return False
     time.sleep(1)
