@@ -4,6 +4,7 @@
 ~/.local/bin/orchagent -> <state_dir>/current/bin/orchagent, so it follows the plugin's updates as the systemd
 units do. Everything that isn't starting the master is `orch`'s.
 """
+import json
 import os
 import shutil
 import sys
@@ -12,6 +13,12 @@ from pathlib import Path
 from . import cli, config, events, launcher, policy, queue, service, sessions, store
 
 PROMPT = "/orchagent:master"
+# In its own folder the master has none of a project's allow rules, and at a prompt nobody answers it decides nothing.
+# These are the commands it works with. Not `delegate`, `service` and `setup`; and what it approves in the user's name
+# (--by user, all that a floor request takes) and a session without permission checks are always theirs to confirm.
+PERMISSIONS = {"allow": ["Bash(orch snapshot)", "Bash(orch pending)", "Bash(orch watch --check)"] +
+               [f"Bash(orch {verb} *)" for verb in ("send", "decide", "answer", "launch", "expect", "retire", "relay")],
+               "ask": ["Bash(orch decide *--b*)", "Bash(orch launch *bypassPermissions*)"]}
 # what a managed session does with `orch`: these pass through from inside one too
 SESSION_COMMANDS = ("status", "waiting", "blocked", "done", "report", "ask", "whoami", "join", "pending", "snapshot")
 NOT_SET_UP = "orchAgent isn't set up on this machine: run `orchagent setup`"
@@ -114,10 +121,10 @@ def start(cfg, resume, force, extra):
     except OSError as e:
         print(f"orchagent: can't use {folder}: {e.strerror}", file=sys.stderr)
         return 2
-    args = []
+    args = ["--settings", json.dumps({"permissions": PERMISSIONS})]
     if resume:
         if _has_conversation(folder):
-            args = ["--continue"]
+            args.append("--continue")
         else:
             print(f"orchagent: no earlier master conversation in {folder}; starting a new one.")
     # The prompt on a resume too: monitors aren't restored with a conversation, and invoking the skill is what
@@ -149,6 +156,9 @@ def _claim(cfg, record, force):
             blocked = _other_master(cfg)
             if blocked or running:
                 return blocked or _running_message(running[0]["pid"])
+        with store.locked(cfg.state_dir / "master.json", {}, write=False) as d:  # else the skill has the master write it
+            if not isinstance(d, dict) or not d.get("title"):
+                store.write(cfg.state_dir / "master.json", {**(d if isinstance(d, dict) else {}), "title": "orchAgent master"})
         store.write(record, {"pid": os.getpid(), "started": sessions.process_started(os.getpid()),
                              **({"others": running} if running else {})})
     dead = _dead_master_with_follower(cfg)

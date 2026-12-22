@@ -1,5 +1,6 @@
 """The `orchagent` command: start the master from any folder. A fake `claude` on PATH, a temp HOME, never a real one."""
 import fcntl
+import fnmatch
 import json
 import os
 import shutil
@@ -65,7 +66,12 @@ class Base(unittest.TestCase):
         return subprocess.CompletedProcess(argv, *json.loads(r.stdout))
 
     def calls(self):
-        return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
+        """The starts of Claude; what `orchagent` itself passes with --settings is in `settings`, not in `argv`."""
+        calls = [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
+        for c in calls:
+            if c["argv"][:1] == ["--settings"]:
+                c["settings"], c["argv"] = json.loads(c["argv"][1]), c["argv"][2:]
+        return calls
 
     def conversation(self):
         d = self.home / ".claude" / "projects" / "".join(
@@ -95,6 +101,39 @@ class StartTest(Base):
         self.assertEqual(self.folder.stat().st_mode & 0o777, 0o700)
         self.assertFalse((self.home / ".claude.json").exists())  # trust is left to Claude Code
         self.assertTrue(os.access(ORCHAGENT, os.X_OK))
+
+    def test_its_own_commands_need_no_prompt(self):
+        self.conversation()
+        for args in ((), ("--continue",)):
+            self.run_cmd(*args)
+            self.assertEqual(list(self.calls()[-1]["settings"]), ["permissions"])
+            rules = self.calls()[-1]["settings"]["permissions"]
+
+            def says(command):  # as Claude Code does: ask goes before allow
+                for kind in ("ask", "allow"):
+                    if any(fnmatch.fnmatchcase(f"Bash({command})", r) for r in rules[kind]):
+                        return kind
+            for command in ("snapshot", "pending", "watch --check", "send s1 hi", "decide p1 allow ok", "answer q1 yes",
+                            "launch app task", "expect s1 20 tests", "retire s1 done", "relay show m1"):
+                self.assertEqual(says("orch " + command), "allow", command)
+            for command in ("decide p1 allow --by user", "decide --by=user p1 allow", "decide p1 allow --b user",
+                            "launch app task --permission bypassPermissions"):
+                self.assertEqual(says("orch " + command), "ask", command)
+            for command in ("orch delegate app x", "orch service install", "orch setup", "orchagent setup", "git push"):
+                self.assertIsNone(says(command), command)
+
+    def test_says_which_disabled_rules_stay_on(self):
+        self.cfg.policy_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.policy_dir / "policy.toml").write_text('[[rule]]\nname = "floor:orch-control"\ndisabled = true\n')
+        r = self.run_cmd()
+        self.assertIn("always stay on: floor:orch-control", r.stdout + r.stderr)
+
+    def test_the_record_has_a_title(self):
+        self.run_cmd()
+        self.assertEqual(store.read(self.cfg.state_dir / "master.json", {})["title"], "orchAgent master")
+        self.record_master(title="mine", heartbeatEpoch=1)
+        self.run_cmd("--force")
+        self.assertEqual(store.read(self.cfg.state_dir / "master.json", {}), {"title": "mine", "heartbeatEpoch": 1})
 
     def test_an_open_master_folder_is_closed_to_others(self):
         self.folder.mkdir(parents=True)

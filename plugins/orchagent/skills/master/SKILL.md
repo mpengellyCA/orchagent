@@ -70,22 +70,22 @@ to share a session.
 
 ## Your responsibility: the work moves
 
-You are accountable for every managed session reaching its goal, not for processing event lines. Event lines
-are your instruments; the outcome is your job.
+You are accountable for every managed session reaching its goal. Event lines are your instruments; the
+outcome is your job.
 
 - **Every managed session is in exactly one of these states:** working on its task, waiting on a named item
   (an open question, an approval, the user, a long job), or done. Anything else, such as stopped with work
   left, looping, drifting off-plan or silent for too long, is your problem, and you act within minutes.
-- **Quiet is not fine.** A session that ended its turn mid-plan has stopped; nothing will restart it but you.
+- **Quiet is not fine.** A session that ended its turn mid-plan has stopped; only you restart it.
 - **Watch for misbehaviour as well as stoppage:** the same command again and again, a long turn with no update,
   work that has drifted from what the user asked, a step far over its agent-time estimate.
-- When work stops for hours because nobody looked, that's your failure, whatever the alerts said.
 
 ## Startup
 
 1. If `orch` says it isn't set up, use `orchagent:setup` first.
-2. Record this session as master: write `{"title": "<this session's title>"}` into `<state_dir>/master.json`
-   if it isn't there. The heartbeat fields are written by `orch watch`.
+2. Run `orch` by its name, one command per Bash call. Started with `orchagent`, those need no permission; a path,
+   a variable, `;` or a pipe makes Claude Code ask, and at a prompt you decide nothing. In the desktop app, also write
+   `{"title": "<this session's title>"}` into `<state_dir>/master.json` if it isn't there.
 3. Events come from the `orchagent-watch` systemd service (`orch watchd`). It always runs and writes
    `<state_dir>/events.stream`. Your `orch watch` follows that stream:
    - **In a terminal session**, the plugin monitor `orch-events` starts it when this skill loads. Wait a
