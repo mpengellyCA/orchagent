@@ -475,6 +475,20 @@ def _strip(seg, notes=None):
         seg = new
 
 
+def _after_assignments(seg):
+    """The command behind a segment's leading assignments (_strip keeps one that sets an _EXEC_VARS variable);
+    None if there is none."""
+    i = 0
+    while True:
+        end = _assignment_end(seg, i)
+        if end is None or end >= len(seg) or not seg[end].isspace():
+            break
+        i = end
+        while i < len(seg) and seg[i].isspace():
+            i += 1
+    return seg[i:] if 0 < i < len(seg) else None
+
+
 def is_syntax(seg):
     """A segment that runs nothing itself: assignments, a loop/case header, a block's closing word."""
     return _assignments_only(seg) or bool(_SYNTAX.match(seg))
@@ -485,16 +499,23 @@ _HEREDOC = re.compile(r"""<<(-?)[ \t]*(['"]?)([A-Za-z_][\w.-]*)\2([^\n]*)\n""")
 _BLANK_BODY = str.maketrans({"'": " ", '"': " ", "#": " "})
 # commands that only read a heredoc body as text (a report, a message, file contents)
 _TEXT_SINKS = {"orch", "cat", "tee", "git", "gh"}
+# a heredoc body these read is a program: rules also see it whole (launchers in front of one included)
+_INTERP = r"(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua|fish|setsid|systemd-run|script|strace|parallel)"
+_INTERP_WORD = re.compile(_INTERP + r"$")
+_INTERP_PIPE = re.compile(r"\|\s*(?:[^\s|]*/)?" + _INTERP + r"(?![\w.-])")
 
 
-def _drop_text_heredocs(command):
+def _drop_text_heredocs(command, programs=None):
     """Remove heredoc bodies that a text-reading command consumes, so the words in a report or a commit message
     aren't matched as commands. A body stays when it goes to anything else (bash, ssh, python, sudo tee …) or
     when the line pipes onward (`cat <<EOF | bash`). Quoting is tracked the way bash does it: a `<<` inside
-    quotes is text (and the lines after it are commands), but one inside `"$( … )"` is a real heredoc."""
-    if "\\\n" in command:
-        # bash joins backslash-newline in an unquoted body (and in the terminator search) but not in a quoted
-        # one; rather than model that, keep every body as commands: the floors see all of it, nothing is allowed
+    quotes is text (and the lines after it are commands), but one inside `"$( … )"` is a real heredoc.
+
+    `programs` collects each body an interpreter reads, as one text headed by the interpreter's name."""
+    # bash joins backslash-newline in an unquoted body (and in the terminator search) but not in a quoted
+    # one; rather than model that, keep every body as commands: the floors see all of it, nothing is allowed
+    keep = "\\\n" in command
+    if keep and programs is None:
         return command
     out, last, i, n = [], 0, 0, len(command)
     stack = ["n"]  # n: normal, s: '…', d: "…", c: $( … )
@@ -542,11 +563,17 @@ def _drop_text_heredocs(command):
                 dash, word, rest = m.group(1), m.group(3), m.group(4)
                 end = re.compile(r"^" + (r"\t*" if dash else "") + re.escape(word) + r"[ \t]*$", re.M) \
                     .search(command, m.end())
-                if not end:
-                    break  # unterminated: leave it, and everything after, as is
                 prefix = command[command.rfind("\n", 0, i) + 1:i]
                 words = _strip(re.split(r"\$\(|`|\|\||&&|[;|&(]", prefix)[-1].strip()).split()
+                words = (_after_assignments(" ".join(words)) or " ".join(words)).split()
                 head = words[0].rsplit("/", 1)[-1] if words else ""
+                if programs is not None:
+                    piped = _INTERP_PIPE.search(rest)
+                    name = head if _INTERP_WORD.match(head) else piped.group(0).lstrip("| ") if piped else None
+                    if name:  # bash also runs an unterminated heredoc, to the end of the input
+                        programs.append(name + " <<\n" + command[m.end():end.start() if end else n])
+                if not end:
+                    break  # unterminated: leave it, and everything after, as is
                 if head in _TEXT_SINKS and "|" not in rest.replace("||", ""):
                     out.append(command[last:m.end()])
                     body = command[m.end():end.start()]
@@ -561,7 +588,7 @@ def _drop_text_heredocs(command):
             continue
         i += 1
     out.append(command[last:])
-    return "".join(out)
+    return command if keep else "".join(out)
 
 
 _ORCH_REPORT = re.compile(r"^orch\s+(status|waiting|blocked|done|report|ask)\b")
@@ -599,7 +626,15 @@ def _flat(command):
     """Last resort for a command too deep to parse: split on every operator and group opener, so floor rules
     still see each command word."""
     parts = re.split(r"[;&|\n()`{}]+|\$\(|[<>]\(", command)
-    return [p for p in (_strip(x) for x in parts if x.strip()) if p]
+    out = []
+    for p in (_strip(x) for x in parts if x.strip()):
+        chain = [p] if p else []
+        while chain and (rest := _after_assignments(chain[-1])):
+            chain.append(_strip(rest))
+        # the bare command first, so a long chain can't use up the time before it is checked; of the forms in
+        # between, only those a rule reads (TMUX=…)
+        out += [c for c in chain[-1:] + chain[:-1][:1] + [c for c in chain[1:-1] if c.startswith("TMUX")][:8] if c]
+    return out
 
 
 def segments(command: str) -> list:
@@ -614,7 +649,8 @@ def _segments(command, depth, notes):
         return _flat(command)
     out = []
     # heredocs first, on the text as written: a body is dropped only when no line continuation is anywhere
-    command, ok = _lex(_join_lines(_drop_text_heredocs(command or "")))
+    programs = notes.setdefault("programs", [])
+    command, ok = _lex(_join_lines(_drop_text_heredocs(command or "", programs)))
     if re.search(r"(^|[\s;&|(`])case\s", command):
         # a case pattern's `)` isn't modelled where groups are matched: no allow, and floors see the flat split
         ok = False
@@ -629,6 +665,11 @@ def _segments(command, depth, notes):
         seg = _strip(seg, notes)
         if not seg:
             continue
+        rest = _after_assignments(seg)
+        if rest:
+            # `HOME=x git push`: the segment stays as written (never allowed; rules on the assignment see it),
+            # and what it runs is checked like any command, so the assignment hides it from no floor or deny
+            out.extend(_segments(rest, depth + 1, notes))
         m = _SHELL_C.match(seg)
         if m:
             try:
@@ -682,6 +723,8 @@ def _segments(command, depth, notes):
         m = _SUDO.match(seg)
         if m:
             out.extend(_segments(seg[m.end():], depth + 1, notes))
+    if depth == 0:
+        out.extend(programs)  # last: expanding their words must not use up the glob budget of real commands
     return out
 
 

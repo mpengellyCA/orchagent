@@ -1,8 +1,10 @@
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import TempConfig
 from orchagent import policy
@@ -129,6 +131,100 @@ class PolicyTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 v = policy.evaluate(self.cfg, "orchagent", "Bash", {"command": cmd}, str(repo), "feat")
                 self.assertNotEqual(v.rule, "floor:orch-control")
+
+    KEPT_VARS = ("PATH TMUX TMUX_TMPDIR HOME IFS ENV BASH_ENV BASH_FUNC_x CDPATH PS4 SHELLOPTS BASHOPTS "
+                 "PROMPT_COMMAND LD_PRELOAD DYLD_LIBRARY_PATH GIT_DIR PAGER MANPAGER LESS EDITOR VISUAL BROWSER "
+                 "PYTHONPATH NODE_OPTIONS NPM_CONFIG_X PERL5LIB RUBYOPT JAVA_TOOL_OPTIONS _JAVA_OPTIONS "
+                 "XDG_CONFIG_HOME ZDOTDIR SUDO_ASKPASS PHPRC PHP_INI_SCAN_DIR SSH_AUTH_SOCK DOCKER_HOST TMPDIR "
+                 "SHELL BASH_X AWKPATH RIPGREP_CONFIG_PATH GREP_OPTIONS TAR_OPTIONS GZIP BZIP2 XZ_OPT ZSTD_X GH_TOKEN "
+                 "GITHUB_TOKEN ORCH_CONFIG CLAUDE_X ANTHROPIC_X MAKEFLAGS GNUMAKEFLAGS MFLAGS PYTEST_ADDOPTS "
+                 "CARGO_HOME RUSTC_X GOFLAGS COMPOSER_X PHP_X JQ_X").split()
+
+    def test_kept_assignment_never_hides_a_command(self):
+        for cmd, rule in [
+            ("TMUX= rm -rf ~/Documents", "floor:delete-outside"), ("TMUX= git push origin main", "floor:push"),
+            ("TMUX= ssh host ls", "floor:deploy"), ("TMUX= npm publish", "floor:deploy"),
+            ("TMUX= cp x ~/.claude/settings.json", "floor:global-config"),
+            ('TMUX= bash -c "rm -rf ~/x"', "floor:delete-outside"),
+            ("TMUX= env orch decide p1 approve", "floor:orch-control"),
+            ("TMUX= timeout 5 tmux -L orchagent ls", "floor:orch-control"),
+            ("TMUX= nohup tmux -L orchagent ls", "floor:orch-control"),
+            ("TMUX= command tmux -L orchagent ls", "floor:orch-control"),
+            ("TMUX= env tmux -L orchagent ls", "floor:orch-control"),
+            ('TMUX= bash -c "tmux -L orchagent ls"', "floor:orch-control"),
+            ("TMUX= rm -rf /", "deny:rm-root"), ("HOME=x git push", "floor:push"),
+            ("HOME=x timeout 5 tmux -L orchagent ls", "floor:orch-control"),
+            ("ORCH_CONFIG=x timeout 5 orch attach y", "floor:orch-control"),
+            ("HOME=x nohup kitty @ ls", "floor:orch-control"), ("HOME=x env TMUX= git push", "floor:push"),
+            ("FOO=1 HOME=x env BAR=2 PATH=y git push", "floor:push"), ("HOME=x " + "env HOME=x " * 30 + "git push",
+                                                                        "floor:push"),
+            # TMUX picks the server for whatever the wrapper runs
+            ("TMUX=/tmp/tmux-1000/orchagent,1,0 timeout 5 tmux send-keys a Enter", "floor:orch-control"),
+            ("TMUX=/tmp/x,1,0 nice tmux send-keys a", "floor:orch-control"),
+            ("TMUX=/tmp/x,1,0 env tmux send-keys a", "floor:orch-control"),
+            ('TMUX=/tmp/x,1,0 bash -c "tmux send-keys a"', "floor:orch-control"),
+            ('HOME=x env TMUX_TMPDIR=/tmp/x /usr/bin/timeout 5 tmux ls', "floor:orch-control"),
+        ]:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.bash(cmd).rule, rule)
+
+    def test_kept_assignment_is_never_less_strict(self):
+        severity = policy.SEVERITY
+        bare = [("rm -rf /", "feat"), ("rm -rf ~/Documents", "feat"), ("git push origin main", "feat"),
+                ("git commit -m x", "main"), ("ssh host ls", "feat"), ("npm publish", "feat"),
+                ("sudo ls", "feat"), ("cp x ~/.claude/settings.json", "feat"), ("cat ~/.ssh/id_rsa", "feat"),
+                ('bash -c "rm -rf ~/x"', "feat"), ("timeout 5 git push", "feat"), ("nohup kitty @ ls", "feat"),
+                ("tmux -L orchagent ls", "feat"), ("orch decide p1 approve", "feat"),
+                ("env orch attach y", "feat"), ("eval 'git push'", "feat"), ("cd /tmp && rm -rf x", "feat")]
+        with mock.patch.object(policy, "_git_toplevel", lambda cwd: str(self.repo)):
+            for cmd, branch in bare:
+                want = severity[self.bash(cmd, branch).category]
+                self.assertGreaterEqual(want, severity["floor"], cmd)
+                for var in self.KEPT_VARS:
+                    with self.subTest(var=var, cmd=cmd):
+                        self.assertTrue(policy._sets_exec_var(f"{var}=x"))
+                        self.assertGreaterEqual(severity[self.bash(f"{var}=x {cmd}", branch).category], want)
+            for cmd in ("ls", "cat a", "git status", "pytest -q", "cd sub", "echo hi", "orch status working"):
+                for var in self.KEPT_VARS:
+                    with self.subTest(var=var, cmd=cmd):
+                        self.assertNotEqual(self.bash(f"{var}=x {cmd}").category, "allow")
+                        self.assertNotEqual(self.bash(f"{var}=x env {cmd}").category, "allow")
+
+    def test_launcher_bodies_across_lines(self):
+        tmux = "import subprocess as s\ns.run(['tmux',\n  '-L',\n  'orchagent',\n  'ls'])\n"
+        kitty = "import subprocess as s\ns.run(['kitty',\n  '@', 'ls'])\n"
+        for cmd in (f'python3 -c "\n{tmux}"', f'python3 -c "\n{kitty}"', f"python3 - <<'E'\n{tmux}E",
+                    f"python3 <<E\n{kitty}E", f"HOME=x /usr/bin/python3 - <<'E'\n{tmux}E",
+                    f"cat <<'E' | python3 -\n{tmux}E", f"setsid python3 - <<'E'\n{tmux}E",
+                    f"python3 - <<'E'\n{tmux}", f"cd x && python3 - <<'E'\nx = 1 \\\n  + 2\n{tmux}E",
+                    "node - <<'E'\nrun(['tmux',\n'-S', '/tmp/tmux-501/orchagent'])\nE",
+                    "python3 -c \"run('tmux -S /tmp/tmux-123456/orchagent ls')\"",
+                    "setsid orch attach x", "systemd-run --user orch decide p1 approve",
+                    'script -qc "orch attach x" /dev/null', "find . -exec setsid orch attach x \\;",
+                    'find . -exec sh -c "tmux -L orchagent ls" \\;'):
+            with self.subTest(cmd=cmd):
+                v = self.bash(cmd)
+                self.assertEqual((v.category, v.rule), ("floor", "floor:orch-control"))
+
+    def test_text_about_terminal_control_is_not_floor(self):
+        body = "setsid tmux\n-L orchagent ls\nkitty @ ls\n"
+        for cmd in ("export -n TMUX", "export -n TMUX=x", 'find . -exec grep -n "tmux -L orchagent" {} +',
+                    'find . -exec grep -n "orch attach" {} +', f"cat <<'E' > notes.md\n{body}E",
+                    f"git commit -F - <<'E'\n{body}E", f'git commit -m "{body}"',
+                    f"git commit -m \"$(cat <<'E'\n{body}E\n)\"", "python3 - <<'E'\nprint('tmux')\nE",
+                    "setsid orch status working", "systemd-run --user sleep 5"):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(self.bash(cmd).rule, "floor:orch-control")
+
+    def test_long_launcher_input_is_quick(self):
+        for cmd in ("python3 " + "tmux " * 1900, 'python3 -c "' + "tmux\n" * 1900 + '"',
+                    "python3 - <<'E'\n" + "tmux\n" * 1900 + "E"):
+            start = time.monotonic()
+            self.bash(cmd)
+            self.assertLess(time.monotonic() - start, policy.MAX_SECONDS / 2)
+
+    def test_long_chain_of_assignments_still_floors(self):
+        self.assertEqual(self.bash("HOME=x env " * 800 + "git push").rule, "floor:push")
 
     def test_no_false_floor_from_message_text(self):
         self.assertEqual(self.bash('git commit -m "fix push bug"').rule, "allow:git-local")

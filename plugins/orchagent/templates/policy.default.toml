@@ -138,7 +138,7 @@ name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
 # TMUX and TMUX_TMPDIR pick the server without -L: set for a tmux command, or exported
-pattern = '''^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*TMUX(?:_TMPDIR)?\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?tmux(?![\w.-])|^(?:export|(?:declare|typeset)\s+-\w*x\w*)\s+(?:(?:"[^"]*"|'[^']*'|[^\s"'])+\s+)*TMUX(?:_TMPDIR)?(?:\+?=|\s|$)'''
+pattern = '''(?s)^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*TMUX(?:_TMPDIR)?\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:tmux(?![\w.-])|(?:env|timeout|nice|ionice|nohup|command|exec|builtin|time|stdbuf|flock|unbuffer|chronic|xargs|watch|sudo|eval|(?:ba|z|da|k)?sh|fish|setsid|systemd-run|script|strace|parallel)\b.*(?<![\w.-])tmux(?![\w.-]))|^(?:export(?!(?:(?!TMUX).)*?\s-[a-zA-Z]*n\s)|(?:declare|typeset)\s+-\w*x\w*)\s+(?:(?:"[^"]*"|'[^']*'|[^\s"'])+\s+)*TMUX(?:_TMPDIR)?(?:\+?=|\s|$)'''
 
 [[rule]]
 name = "floor:orch-control"
@@ -158,9 +158,17 @@ pattern = '''^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"
 name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
-# launchers and interpreters that would run these themselves. The socket name must stand alone (or follow -L
-# or tmux-NNNN/): a repo path holding the word isn't the socket
-pattern = '''^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua|setsid|systemd-run|script|strace|parallel|fish)\b|find\b(?=.*\s-(?:exec|execdir|ok|okdir)\s)).*(?:\btmux\b.*(?:(?<![\w./-])|(?<=-L)|(?<=tmux-\d{4}/))orchagent(?![\w./-])|\bkitt(?:y|en)\b[\s"',]+@)'''
+# launchers and interpreters that would run these themselves, also in a program over several lines. The socket
+# name must stand alone, follow -L or end tmux-<uid>/: a repo path holding the word isn't the socket. For find,
+# only what -exec runs counts (not `-exec grep "tmux …"`)
+pattern = '''(?s)^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua|setsid|systemd-run|script|strace|parallel|fish)\b|find\b(?=.*?\s-(?:exec|execdir|ok|okdir)\s+["']?(?:[^\s"'=]*/)?(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua|setsid|systemd-run|script|strace|parallel|fish|tmux|kitty|kitten|env|timeout|nice|nohup|(?:ba|z|da|k)?sh)(?![\w.-])))(?:(?>.*?\btmux\b).*(?:(?:(?<![\w./-])|(?<=-L))orchagent(?![\w./-])|tmux-\d+/orchagent(?![\w.-]))|.*\bkitt(?:y|en)\b[\s"',]+@)'''
+
+[[rule]]
+name = "floor:orch-control"
+category = "floor"
+tool = "Bash"
+# orch's controls run through a launcher
+pattern = '''(?s)^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:(?:setsid|systemd-run|script|strace|parallel|fish)\b|find\b(?=.*?\s-(?:exec|execdir|ok|okdir)\s+["']?(?:[^\s"'=]*/)?(?:setsid|systemd-run|script|strace|parallel|fish|orch|env|timeout|nice|nohup|(?:ba|z|da|k)?sh)(?![\w.-]))).*(?<![\w.-])orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b)[a-z_]'''
 
 [[rule]]
 name = "floor:orch-control"
