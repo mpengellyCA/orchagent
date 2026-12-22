@@ -62,6 +62,11 @@ def _from_live(cfg) -> list:
                  "project": cfg.project_of(cwd), "kind": "joined", "createdAt": store.now()}
         if e.get("kind") == "inbox":
             continue
+        # the changed-code baselines (review._save); without them HEAD must not pass for one
+        bases = {**(e.get("review") or {}), **(d.get("reviewBases") or {})}
+        if "review" not in e and not bases:
+            e["reviewLost"] = True
+        e["review"] = bases
         ids = lineage(found.get(e.get("key"))) | lineage(e)
         found[e.get("key")] = {**e, "sessionId": sid, "previousIds": sorted(ids - {sid}), "status": "active"}
     return list(found.values())
@@ -135,7 +140,9 @@ def lineage(entry) -> set:
 
 def for_live(entry) -> dict:
     """What a session's live state keeps of its entry, to rebuild the registry from (_from_live)."""
-    return {k: v for k, v in entry.items() if k not in ("history", "review", "needsShown", "wakeMail")}
+    return {**{k: v for k, v in entry.items() if k not in ("history", "needsShown", "wakeMail")},
+            "review": {repo: {k: r[k] for k in ("base", "since", "seen") if k in r}
+                       for repo, r in (entry.get("review") or {}).items()}}
 
 
 def unattended(entry) -> bool:

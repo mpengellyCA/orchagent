@@ -365,6 +365,131 @@ class ReviewTest(unittest.TestCase):
                 queue.decide(self.cfg, item["id"], "deny", "once", "user", "no")
                 self.assertEqual(hook(self.FLOOR), "deny")
 
+    SLOW = subprocess.TimeoutExpired("git", 2)
+
+    def test_a_check_that_did_not_finish_matches_no_earlier_approval(self):
+        for hook in (self.ptu, self.pr):
+            for command in (self.FLOOR, "pytest -q"):
+                with self.subTest(hook=hook.__name__, command=command):
+                    self.tearDown()
+                    self.setUp()
+                    self.write("tests/test_a.py", f"import subprocess\nsubprocess.run(['{hook.__name__}', '{command}'])\n")
+                    self.assertIn(hook(command), ("deny", "held"))
+                    item = queue.list(self.cfg, "open")[-1]
+                    queue.decide(self.cfg, item["id"], "allow", "once", "user", "")
+                    with self.unfinished():
+                        self.assertIn(hook(command), ("deny", "held"))
+                        if hook == self.pr and command != self.FLOOR:  # the approval it doesn't fit is used up
+                            self.assertEqual(hook(command), "deny")
+                        new = queue.list(self.cfg, "open")[-1]
+                        self.assertNotEqual(new["id"], item["id"])
+                        self.assertIn("couldn't be checked", new["reviewSummary"] + new["escalation"]["why"]
+                                      if new["category"] == "floor" else new["reviewSummary"])
+                        with self.assertRaisesRegex(ValueError, "only the user"):
+                            queue.decide(self.cfg, new["id"], "allow", "once", "master", "", rev=new.get("rev"))
+                        queue.decide(self.cfg, new["id"], "allow", "once", "user", "", rev=new.get("rev"))
+                        self.assertEqual(hook(command), "allow")   # once, by the call it was given for
+                        self.assertIn(hook(command), ("deny", "held"))
+                    self.write("tests/test_a.py", f"import subprocess\nsubprocess.run(['{command}', '{hook.__name__}'])\n")
+                    self.assertIn(hook(command), ("deny", "held"))  # nothing counts as reviewed by it
+
+    def unfinished(self):
+        """The check of the changed code doesn't finish."""
+        real = review._git
+
+        def git_(top, *args, **k):
+            if args[0] == "ls-files":
+                raise self.SLOW
+            return real(top, *args, **k)
+        return mock.patch.object(review, "_git", git_)
+
+    def test_an_open_floor_item_whose_check_no_longer_finishes_is_a_new_version(self):
+        self.write("tests/test_a.py", "import subprocess\n")
+        self.assertEqual(self.ptu(self.FLOOR), "deny")
+        with self.unfinished():
+            self.assertEqual(self.ptu(self.FLOOR), "deny")
+            self.assertEqual(self.ptu(self.FLOOR), "deny")
+        item = queue.list(self.cfg, "open")[-1]
+        self.assertEqual(item["rev"], 1)
+        self.assertIn("couldn't be checked", item["escalation"]["why"])
+        with self.assertRaises(queue.Changed):
+            queue.decide(self.cfg, item["id"], "allow", "once", "user", "")
+        queue.decide(self.cfg, item["id"], "allow", "once", "user", "", rev=1)
+        self.assertEqual(self.ptu(self.FLOOR), "deny")  # now the check finishes, and what it flags was never shown
+
+    def test_a_check_in_another_repo_that_did_not_finish_is_incomplete(self):
+        done = {"report": [], "leftOut": {}, "flagged": 1, "hashes": {}, "files": ["a"], "reasons": [], "common": "c",
+                "at": 1.0, "incomplete": "it took too long"}
+        with mock.patch.object(review, "run_targets", return_value=(["/other"], [], [])), \
+                mock.patch.object(review, "_repo", return_value=("c", "/other", "h")), \
+                mock.patch.object(review, "check", side_effect=[None, done]):
+            rv = review.check_run(self.cfg, None, "/x", "pytest")
+        self.assertEqual(rv["incomplete"], "it took too long")
+        self.assertFalse(review.covers({"decision": {"reviewHashes": {}, "reviewRepo": "c"}}, rv))
+
+    def test_an_unchecked_approval_needs_the_files_the_call_names_unchanged(self):
+        (self.repo / "run.py").write_text("1\n")
+        with self.unfinished():
+            command = "pytest run.py && git push origin feat"
+            self.assertEqual(self.ptu(command), "deny")
+            queue.decide(self.cfg, queue.list(self.cfg, "open")[-1]["id"], "allow", "once", "user", "")
+            (self.repo / "run.py").write_text("2\n")
+            self.assertEqual(self.ptu(command), "deny")
+
+    def test_the_offline_texts_of_a_floor_call_name_the_code(self):
+        self.write("tests/test_a.py", "import subprocess\n")
+        os.remove(self.cfg.state_dir / "master.json")
+        out = gate.pre_tool_use(self.cfg, self.event(self.FLOOR, "PreToolUse"))["hookSpecificOutput"]
+        self.assertEqual(out["permissionDecision"], "ask")
+        self.assertIn("tests/test_a.py", out["permissionDecisionReason"])
+        out = gate.permission_request(self.cfg, self.event(self.FLOOR, "PermissionRequest"), judge=no_judge)
+        self.assertNotIn("hookSpecificOutput", out)  # Claude Code's own prompt
+        self.assertIn("tests/test_a.py", out["systemMessage"])
+        with sessions.registry(self.cfg) as reg:
+            reg[0].update(kind="tmux", tmux="t")
+        out = gate.pre_tool_use(self.cfg, self.event(self.FLOOR, "PreToolUse"))["hookSpecificOutput"]
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("tests/test_a.py", out["permissionDecisionReason"])
+        out = gate.permission_request(self.cfg, self.event(self.FLOOR, "PermissionRequest"), judge=no_judge)
+        self.assertIn("tests/test_a.py", out["hookSpecificOutput"]["decision"]["message"])
+
+    def commit(self, rel, text):
+        (self.repo / rel).parent.mkdir(exist_ok=True)
+        (self.repo / rel).write_text(text)
+        git(self.repo, "add", ".")
+        git(self.repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "work")
+
+    def test_a_rebuilt_registry_keeps_the_baseline(self):
+        self.commit("tests/test_a.py", "import subprocess\n")
+        for text in ("[", None):
+            path = self.cfg.state_dir / "managed.json"
+            path.unlink() if text is None else path.write_text(text)
+            self.assertEqual(self.ptu("pytest"), "held")
+            self.assertIn("tests/test_a.py", queue.list(self.cfg, "open")[-1]["reviewSummary"])
+            self.assertNotIn("reviewLost", sessions.entries(self.cfg)[0])
+
+    def test_a_rebuilt_registry_without_a_baseline_adopts_no_head(self):
+        self.commit("tests/test_a.py", "import subprocess\n")
+        live = self.cfg.state_dir / "live" / "s1.json"
+        d = json.loads(live.read_text())
+        for key in ("managedEntry", "reviewBases", "reviewTops"):  # as an earlier version left it
+            d.pop(key, None)
+        live.write_text(json.dumps(d))
+        (self.cfg.state_dir / "managed.json").write_text("[")
+        self.assertIsNone(self.ptu("ls"))
+        self.assertEqual(self.ptu("pytest"), "held")
+        item = queue.list(self.cfg, "open")[-1]
+        self.assertIn("isn't known", json.dumps(item["review"]))
+        self.commit("tests/test_b.py", "import socket\n")
+        self.assertEqual(self.ptu("pytest"), "held")
+        item = queue.list(self.cfg, "open")[-1]
+        self.assertEqual(item["rev"], 1)
+        queue.decide(self.cfg, item["id"], "allow", "once", "master", "", rev=1)
+        self.assertEqual(self.ptu("pytest"), "allow")
+        self.assertIsNone(self.ptu("pytest"))  # what was approved is the baseline now
+        self.write("tests/test_c.py", "import socket\n")
+        self.assertEqual(self.ptu("pytest"), "held")
+
     def test_an_approval_does_not_cover_code_changed_after_it(self):
         self.write("tests/test_a.py", "import subprocess\n")
         self.assertEqual(self.ptu("pytest"), "held")

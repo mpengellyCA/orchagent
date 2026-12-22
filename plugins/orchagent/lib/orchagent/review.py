@@ -42,6 +42,8 @@ def runner_only(v):
     rules = {v.rule} | set(v.allows)
     return v.category == "allow" and rules <= RUNNER_RULES | {"allow:nav", "allow:shell-syntax"}
 RULE = "judge:unreviewed-code"
+UNCHECKED = "the changed code couldn't be checked"
+LOST = "@lost:"          # before a repo in an approval's hashes: it sets the baseline there
 BUDGET = 3.0            # seconds for one check; past it the run goes to the master
 MAX_LINE = 2000         # characters kept of a flagged line
 MAX_REPORT = 64 * 1024  # bytes of flagged lines kept for one run
@@ -174,6 +176,11 @@ def _entry_review(cfg, entry):
     return {}
 
 
+def _lost(cfg, entry):
+    """Was this session's entry rebuilt without what it had reviewed? Then its first look at a repo is no baseline."""
+    return any(e.get("reviewLost") for e in sessions.entries(cfg) if e.get("key") == (entry or {}).get("key"))
+
+
 def _save(cfg, entry, common, base=None, ok=None, seen=None):
     key = (entry or {}).get("key")
     if not key:
@@ -182,6 +189,7 @@ def _save(cfg, entry, common, base=None, ok=None, seen=None):
         for x in reg:
             if x.get("key") == key:
                 r = x.setdefault("review", {}).setdefault(common, {})
+                new = base and not r.get("base")
                 if base and not r.get("base"):
                     r["base"] = base
                     r.setdefault("since", time.time())
@@ -191,6 +199,8 @@ def _save(cfg, entry, common, base=None, ok=None, seen=None):
                     r.setdefault("ok", {}).update(ok)
                     if len(r["ok"]) > 2000:  # keep the newest
                         r["ok"] = dict(list(r["ok"].items())[-2000:])
+                if new:  # for a registry that is lost (sessions._from_live)
+                    sessions.live_update(cfg, x.get("sessionId"), reviewBases=sessions.for_live(x)["review"])
 
 
 def note(cfg, sid, entry, cwd, tool, inp):
@@ -213,7 +223,7 @@ def note(cfg, sid, entry, cwd, tool, inp):
         if not r:
             continue
         common, top, head = r
-        if common not in _entry_review(cfg, entry):
+        if common not in _entry_review(cfg, entry) and not _lost(cfg, entry):
             _save(cfg, entry, common, base=head)
         tops.append(top)
         changed["reviewTops"] = tops[-50:]
@@ -355,16 +365,23 @@ def check(cfg, entry, cwd, project=None, branch=None):
     state = _entry_review(cfg, entry).get(common) or {}
     base = state.get("base")
     started = time.time()
-    if not base:
+    lost = not base and _lost(cfg, entry)
+    if lost:
+        base = head
+    elif not base:
         _save(cfg, entry, common, base=head)  # first sight: what's committed now is the starting point
         base = head
     since = state.get("seen") or state.get("since") or started  # changes after this time count
     ok = state.get("ok") or {}
-    report, hashes, clean = [], {}, {}
+    report, hashes, clean, incomplete = [], {}, {}, None
 
     def flag(path, why, line=None, text=""):
         report.append(_flagged(path, line, why, text))
 
+    if lost:
+        flag(".", "it isn't known what this session had changed before orchAgent's list of sessions was rebuilt: read what "
+                  "it committed. An approval makes this commit the starting point")
+        hashes[LOST + common] = head  # accept sets the baseline
     try:
         names = _git(top, "diff", "--name-only", "-z", "--no-renames", base, "--", timeout=left()).decode(
             "utf-8", "surrogateescape").split("\0")
@@ -511,9 +528,11 @@ def check(cfg, entry, cwd, project=None, branch=None):
             if len(report) == before:
                 clean[n] = hashes.pop(n)
     except (subprocess.TimeoutExpired, TimeoutError):
-        flag(".", "couldn't check the changed code in time")
+        incomplete = "it took too long"
     except Exception as e:
-        flag(".", f"couldn't check the changed code ({type(e).__name__})")
+        incomplete = type(e).__name__
+    if incomplete:
+        flag(".", f"{UNCHECKED} ({incomplete})")
     if clean:
         _save(cfg, entry, common, ok=clean)
     if not report:
@@ -522,7 +541,8 @@ def check(cfg, entry, cwd, project=None, branch=None):
     shown = _listed(report)
     left_out = Counter(r["file"] for r in report) - Counter(r["file"] for r in shown)
     return {"report": shown, "leftOut": dict(left_out), "flagged": len(report), "hashes": hashes,
-            "files": sorted({r["file"] for r in report}), "reasons": _reasons(report), "common": common, "at": started}
+            "files": sorted({r["file"] for r in report}), "reasons": _reasons(report), "common": common, "at": started,
+            "incomplete": incomplete}
 
 
 RUN_CODE = re.compile(r"\.(py|pyx|js|mjs|cjs|jsx|ts|tsx|mts|cts|rb|php|go|rs|java|kt|scala|sh|bash|zsh|pl|"
@@ -631,10 +651,12 @@ def run_targets(cfg, cwd, command, project=None, branch=None):
 
 def check_run(cfg, entry, cwd, command, project=None, branch=None):
     """check() for every place this command's runs execute code (see run_targets), merged."""
+    incomplete = None  # why the check didn't finish
     try:
         others, outside, unknown = run_targets(cfg, cwd, command, project, branch)
     except Exception as e:
         others, outside, unknown = [], [], [f"({type(e).__name__})"]
+        incomplete = type(e).__name__
     rv = check(cfg, entry, cwd, project, branch)
     extra = []
     for d in others:
@@ -650,13 +672,15 @@ def check_run(cfg, entry, cwd, command, project=None, branch=None):
             rv["hashes"].update({f"{rel}/{k}": v for k, v in sub["hashes"].items()})
             rv["leftOut"].update({f"{rel}/{k}": n for k, n in sub["leftOut"].items()})
             rv["flagged"] += sub["flagged"]
+            incomplete = incomplete or sub["incomplete"]
     for pl in outside:
         extra.append({"file": pl, "line": None, "why": "a run executes code outside any git repo (can't be "
                       "checked against a baseline)", "text": ""})
     for seg in unknown:
         extra.append(_flagged(".", None, "a run in a folder that can't be known (cd $X)", seg))
+    incomplete = incomplete or rv and rv.get("incomplete")
     if not extra:
-        return rv and {**rv, "report": _shortened(rv["report"])}
+        return rv and {**rv, "report": _shortened(rv["report"]), "incomplete": incomplete}
     r0 = _repo(cwd) if cwd and os.path.isdir(cwd) else None
     rv = rv or {"report": [], "leftOut": {}, "flagged": 0, "files": [], "reasons": [], "hashes": {},
                 "common": r0[0] if r0 else None, "at": time.time()}
@@ -670,7 +694,7 @@ def check_run(cfg, entry, cwd, command, project=None, branch=None):
     whole = hashlib.sha1(f"{cwd}\0{command}".encode("utf-8", "surrogateescape")).hexdigest()
     for seg in unknown:
         rv["hashes"]["@unknown-run:" + seg[:200]] = whole
-    return rv
+    return {**rv, "incomplete": incomplete}
 
 
 def _shortened(report):
@@ -729,13 +753,24 @@ def _decided(item):
     return {}, None, None
 
 
+def allowed_unchecked(item):
+    """Did the user approve this call knowing that the code it runs couldn't be checked?"""
+    d = item.get("decision") or {}
+    return d.get("behavior") == "allow" and d.get("by") == "user" and bool(d.get("reviewIncomplete"))
+
+
 def accept(cfg, item):
     """The master or the user approved a run for these files' contents: remember them as reviewed."""
     approved, common, at = _decided(item)
-    hashes = {k: v for k, v in approved.items() if v and not k.startswith("@")}
+    if (item.get("decision") or {}).get("reviewIncomplete"):
+        return  # what wasn't checked isn't reviewed
+    hashes = {k: v for k, v in approved.items() if v and not k.startswith("@") and LOST not in k}
     if any(v is None for v in approved.values()):
         hashes = {}  # something couldn't be fingerprinted (too large): nothing is remembered as reviewed
     entry = sessions.managed_entry(cfg, item.get("sessionId"))
+    for k, v in approved.items():
+        if entry and v and LOST in k:
+            _save(cfg, entry, k.partition(LOST)[2], base=v, seen=at)
     if common and entry and (hashes or at):
         # files outside git's view that changed before the check were part of what was approved
         _save(cfg, entry, common, ok=hashes, seen=at)
@@ -743,9 +778,12 @@ def accept(cfg, item):
 
 def covers(item, rv):
     """Does an approval given for `item` cover the code as it is now (rv: a fresh check, None when clean)?
-    Only if every file flagged now was approved with exactly this content."""
+    Only if every file flagged now was approved with exactly this content. A check that didn't finish, then or now,
+    doesn't say what the code is."""
     if rv is None:
         return True
+    if rv.get("incomplete") or rv.get("report") and not rv["hashes"] or (item.get("decision") or {}).get("reviewIncomplete"):
+        return False
     approved, common, _ = _decided(item)
     return common == rv["common"] and all(v is not None and approved.get(k) == v for k, v in rv["hashes"].items())
 
@@ -762,4 +800,5 @@ def summary(rv):
         text += f"; {len(unlisted)} flagged file(s) are not listed"
     named = ", ".join(map(_tail, files[:12])) + (f" and {len(files) - 12} more file(s): see `orchagent pending`"
                                                  if len(files) > 12 else "")
-    return f"{rv['flagged']} flagged line(s) in {len(files)} file(s): {text} ({named})"
+    unchecked = f"{UNCHECKED} ({rv['incomplete']}); " if rv.get("incomplete") else ""
+    return f"{unchecked}{rv['flagged']} flagged line(s) in {len(files)} file(s): {text} ({named})"
