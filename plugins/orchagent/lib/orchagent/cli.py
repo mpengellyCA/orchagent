@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, mailbox, policy, queue, sessions, store
+from . import config, confirm, mailbox, policy, queue, sessions, store
 
 NOT_SET_UP = "orchAgent isn't set up on this machine: run `orch setup`"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -171,7 +171,7 @@ def cmd_whoami(cfg, a):
 def _by(a):
     """Whose decision it is. What Claude runs is the master's, unless it uses the verb that Claude Code asks the user
     to confirm: the master's folder allows `orch decide` and `orch answer` without a prompt."""
-    if a.cmd.startswith("user-"):
+    if a.cmd in confirm.VERBS:
         return "user"
     if not sessions.in_claude():
         return a.by or "user"
@@ -181,8 +181,16 @@ def _by(a):
     return "master"
 
 
+def _confirmed(cfg, a):
+    """For the user's verbs under Claude: the version they were asked about, or ValueError. None: nothing to check."""
+    return confirm.use(cfg, a.argv) if a.cmd in confirm.VERBS and sessions.in_claude() else None
+
+
 def cmd_decide(cfg, a):
     by = _by(a)
+    asked = _confirmed(cfg, a)
+    # not the version they saw: no approval, and queue.decide says which one it takes
+    rev = a.version if asked in (None, a.version or 0) else -1
     reason = " ".join(a.reason).strip()
     if a.action == "escalate":
         queue.escalate(cfg, a.id, reason or "needs the user", by="master")
@@ -190,7 +198,7 @@ def cmd_decide(cfg, a):
             f"Push one notification to {cfg.user_name} with the id, project and question." if cfg.push else
             _cannot_notify(cfg) or f"orchAgent is notifying {cfg.user_name}: don't send a notification yourself."))
         return
-    item = apply_decision(cfg, a.id, a.action, a.scope, by, reason, rev=a.version)
+    item = apply_decision(cfg, a.id, a.action, a.scope, by, reason, rev=rev)
     print(f"{a.id}: {a.action} ({a.scope}, by {by}); {item.get('project') or ''} session: {item['delivery']}")
 
 
@@ -207,6 +215,7 @@ def _cannot_notify(cfg):
 
 
 def cmd_answer(cfg, a):
+    _confirmed(cfg, a)
     item = apply_answer(cfg, a.id, " ".join(a.text).strip(), _by(a))
     print(f"{a.id}: answered; session: {item['delivery']}")
 
@@ -738,6 +747,7 @@ def main(argv=None, prog="orch"):
         a = argparse.Namespace(cmd="_exec", key=argv[1])
     else:
         a = p.parse_args(argv)
+        a.argv = list(argv)
     if not a.cmd:
         p.print_help()
         return 0

@@ -1,0 +1,78 @@
+"""`orch user-decide` and `orch user-answer` record the user's own word, so under Claude they work only after the user was
+asked about exactly that call. The PreToolUse hook asks and leaves a record; the command uses it up.
+
+Only one form is asked about: the plain command, alone. No other spelling needs to be recognised: without a record the
+command refuses, and any other call of the session deletes the record first."""
+import os
+import re
+import shlex
+import time
+import uuid
+
+from . import queue, sessions, store
+
+VERBS = ("user-decide", "user-answer")
+MAX_AGE = 900
+# one simple command of literal words: outside quotes nothing that a shell acts on
+_WORD = r"""(?:[\w@%+=:,./-]|'[^'\x00-\x08\x0b-\x1f\x7f]*'|"[^"$`\\\x00-\x08\x0b-\x1f\x7f]*")+"""
+_PLAIN = re.compile(rf"orch(?:agent)? (?:{'|'.join(VERBS)})(?: +{_WORD})+ *")
+
+
+def _path(cfg):
+    """The record of the Claude process this runs under: one, whatever its session is called after a /clear."""
+    pid = sessions.claude_ancestor_pid(max_depth=64)
+    started = pid and sessions.process_started(pid)
+    return cfg.state_dir / "confirm" / f"{pid}-{started}.json" if started else None
+
+
+def _plain(command):
+    """The arguments of such a command after its verb, with the verb; or None."""
+    if not isinstance(command, str) or not _PLAIN.fullmatch(command):
+        return None
+    _, verb, item_id, *rest = shlex.split(command)
+    return (verb, item_id, rest) if re.fullmatch(r"[pq]\d+", item_id) and rest else None
+
+
+def forget(cfg):
+    path = _path(cfg)
+    if path:
+        path.unlink(missing_ok=True)
+
+
+def ask(cfg, event):
+    """PreToolUse in a session that isn't managed (those have the floor): the question for this call, or None."""
+    path = _path(cfg)
+    asked = _plain((event.get("tool_input") or {}).get("command")) if event.get("tool_name") == "Bash" else None
+    if not path or not asked:
+        return None
+    verb, item_id, rest = asked
+    item = queue.get(cfg, item_id)
+    if not item:
+        return None
+    from .request_screen import clean, plain
+    text = (f"This records {cfg.user_name}'s own word on {item_id}: {clean(shlex.join(rest))}\n\n{plain(item)}\n\n"
+            "Confirm it only if that is what you decided.")
+    store.write(path, {"session": event.get("session_id"), "verb": verb, "id": item_id, "rev": item.get("rev", 0),
+                       "args": rest, "at": time.time()})
+    return text
+
+
+def use(cfg, argv):
+    """Under Claude: the version of the item that the user was asked about, once. ValueError if they weren't."""
+    verb, item_id, *rest = argv
+    path, asked = _path(cfg), None
+    if path:
+        mine = path.with_name(f".{path.stem}.{os.getpid()}.{uuid.uuid4().hex}")
+        try:
+            os.rename(path, mine)  # of two at once, one gets it
+            asked = store.read(mine, None)
+            mine.unlink()
+        except FileNotFoundError:
+            pass
+    item = queue.get(cfg, item_id) or {}
+    if not isinstance(asked, dict) or not 0 <= time.time() - asked.get("at", 0) <= MAX_AGE or \
+            [asked.get(k) for k in ("verb", "id", "args", "rev")] != [verb, item_id, rest, item.get("rev", 0)]:
+        raise ValueError(f"the user hasn't been asked: run it alone, as `orch {verb} {item_id} "
+                         f"{'allow' if verb == 'user-decide' else chr(39) + '<their words>' + chr(39)}`, with nothing before or "
+                         "after it and their words in quotes, without $, ` or \\")
+    return asked["rev"]

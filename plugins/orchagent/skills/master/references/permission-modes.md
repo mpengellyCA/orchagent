@@ -14,7 +14,8 @@ shows each session's `permissionMode`.
 - **`BLOCKED_AUTO` is information.** `orch decide <id> allow` refuses, and no delegation covers it.
   Until the user decides, each retry is refused; after a denial, a retry asks the user again. Deny it with advice
   when you know a better way. When the user tells you their decision, record it with
-  `orch user-decide`; Claude Code asks them to confirm. Never pass `--by user`: it is refused.
+  `orch user-decide`; they are asked to confirm it. Only the plain
+  command works, alone in its call, with their words in quotes and no `$`, backtick or backslash. Never pass `--by user`: it is refused.
 - **`APPROVAL … (delegated:d3)`**: without that delegation it would be the user's. Read its words (`orch delegate --list
   <project>`) and approve only what they cover; escalate the rest. Approve once. If the delegation is revoked before the
   retry, the call is the user's again. A command that mixes such a part with one that isn't plainly allowed is refused:

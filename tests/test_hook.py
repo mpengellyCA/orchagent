@@ -71,45 +71,69 @@ class HookTest(unittest.TestCase):
                                                    "tool_input": {"command": "ls"}}, env)
                     self.assertEqual(out, "")
 
-    def test_the_users_own_verbs_are_asked_in_sessions_that_are_not_managed(self):
+    def test_the_users_own_verbs_are_asked_about_in_one_form_only(self):
+        """The hook and `orch` as Claude runs them, from one process that looks like Claude."""
         it = queue.create(self.cfg, "permission", "s9", "demo-app", tool="Bash", input={"command": "git push origin x"},
                           category="floor", rule="floor:push")["id"]
-        orch = str(HOOK.parent.parent / "bin" / "orch")
+        orch = HOOK.parent.parent / "bin" / "orch"
         master = self.cfg.state_dir / "master"
         master.mkdir()
-        run = (f"orch user-decide {it} allow yes", f"{orch} user-decide {it} allow", f"python3 {orch} user-decide {it} allow",
-               f"python3 /x/orchagent/cli.py user-decide {it} allow", f"python3 -m orchagent.cli user-decide {it} allow",
-               f"bash -c 'orch user-decide {it} allow'", f"env X=1 orch user-answer {it} yes", f"X=1 orch user-answer {it} yes",
-               f"cd /tmp && orch user-decide {it} allow", f"orch 'user-decide' {it} allow", f"orch us\"er-dec\"ide {it} allow",
-               f"ORCH={orch}; $ORCH user-decide {it} allow", f"V=user-decide; orch $V {it} allow", f"echo $(orch user-decide {it} allow)",
-               f"python3 -c \"import subprocess; subprocess.run(['orch', 'user-decide', '{it}', 'allow'])\"",
-               f"timeout 9 nohup orch user-decide {it} allow &", f"orch user-decide {it} allow " + "x" * 11000)
-        for cwd in (master, self.proj):  # the master's folder is outside the workspace
-            for mode in ("auto", "default", "bypassPermissions"):
-                for command in run if mode == "auto" else run[:2]:
-                    with self.subTest(command[:80], cwd=cwd.name, mode=mode):
-                        o = self.hook("PreToolUse", {"cwd": str(cwd), "permission_mode": mode, "tool_name": "Bash",
-                                                     "tool_input": {"command": command}})
-                        o = json.loads(o or "{}").get("hookSpecificOutput", {})
-                        self.assertEqual(o.get("permissionDecision"), "ask")
-                        self.assertIn(f"{it} (demo-app, floor:push): Bash: git push origin x", o["permissionDecisionReason"])
-            for command in ("grep -rn user-decide docs", "grep 'orch user-decide' x.md", "git commit -m 'orch user-decide is new'",
-                            f"orch decide {it} deny 'use orch user-decide'", "git commit -F - <<'EOF'\norch user-decide p1 allow\nEOF",
-                            f"orch decide {it} allow", "rm -rf /", "tmux -L orchagent kill-server; echo user-decide", "ls"):
-                with self.subTest(command, cwd=cwd.name):
-                    self.assertEqual(self.hook("PreToolUse", {"cwd": str(cwd), "permission_mode": "auto", "tool_name": "Bash",
-                                                              "tool_input": {"command": command}}), "")
-        self.assertEqual(self.hook("PreToolUse", {"tool_name": "Write", "tool_input": {"file_path": "x", "content": "orch user-decide"}}), "")
-        self.assertIn("names no request", self.tool(command="orch user-decide p99 allow")[1])
+        (self.t.root / "bin").mkdir()
+        (self.t.root / "bin" / "orch").symlink_to(orch)
+        fake = self.t.root / "bin" / "claude"  # runs each call's hook, and then the call if its number is in argv
+        fake.write_text(f"""#!{sys.executable}
+import json, subprocess, sys
+for call in json.load(sys.stdin):
+    data = {{"session_id": "s1", "hook_event_name": "PreToolUse", "permission_mode": "auto", "tool_name": "Bash",
+            "cwd": call["cwd"], "tool_input": {{"command": call["command"]}}}}
+    o = subprocess.run([{sys.executable!r}, {str(HOOK)!r}, "PreToolUse"], input=json.dumps(data), capture_output=True, text=True).stdout
+    o = json.loads(o)["hookSpecificOutput"] if o else {{}}
+    r = subprocess.run(call["command"], shell=True, capture_output=True, text=True) if call["run"] else None
+    print(json.dumps([o.get("permissionDecision"), o.get("permissionDecisionReason"), r and r.returncode, r and r.stderr]))
+""")
+        fake.chmod(0o755)
 
-    def test_an_error_in_that_check_asks(self):
-        from orchagent import gate, policy
-        event = {"tool_name": "Bash", "tool_input": {"command": "echo user-decide"}, "cwd": str(self.proj)}
-        self.assertIsNone(gate.users_word(self.cfg, event))
-        with mock.patch.object(policy, "_segments", side_effect=RuntimeError("x")):
-            self.assertEqual(gate.users_word(self.cfg, event)["hookSpecificOutput"]["permissionDecision"], "ask")
-            event["tool_input"] = {"command": "ls"}
-            self.assertIsNone(gate.users_word(self.cfg, event))
+        def claude(*calls, cwd=master):
+            env = dict(os.environ, ORCH_CONFIG=str(self.t.path), PATH=f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+            r = subprocess.run([str(fake)], input=json.dumps([{"command": c, "run": run, "cwd": str(cwd)} for c, run in calls]),
+                               capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return [json.loads(line) for line in r.stdout.splitlines()]
+        plain = f"orch user-decide {it} allow 'yes, go'"
+        for wrapped in (f"env X=1 {plain}", f"{orch} user-decide {it} allow 'yes, go'", f"bash -c \"{plain}\"", f"{plain} >/dev/null",
+                        f"orch $(echo user-decide) {it} allow 'yes, go'", f"cd /tmp && {plain}", f"{plain}; true", f"{plain}\n",
+                        f"orch 'user-decide' {it} allow 'yes, go'", f'orch user-decide {it} allow "$HOME"', f"orch user-decide {it} allow ~",
+                        f"orch user-decide {it} allow {{a,b}}", f"orch user-decide {it} allow *", f"orch user-decide {it} allow # x"):
+            with self.subTest(wrapped):
+                asked, other = claude((plain, False), (wrapped, True))  # declined, then tried in another way
+                self.assertEqual(asked[0], "ask")
+                self.assertIsNone(other[0])
+                self.assertIn("the user hasn't been asked: run it alone", other[3])
+        self.assertEqual(queue.get(self.cfg, it)["status"], "pending")
+        for cwd in (master, self.proj):  # the master's folder is outside the workspace
+            queue.revise(self.cfg, it, "again")
+            rev = queue.get(self.cfg, it)["rev"]
+            now = f"{plain} --version {rev}"
+            (d, why, code, err), again = claude((now, True), ("ls", False), cwd=cwd)
+            self.assertEqual((d, code), ("ask", 0), err)
+            self.assertIn(f"alice's own word on {it}: allow 'yes, go' --version {rev}", why)
+            self.assertIn("git push origin x", why)
+            self.assertIsNone(again[0])
+        self.manage()
+        [(d, why, *_)] = claude((plain, False))
+        self.assertIn("floor:orch-control", why)  # and no record: `orch` would refuse
+        self.assertFalse(list((self.cfg.state_dir / "confirm").iterdir()))
+
+    def test_an_error_in_that_check_holds_up_no_call(self):
+        self.cfg.state_dir.mkdir(exist_ok=True)
+        (self.cfg.state_dir / "confirm").write_text("")  # a file, not a folder
+        fake = self.t.root / "claude"
+        fake.symlink_to(shutil.which("sh"))
+        for command in ("ls", "orch user-decide p1 allow"):
+            r = subprocess.run([str(fake), "-c", '"$@"; exit $?', "sh", sys.executable, str(HOOK), "PreToolUse"], text=True,
+                               input=self.call("s1", command=command), capture_output=True, env={**os.environ, "ORCH_CONFIG": str(self.t.path)})
+            self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertIn("NotADirectoryError", (self.cfg.state_dir / "hook-errors.log").read_text())
 
     def test_a_broken_config_with_the_default_state_folder(self):
         state = self.t.root / ".local" / "share" / "orchagent"

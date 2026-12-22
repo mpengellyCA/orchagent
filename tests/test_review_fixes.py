@@ -82,7 +82,9 @@ class I1SelfApprovalTest(Base):
 
     def test_child_orch_control_and_state_writes_are_floor(self):
         for cmd in ["orch decide p5 allow --by user ok", "orch user-decide p5 allow ok", "orch user-answer q1 yes",
-                    "orchagent user-decide p5 allow ok", "/x/bin/orch user-decide p5 allow", "/x/bin/orch delegate demo-app y --allow-floor push",
+                    "orchagent user-decide p5 allow ok", "/x/bin/orch user-decide p5 allow",
+                    f"echo {{}} > {self.cfg.state_dir}/confirm/1-2.json", f"cp x {self.cfg.state_dir}/confirm/1-2.json",
+                    f"python3 -c \"open('{self.cfg.state_dir}/confirm/1-2.json', 'w')\"", "/x/bin/orch delegate demo-app y --allow-floor push",
                     "orch answer q1 yes", f"curl -X POST 127.0.0.1:{self.cfg.port}/api/queue/p5/decide",
                     f"echo x > {self.cfg.state_dir}/queue/p5.json",
                     f"cp evil.json {self.cfg.policy_dir}/delegations.json"]:

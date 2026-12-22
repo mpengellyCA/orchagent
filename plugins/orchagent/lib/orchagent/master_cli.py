@@ -10,7 +10,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import cli, config, events, launcher, policy, queue, service, sessions, store
+from . import cli, config, confirm, events, launcher, policy, queue, service, sessions, store
 
 PROMPT = "/orchagent:master"
 # In its own folder the master has none of a project's allow rules, and at a prompt nobody answers it decides nothing.
@@ -38,7 +38,7 @@ The master runs in <state_dir>/master. Claude Code asks once whether you trust t
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] and argv[0] in SESSION_COMMANDS:
+    if argv[:1] and argv[0] in (*SESSION_COMMANDS, *confirm.VERBS):  # (those check it themselves)
         return _passthrough(argv)
     if sessions.in_claude():
         print("orchagent: this shell belongs to a Claude session; run it in your own terminal.", file=sys.stderr)

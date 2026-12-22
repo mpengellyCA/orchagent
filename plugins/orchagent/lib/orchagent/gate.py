@@ -868,39 +868,6 @@ def _ptu_decision(item):
     return _ptu_out("deny", f"orchAgent: request {item['id']} was denied: {d.get('reason') or ''}")
 
 
-USER_VERB = re.compile(r"user-(?:decide|answer)")
-
-
-def users_word(cfg, event):
-    """PreToolUse for a session orchAgent doesn't manage, the master too: what records the user's own decision is theirs to
-    confirm, however it is spelled and in every mode. (The master's ask rule only knows the plain spelling; a managed
-    session has floor:orch-control.)"""
-    command = (event.get("tool_input") or {}).get("command")  # Bash, and Monitor
-    if not isinstance(command, str) or not USER_VERB.search(re.sub(r"""["'\\\n]""", "", command)):
-        return None
-    cwd = event.get("cwd") or os.getcwd()
-    if not policy.runs_user_verb(cfg, command, cwd):
-        return None
-    try:
-        what = _named_items(cfg, command)
-    except Exception:
-        what = "orchAgent couldn't read which request it is for"
-    return _ptu_out("ask", f"This records a decision as {cfg.user_name}'s own. {what}. Confirm it only if that is what you decided.")
-
-
-def _named_items(cfg, command):
-    from .cli import _what
-    from .request_screen import one_line, shortened
-    said = []
-    for item_id in dict.fromkeys(re.findall(r"(?<![\w.-])[pq]\d+(?![\w-])", command)):
-        it = queue.get(cfg, item_id)
-        if it:
-            said.append(f"{item_id} ({one_line(it.get('project') or '-')}, {one_line(it.get('rule') or it.get('type'))}): "
-                        + shortened(_what(it)[0], 600))
-    return "; ".join(said[:5]) + (f"; and {len(said) - 5} more" if len(said) > 5 else "") or \
-        "It names no request that exists"
-
-
 def pre_tool_use(cfg, event, *, clock=time.monotonic, sleep=time.sleep, judge=judge_mod.run, on_hold=None):
     """Hard floor in every permission mode: floor calls without a decision are queued and denied. For a session in
     orchAgent's tmux, a call for the master is held here too; `on_hold` is called when that wait starts."""

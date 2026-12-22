@@ -211,6 +211,16 @@ def remind_master(cfg, sessions, sid, prompt):
     out({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": REMINDER}})
 
 
+def _users_word(step, *args):
+    """A step of confirm.py. An error holds up no call: without the record, `orch` refuses."""
+    try:
+        from orchagent import confirm
+        return getattr(confirm, step)(*args)
+    except Exception as e:
+        _log_error(e)
+        return None
+
+
 def _answers_text(resp):
     if isinstance(resp, dict):
         ans = resp.get("answers")
@@ -249,6 +259,8 @@ def main():
             raise ValueError("the hook's input has no session_id")
         return
     cwd = data.get("cwd") or os.getcwd()
+    if event == "PreToolUse":
+        _users_word("forget", cfg)  # first, whatever happens then: what the user was asked ends with the next call
     managed = sessions.managed_entry(cfg, sid, cwd)
     if not managed and _found():
         raise ValueError("managed.json is damaged or lacks this session")
@@ -270,13 +282,9 @@ def main():
             pass
     if event == "UserPromptSubmit" and not managed:
         remind_master(cfg, sessions, sid, data.get("prompt") or "")  # the master may run outside the workspace
-    if event == "PreToolUse" and not managed:
-        # before the workspace check too. An error here concerns no other call: only a command that names these verbs
-        # gets past the first look
-        from orchagent import gate
-        res = gate.users_word(cfg, data)
-        if res:
-            out(res)
+    asked = _users_word("ask", cfg, data) if event == "PreToolUse" and not managed else None
+    if asked:  # before the workspace check: the master's folder is outside it
+        out({"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "ask", "permissionDecisionReason": asked}})
     if not managed and not cfg.in_workspace(cwd):
         return
     pid = sessions.claude_ancestor_pid() if event in ("SessionStart", "UserPromptSubmit") else None

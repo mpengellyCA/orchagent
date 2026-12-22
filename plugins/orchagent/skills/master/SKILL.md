@@ -158,8 +158,8 @@ delegations) and quote it. If the answer takes investigation, tell the session t
    notification": then read "Pushing" in `references/judging.md`.
 3. Add it to the briefing's attention list.
 4. When the user answers here or by Remote Control, record it:
-   `orch user-decide <id> allow|deny "<their words>"` or `orch user-answer <id> "<their words>"`. Claude Code
-   has them confirm.
+   `orch user-decide <id> allow|deny "<their words>"` or `orch user-answer <id> "<their words>"`, just
+   so, alone: they confirm.
    The request screen and the dashboard record it themselves.
 
 A floor or auto-mode item still open after 60 s, and a `blocked` report, reach the user without you: settle what you can at once.

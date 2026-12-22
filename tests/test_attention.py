@@ -893,7 +893,7 @@ class EscalateTest(Base):
         self.step()
         self.step(2)
         self.assertEqual((self.tabs, len(self.sent)), (["k1"], 1))
-        code, _, err = run_cli("user-decide", p, "allow", "yes", sid=None)
+        code, _, err = run_cli("decide", p, "allow", "yes", sid=None, claude=False)
         self.assertEqual(code, 0, err)
 
     def test_the_master_gets_no_second_line_for_it(self):

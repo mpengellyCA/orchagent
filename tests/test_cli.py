@@ -205,6 +205,12 @@ class CliTest(unittest.TestCase):
             self.assertIn("session: left in its mailbox: gone" if fails else "session: mailbox", out)
             self.assertNotIn("notified", out)
 
+    def confirmed(self, *argv):
+        """The user was asked about this call, as the hook does it."""
+        import shlex
+        from orchagent import confirm
+        return confirm.ask(self.cfg, {"tool_name": "Bash", "tool_input": {"command": shlex.join(["orch", *argv])}})
+
     def test_only_its_own_verb_records_the_users_decision_for_claude(self):
         def item(kind="permission", **kw):
             kw = {"tool": "Bash", "input": {"command": "git push"}, "category": "floor", "rule": "floor:push", **kw}
@@ -222,11 +228,60 @@ class CliTest(unittest.TestCase):
                 self.assertEqual([queue.get(self.cfg, i)["status"] for i in (p, q)], ["pending", "pending"])
         for claude, prefix in ((True, "user-"), (False, "")):
             p, q = item(), item("question", question="which?")
-            self.assertIn("by user", run_cli(prefix + "decide", p, "allow", "yes", sid=None, claude=claude)[1])
-            self.assertEqual(run_cli(prefix + "answer", q, "this", sid=None, claude=claude)[0], 0)
+            with mock.patch.object(sessions, "claude_ancestor_pid", return_value=os.getpid()):
+                for argv in ((prefix + "decide", p, "allow", "yes"), (prefix + "answer", q, "this")):
+                    self.confirmed(*argv)
+                    self.assertEqual(run_cli(*argv, sid=None, claude=claude)[0], 0)
             self.assertEqual(queue.get(self.cfg, p)["decision"]["by"], "user")
         p = item(category="judge", rule="judge")
         self.assertIn("by master", run_cli("decide", p, "allow", "routine", sid=None)[1])
+
+    def test_the_users_verbs_work_once_for_what_was_asked(self):
+        from orchagent import confirm
+
+        def item():
+            return queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "git push"},
+                                category="floor", rule="floor:push")["id"]
+        p, other = item(), item()
+        call = ("user-decide", p, "allow", "it's fine")
+
+        def refused(*argv, says="the user hasn't been asked: run it alone, as `orch user-decide"):
+            code, _, err = run_cli(*argv, sid=None)
+            self.assertEqual(code, 1)
+            self.assertIn(says, err)
+            self.assertEqual({queue.get(self.cfg, i)["status"] for i in (p, other)}, {"pending"})
+        with mock.patch.object(sessions, "claude_ancestor_pid", return_value=os.getpid()):
+            refused(*call)
+            for argv in (("user-decide", other, "allow", "it's fine"), ("user-decide", p, "deny", "it's fine"),
+                         ("user-decide", p, "allow", "fine"), (*call, "--scope", "session"), ("user-answer", p, "allow", "it's fine")):
+                self.assertIn("git push", self.confirmed(*call))
+                refused(*argv, says="hasn't been asked")
+                refused(*call)  # used up
+            self.confirmed(*call)
+            with mock.patch.object(confirm.time, "time", return_value=time.time() + 901):
+                refused(*call)
+            self.confirmed(*call)
+            with mock.patch.object(sessions, "claude_ancestor_pid", return_value=os.getppid()):
+                refused(*call)  # another session
+            with mock.patch.object(sessions, "claude_ancestor_pid", return_value=None):
+                refused(*call)
+            confirm.forget(self.cfg)
+            refused(*call)
+            self.confirmed(*call)
+            self.confirmed("user-decide", other, "allow")  # two calls at once: neither
+            refused(*call)
+            refused("user-decide", other, "allow")
+            self.confirmed(*call)
+            queue.revise(self.cfg, p, "its code changed")
+            refused(*call)
+            self.confirmed(*call)
+            refused(*call, says="--version 1")
+            self.confirmed(*call, "--version", "1")
+            self.assertEqual(run_cli(*call, "--version", "1", sid=None)[0], 0)
+            self.assertEqual(queue.get(self.cfg, p)["decision"]["by"], "user")
+            self.assertEqual(run_cli(*call, "--version", "1", sid=None)[0], 1)
+        self.assertEqual(list((self.cfg.state_dir / "confirm").iterdir()), [])
+        self.assertEqual(run_cli("user-decide", other, "allow", sid=None, claude=False)[0], 0)  # the user's terminal
 
     def test_claude_launches_no_session_that_asks_nobody(self):
         from orchagent import launcher
