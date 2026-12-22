@@ -108,11 +108,9 @@ CHANGED_AGAIN = ("orchAgent: request {id} approved the changed code as it was th
                  "Retry the same call: the new code is checked (and goes to review if it's flagged).")
 
 
-def _decision_out(cfg, item, claimed=False):
-    """Hook output for a decided item; consumes a `once` decision (unless the caller already claimed it)."""
+def _decision_out(cfg, item):
+    """PermissionRequest output for a decision this call has claimed."""
     d = item["decision"]
-    if d.get("scope") == "once" and not claimed:
-        queue.consume(cfg, item["id"])
     if d["behavior"] == "allow":
         if item.get("rule") == review.RULE:
             if not _review_current(cfg, item):
@@ -202,7 +200,7 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
         queue.claim_follow_up(cfg, sid, fp, sessions.lineage(entry) - {sid}, call=event.get("tool_use_id"),
                               prompt=event.get("prompt_id"), last=sessions.live_get(cfg, sid).get("followUp"))
     if hit:
-        return _decision_out(cfg, hit, claimed=True)
+        return _decision_out(cfg, hit)
 
     # 2. policy fast path
     branch = _branch(cwd)
@@ -325,11 +323,15 @@ def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, starte
             res, track["delivered"] = settle(cur)
             return res
         track["delivered"] = True
-        if tmux:
-            if not queue.claim(cfg, cur["id"]):  # a parallel identical call used it
-                return deny(NOT_DECIDED.format(id=cur["id"]))
-            return _decision_out(cfg, queue.get(cfg, cur["id"]) or cur, claimed=True)
-        return _decision_out(cfg, cur)
+        if not queue.claim(cfg, cur["id"]):  # a parallel identical call used it
+            return deny(NOT_DECIDED.format(id=cur["id"]))
+        return _decision_out(cfg, queue.get(cfg, cur["id"]) or cur)
+
+    def after_judge(cur):
+        if cur.get("status") == "decided":
+            return decided(cur)
+        text = NOT_DECIDED if cur.get("status") in queue.CLOSED_LOCALLY else QUEUED_OFFLINE
+        return deny(text.format(user=cfg.user_name, id=cur["id"], rule=cur.get("rule")))
 
     alive = sessions.master_alive(cfg)
     while alive and clock() < deadline:
@@ -353,18 +355,13 @@ def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, starte
             if left >= 8 and cur.get("rule") != review.RULE and cur.get("status") == "pending" and \
                     not cur.get("judged"):
                 cur = _ask_judge(cfg, cur, judge, min(40, left - 5))
-                if cur.get("status") == "decided":
-                    return decided(cur)
-            return deny(QUEUED_OFFLINE.format(user=cfg.user_name, id=cur["id"], rule=cur.get("rule")))
+            return after_judge(cur)
         if left < 8 or cur.get("rule") == review.RULE:
             # no time for the judge before the hook is killed (or changed code: not for a one-line judge)
             queue.mark_prompted(cfg, cur["id"])
             return None
         if judge(cfg, cur, timeout=min(40, left - 5)) == "allow":
-            cur = _judge_allows(cfg, cur)
-            if cur.get("status") == "decided":
-                return decided(cur)
-            return deny(QUEUED_OFFLINE.format(user=cfg.user_name, id=cur["id"], rule=cur.get("rule")))
+            return after_judge(_judge_allows(cfg, cur))
         queue.mark_prompted(cfg, cur["id"])
         return None
 

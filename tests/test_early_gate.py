@@ -393,6 +393,68 @@ class OnceTest(EarlyGateBase):
                 self.assertIn('"deny"', json.dumps(run(ft=ft)))
 
 
+class OneGrantOneCallTest(EarlyGateBase):
+    """Every session kind: a `once` approval serves exactly one call."""
+
+    def each(self, check):
+        for kind in ("background", "joined", "tmux"):
+            for run in (self.pre, self.pr) if kind == "tmux" else (self.pr,):
+                with self.subTest(kind=kind, run=run.__name__):
+                    with sessions.registry(self.cfg) as reg:
+                        reg[0]["kind"] = kind
+                    check(run, self.event(f"touch {kind}-{run.__name__}"))
+
+    def behavior(self, out):
+        h = out["hookSpecificOutput"]
+        return h.get("permissionDecision") or h["decision"]["behavior"]
+
+    def test_a_grant_used_while_the_judge_runs(self):
+        self.offline()
+
+        def judge(cfg, item, timeout=40):  # a parallel identical call gets the approval and uses it
+            self.decide()
+            self.assertTrue(queue.claim(self.cfg, item["id"]))
+            return "allow"
+        self.each(lambda run, ev: self.assertEqual(self.behavior(run(ev, judge=judge)), "deny"))
+
+    def test_two_calls_holding_one_request(self):
+        def check(run, ev):
+            other = []
+
+            def tick(n):  # the second call holds the same request, sees the approval first and uses it
+                if not other:
+                    other.append(run(dict(ev, tool_use_id="call-2"), ft=self.deciding(at=2)))
+            mine = run(ev, ft=FakeTime(tick))
+            self.assertEqual([self.behavior(o) for o in (*other, mine)], ["allow", "deny"])
+        self.each(check)
+
+    def test_a_session_grant_serves_both(self):
+        def check(run, ev):
+            other = []
+
+            def tick(n):
+                if not other:
+                    other.append(run(dict(ev, tool_use_id="call-2"),
+                                     ft=self.deciding("allow", "session", "user", at=2)))
+            mine = run(ev, ft=FakeTime(tick))
+            self.assertEqual([self.behavior(o) for o in (*other, mine)], ["allow", "allow"])
+        self.each(check)
+
+    def test_a_request_closed_while_the_judge_runs_is_not_called_queued(self):
+        self.offline()
+        for close in (queue.mark_prompted, queue.mark_answered_locally):
+            def judge(cfg, item, timeout=40):
+                close(self.cfg, item["id"])
+                return "allow"
+
+            def check(run, ev):
+                out = run(ev, judge=judge)
+                self.assertEqual(self.behavior(out), "deny")
+                self.assertIn("was closed", json.dumps(out))
+                self.assertNotIn("queued", json.dumps(out))
+            self.each(check)
+
+
 class LateTest(EarlyGateBase):
     """The hold ends without its answer being used: no decision is lost."""
 
