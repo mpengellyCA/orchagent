@@ -304,3 +304,29 @@ def step(cfg, now: float) -> None         # called after each Producer.step
 **With the user, after the build:** install it, set `push = false` in their config (it's `true` now), run `orch service install`,
 restart the master in Kitty, then launch one real session and escalate one request. Check that the tab appears without taking
 focus. Then launch one with `--rc` and see whether their phone stays quiet when the master approves a command.
+
+### Task 9: The `orchagent` command
+
+Added on 2026-12-22 at the user's request; built after tasks 5 and 7, before task 8.
+
+**Files:** Create `bin/orchagent`, `lib/orchagent/master_cli.py`. Modify `cli.py` (`cmd_setup`), `sessions.py` if the master's process isn't
+recorded yet. Test: `tests/test_master_cli.py`.
+
+**Behaviour:**
+- `orchagent`, from any folder: creates `<state_dir>/master` if needed, changes to it and execs `claude "/orchagent:master"`, a new conversation.
+- `orchagent --continue`: the same, continuing the last conversation in that folder; without one, it starts a new one and says so.
+- `orchagent <anything else>`: runs that `orch` command with its arguments unchanged. `orchagent --help` describes all three.
+- A live master: starts no second one, says that one is running and where (terminal, folder), exits 1.
+- Not set up yet: says to run `orchagent setup`, which runs `orch setup`.
+- Inside a Claude session or a managed session it refuses; for managed sessions the command is floor, like `orch attach`.
+- `orch setup` installs `~/.local/bin/orchagent` as a link to `<state_dir>/current/bin/orchagent`. It never overwrites a file it didn't
+  create, and says when `~/.local/bin` isn't on PATH.
+
+- [ ] **Step 1: Failing tests:** `test_starts_claude_in_the_master_folder`, `test_continue`, `test_continue_without_a_conversation`,
+  `test_passes_other_commands_through` (quotes and spaces kept), `test_a_live_master_blocks_a_second`, `test_a_stale_master_does_not`,
+  `test_refuses_inside_claude`, `test_not_set_up`, `test_setup_installs_the_link`, `test_setup_keeps_a_foreign_file`,
+  `test_runs_through_the_link_after_an_update`; in `tests/test_policy.py`, `orchagent` and `orchagent attach x` are `floor:orch-control`.
+- [ ] **Step 2:** `python3 -m unittest tests.test_master_cli` → FAIL.
+- [ ] **Step 3: Implement.** Don't mark the folder as trusted: Claude Code asks once.
+- [ ] **Step 4:** Same command, then the full suite → PASS.
+- [ ] **Step 5: Commit** `orchagent: start the master from anywhere`
