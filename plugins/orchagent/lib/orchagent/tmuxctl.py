@@ -192,6 +192,11 @@ def pane_text(name: str) -> str:
     return out if code == 0 else ""
 
 
+def trust_question(name: str) -> bool:
+    """Does Claude Code ask whether to trust the folder? It does before it runs any hook."""
+    return re.search(r"^[ \xa0❯]*(?:\d\. ?)?Yes, I trust this folder\s*$", pane_text(name), re.M) is not None
+
+
 def _styled(rows):
     """The last of `rows` (from `capture-pane -e`) as (char, faint, styled otherwise) triples. tmux carries
     attributes over from one row to the next, so all the rows above are read too."""

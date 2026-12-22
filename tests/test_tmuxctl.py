@@ -219,6 +219,16 @@ class TmuxTest(unittest.TestCase):
         self.draw(f"{RULE}\n❯ \n{RULE}", 1, 2)
         self.assertTrue(tmuxctl.ready_for_input("orch-t"))
 
+    def test_trust_question(self):
+        screen = (f"{RULE}\n Trust this folder?\n\n /w/demo-app\n\n Files here can run code without asking. Learn more\n\n"
+                  " ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n")
+        self.draw(screen, 7, 1)
+        self.assertTrue(tmuxctl.trust_question("orch-t"))
+        self.assertFalse(tmuxctl.ready_for_input("orch-t"))
+        self.draw("he said: Yes, I trust this folder\n❯ ", 1, 2, "orch-u")
+        self.assertFalse(tmuxctl.trust_question("orch-u"))
+        self.assertFalse(tmuxctl.trust_question("orch-gone"))
+
     def test_ready_with_non_breaking_space_in_c_locale(self):
         self.draw(f"{RULE}\n❯\u00a0\n{RULE}", 1, 2)
         with mock.patch.dict(os.environ, {"LC_ALL": "C", "LANG": "C"}):

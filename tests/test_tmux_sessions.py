@@ -35,6 +35,7 @@ class FakeTmux:
         self.client = self.busy = self.unsent = False
         self.focus, self.input_at = True, 0.0  # of the attached client
         self.popup, self.known = False, True
+        self.asks_trust = False
         self.submits = True   # what type_line returns
         self.start_error = None
         self.text = ""
@@ -72,6 +73,9 @@ class FakeTmux:
 
     def pane_text(self, name):
         return self.text
+
+    def trust_question(self, name):
+        return self.asks_trust
 
     def submit_unsent_line(self, name):
         if self.unsent:
@@ -278,6 +282,40 @@ class LaunchTest(Base):
             with self.assertRaises(launcher.NotTrusted):
                 self.launch()
         self.assertEqual((self.tmux.actions, sessions.active_entries(self.cfg)), ([], []))
+
+    def test_the_trust_question_needs_the_user(self):
+        """No hook runs before it is answered, so the watcher reads it off the screen."""
+        e = self.launch()
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual(sessions.live_get(self.cfg, e["sessionId"]), {})
+        self.tmux.asks_trust = True
+        tmux_sessions.flush(self.cfg)
+        live = sessions.live_get(self.cfg, e["sessionId"])
+        self.assertEqual(live["state"], "needs_input")
+        self.assertIn("trust", live["needs"])
+        self.assertTrue(launcher.find(self.cfg, e["key"])["trustAsked"])
+        tmux_sessions.flush(self.cfg)  # once
+        self.assertEqual(sessions.live_get(self.cfg, e["sessionId"])["needsAt"], live["needsAt"])
+        # Escape would answer it with "no"
+        self.clock.now += tmux_sessions.TURN_SECONDS + 1
+        out = launcher.message(self.cfg, e["key"], "stop", interrupt=True)
+        self.assertIn("trust", out["delivery"])
+        self.assertEqual((self.tmux.did("escape"), self.tmux.did("type")), ([], []))
+        # answered with yes: the hooks report from here on
+        self.tmux.asks_trust = False
+        sessions.live_update(self.cfg, e["sessionId"], state="busy")
+        tmux_sessions.flush(self.cfg)
+        self.assertNotIn("trustAsked", launcher.find(self.cfg, e["key"]))
+        self.assertEqual(sessions.live_get(self.cfg, e["sessionId"])["state"], "busy")
+
+    def test_the_trust_question_answered_with_no(self):
+        e = self.launch()
+        self.tmux.asks_trust = True
+        tmux_sessions.flush(self.cfg)
+        self.tmux.asks_trust = self.tmux.alive = False
+        tmux_sessions.flush(self.cfg)
+        self.assertNotIn("trustAsked", launcher.find(self.cfg, e["key"]))
+        self.assertEqual(sessions.live_get(self.cfg, e["sessionId"])["state"], "ended")
 
     def test_falls_back_to_bg_without_tmux(self):
         self.tmux.available = lambda: False

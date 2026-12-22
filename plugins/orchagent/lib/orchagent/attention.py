@@ -56,7 +56,7 @@ def _random(word):
 
 
 class Need(NamedTuple):
-    key: str      # the queue item's id, "blocked:…" or "mail:…"
+    key: str      # the queue item's id, "blocked:…", "trust:…" or "mail:…"
     entry: dict   # the session's registry entry
     text: str
     since: float  # when it began to need the user
@@ -128,6 +128,9 @@ def _needs(cfg, now):
         if down and now - down < DOWN_SECONDS:
             out.append(Need(f"check:{e.get('key')}:{live['checkDown']}", e, "Claude Code's auto mode check doesn't answer: "
                             "the session's calls fail until it does", down))
+        if e.get("trustAsked"):
+            out.append(Need(f"trust:{e.get('key')}:{e['trustAsked']}", e, "it hasn't started: Claude Code asks whether to "
+                            "trust its folder. Open the session to answer", e["trustAsked"]))
         if e.get("kind") == "tmux":
             count, oldest = tmux_sessions.stuck_mail(cfg, e, now)
             if count:

@@ -501,6 +501,8 @@ class AutoPauseE2E(Base):
                          [[1, 0, 0], [1, 0, 0], [0, 1, 1], [0, 0, 1],
                           [1, 0, 0], [1, 0, 0], [0, 1, 0], [0, 1, 0], [0, 0, 1]])
         self.assertEqual({d["permission_mode"] for d in self.hooks("PermissionRequest")}, {"auto"})
+        lines = (self.root / "watch.log").read_text()  # the master hears of each call once
+        self.assertEqual((lines.count("BLOCKED_AUTO "), lines.count("NEEDS_INPUT ")), (6, 0), lines)
 
 
 class AskRuleE2E(Base):
@@ -542,6 +544,32 @@ class ReopenE2E(Base):
         self.assertEqual(self.entry()["sessionId"], sid)
         self.assertNotEqual(self.entry()["process"]["pid"], pid)
         self.assertEqual({d["session_id"] for d in self.hooks("UserPromptSubmit")}, {sid})
+
+
+class TrustE2E(Base):
+    """A git repository inside a trusted folder: Claude Code asks about it. The question is never answered here."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        subprocess.run(["git", "init", "-q", "-b", "feat", str(cls.repo)], check=True)
+
+    def test_a_nested_repository(self):
+        with self.assertRaises(launcher.NotTrusted) as caught:
+            launcher.launch(self.cfg, "demo-app", "Reply with the word READY.", rc=False)
+        self.assertIn(str(self.repo), str(caught.exception))
+        self.assertEqual(tmuxctl.tmux("list-sessions", "-F", "#{session_name}")[1].count("orch-demo-app"), 0)
+        # as if orchAgent's own check had missed it
+        with mock.patch.object(launcher, "is_trusted", return_value=True):
+            e = launcher.launch(self.cfg, "demo-app", "Reply with the word READY.", model=MODEL, rc=False)
+        self.name = e["tmux"]
+        wait(lambda: tmuxctl.trust_question(self.name), 30, "the trust question", self.name)
+        wait(self.notified.exists, 20, "the notification", self.name)
+        self.assertIn("trust its folder", self.notified.read_text())
+        wait(lambda: "NEEDS_INPUT" in (self.root / "watch.log").read_text(), 10, "the master's line")
+        self.assertFalse(tmuxctl.ready_for_input(self.name))
+        self.assertTrue(tmuxctl.trust_question(self.name))  # still unanswered
+        self.assertEqual(self.hooks(), [])
 
 
 class MasterE2E(Base):

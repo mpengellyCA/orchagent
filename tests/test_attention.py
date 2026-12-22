@@ -166,6 +166,17 @@ class DueTest(Base):
         self.step(100)
         self.assertEqual((self.tabs, len(self.sent)), (["k1", "k1"], 2))
 
+    def test_the_trust_question_is_due(self):
+        self.change(trustAsked=self.now)
+        (_, entry, text), = attention.due(self.cfg, self.now)
+        self.assertEqual(entry["key"], "k1")
+        self.assertIn("trust its folder", text)
+        self.step()
+        self.step(5)
+        self.assertEqual((self.tabs, len(self.sent)), (["k1"], 1))
+        self.change(trustAsked=None)
+        self.assertEqual(self.due(), [])
+
     def test_no_longer_blocked(self):
         self.report("blocked", "need a key")
         self.report("status", "going on without it")

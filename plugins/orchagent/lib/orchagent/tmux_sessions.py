@@ -25,6 +25,7 @@ LOCK_SECONDS = 10
 CLOSE_SECONDS = 7200
 AWAY_SECONDS = 30       # without input this long, a tab that isn't focused is one the user left open
 STUCK_SECONDS = 300     # how long mail may wait for an idle session whose prompt isn't free
+TRUST = "Claude Code asks whether to trust the folder it was started in, and only the user can answer that"
 MAX_ARG = 128 * 1024    # Linux's limit for one argument, with its closing NUL
 
 
@@ -193,6 +194,8 @@ def _deliver(cfg, key, interrupt, answered, flushing):
             return "left in its mailbox: its tmux session is gone"
         why = _reopen(cfg, e, True)
         return f"left in its mailbox: {why}" if why else "session reopened to read it"
+    if e.get("trustAsked"):
+        return "queued; Claude Code asks first whether to trust its folder"  # Escape would answer that with "no"
     if pending_turn:
         return "queued; its turn is just starting and gets this"
     why = _type_or_hold(cfg, e, interrupt, answered) if active else "it is no longer managed"
@@ -323,10 +326,27 @@ def _entries(cfg):
     return [e for e in sessions.active_entries(cfg) if e.get("kind") == "tmux"]
 
 
+def _look_for_trust_question(cfg, e):
+    """A session at Claude Code's trust question has started nothing, and no hook says so: only its screen does."""
+    asked = bool(e.get("trustAsked"))
+    if not asked and not _turn_pending(cfg, e) or tmuxctl.trust_question(e["tmux"]) == asked:
+        return
+    sid = e["sessionId"]
+    if not asked:
+        _update(cfg, e["key"], None, lambda x: x.update(trustAsked=time.time()))
+        sessions.live_update(cfg, sid, cwd=e.get("cwd"), managed=True, managedName=e.get("name"), state="needs_input",
+                             needs=TRUST, needsAt=store.now())
+        return
+    _update(cfg, e["key"], None, lambda x: x.pop("trustAsked", None))
+    if sessions.live_get(cfg, sid).get("needs") == TRUST:  # else its hooks report again
+        sessions.live_update(cfg, sid, state=None if tmuxctl.exists(e["tmux"]) else "ended", needs="")
+
+
 def flush(cfg) -> None:
     """Deliver waiting mail where that is possible now."""
     for e in _entries(cfg):
         try:
+            _look_for_trust_question(cfg, e)
             if _has_mail(cfg, e):
                 _locked_deliver(cfg, e["key"], flushing=True)
             elif e.get("waitingShown"):

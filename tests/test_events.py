@@ -129,6 +129,30 @@ class EventsTest(unittest.TestCase):
         self.assertEqual(self.w.poll(), ["NEEDS_INPUT fix login (demo-app): Claude needs your permission to use Bash"])
         self.assertEqual(self.w.poll(), [])
 
+    def test_a_dialog_that_is_the_users_is_said_once(self):
+        """At the third block in a row Claude Code asks: its dialog is up while the gate holds the call."""
+        def asks():
+            sessions.live_update(self.cfg, "s1", state="needs_input", needs="Claude needs your permission", needsAt=store.now())
+            return [line.split()[0] for line in self.w.poll()]
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["kind"] = "tmux"
+        self.w.poll()
+        item = queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "make x"},
+                            category="auto", rule="auto:asked", gatePid=os.getpid())
+        self.assertEqual(asks(), ["BLOCKED_AUTO"])
+        queue._update(self.cfg, item["id"], lambda it: it.pop("gatePid") and None)
+        self.assertEqual(self.w.poll(), [])  # nor when the hold is over: the call was denied
+        self.assertEqual(asks(), ["NEEDS_INPUT"])  # another dialog
+
+    def test_a_dialog_beside_a_request_for_the_master(self):
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["kind"] = "tmux"
+        self.w.poll()
+        queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "make x"},
+                     category="judge", rule="judge", gatePid=os.getpid())
+        sessions.live_update(self.cfg, "s1", state="needs_input", needs="x", needsAt=store.now())
+        self.assertEqual([line.split()[0] for line in self.w.poll()], ["APPROVAL", "NEEDS_INPUT"])
+
     def test_inbox_and_deliver(self):
         self.w.poll()
         with store.locked(self.cfg.state_dir / "inbox.json", []) as m:

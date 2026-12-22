@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import subprocess
 import threading
 import time
@@ -17,9 +18,9 @@ PERMS = ("auto", "acceptEdits", "plan", "default", "manual", "dontAsk")
 # Claude Code's classifier judges ordinary calls, the gate holds the floor, and the user decides what is blocked. The
 # config can say otherwise ([sessions] permission).
 DEFAULT_PERMISSION = config.Config.session_permission
-NOT_TRUSTED = ("Folder not trusted yet: a background session can't answer Claude Code's trust prompt. Open it "
-               "once in Claude Code (or the desktop app) and accept the prompt, or let orchAgent trust folders "
-               "under a parent you choose: `orch setup --trust-root <folder>` (e.g. ~/Dev). Then retry.")
+NOT_TRUSTED = ("Nothing was started: Claude Code doesn't trust {folder} yet, and a session orchAgent starts can't answer "
+               "its trust question.{git} In a terminal, run `cd {quoted} && claude` once and accept it. Or let orchAgent trust "
+               "folders under a parent you choose: `orch setup --trust-root <folder>` (e.g. ~/Dev). Then retry.")
 _agents_cache = {"t": 0, "v": []}
 
 PREAMBLE = """[orchAgent] {user} launched this session from orchAgent Mission Control. You are a MANAGED session.
@@ -78,17 +79,53 @@ def _claude_json() -> Path:
     return Path.home() / ".claude.json"
 
 
+def _git_root(folder):
+    """The nearest folder with a `.git`, from this one up, or None. Read here, not asked of git, which would read the
+    configuration of a repository that nobody has trusted."""
+    return next((p for p in (folder, *folder.parents) if os.path.lexists(p / ".git")), None)
+
+
+def _main_checkout(root):
+    """The main checkout of a git worktree, `root` itself for any other repository. Both have to point at each other: a
+    `.git` file alone could name any repository. A bare repository's worktree has no main checkout."""
+    dot_git = root / ".git"
+    try:
+        if not dot_git.is_file():
+            return root
+        git_dir = root / dot_git.read_text().removeprefix("gitdir:").strip()
+        if os.path.realpath(git_dir / (git_dir / "gitdir").read_text().strip()) != os.path.realpath(dot_git):
+            return root
+        common = Path(os.path.realpath(git_dir / (git_dir / "commondir").read_text().strip()))
+    except (OSError, ValueError):  # a submodule has no `commondir`
+        return root
+    return common.parent if common.name == ".git" else root
+
+
+def trust_folder(directory) -> Path:
+    """The folder whose trust decides for this one, which Claude Code's question is about."""
+    folder = Path(os.path.realpath(os.path.expanduser(str(directory))))  # it runs in, and records, the real path
+    root = _git_root(folder)
+    return _main_checkout(root) if root else folder
+
+
 def is_trusted(directory) -> bool:
+    """Won't Claude Code ask? Trust covers the folders below, but not a git repository in them, which has to be trusted
+    itself. A worktree goes by its main checkout. (Claude Code's documentation, "Project allow rules and workspace
+    trust"; the nested repository also seen in 2.1.356.)"""
     try:
         data = json.loads(_claude_json().read_text())
     except Exception:
         return False
     projects = data.get("projects") or {}
-    d = Path(os.path.realpath(os.path.expanduser(str(directory))))  # Claude Code runs in, and records, the real path
-    for p in (d, *d.parents):
-        if (projects.get(str(p)) or {}).get("hasTrustDialogAccepted"):
-            return True
-    return False
+    folder = Path(os.path.realpath(os.path.expanduser(str(directory))))
+    root, decides = _git_root(folder), trust_folder(folder)
+    if root is None:
+        covers = (folder, *folder.parents)
+    elif decides != root:
+        covers = (decides,)
+    else:
+        covers = [p for p in (folder, *folder.parents) if p == root or root in p.parents]
+    return any((projects.get(str(p)) or {}).get("hasTrustDialogAccepted") for p in covers)
 
 
 def may_trust(cfg, directory) -> bool:
@@ -106,10 +143,12 @@ def may_trust(cfg, directory) -> bool:
 
 def ensure_trusted(cfg, directory) -> bool:
     """Trusted in Claude Code, or made so: a folder under one of the user's trust_roots is marked trusted
-    (that folder only) in Claude Code's config, as accepting its trust prompt would. The user opted in by
-    listing the root; a managed session can't (writing orchAgent's config is a floor)."""
+    (that folder only, or the repository it belongs to if that is under one too) in Claude Code's config, as accepting
+    its trust prompt would. The user opted in by listing the root; a managed session can't (writing orchAgent's config
+    is a floor)."""
     if is_trusted(directory):
         return True
+    directory = trust_folder(directory)
     if not may_trust(cfg, directory):
         return False
     path = _claude_json()
@@ -251,7 +290,10 @@ def new_entry(cfg, project, prompt, name, permission, model, rc, kind) -> dict:
     """A registry entry for a session about to start (not registered yet). NotTrusted if it can't run there."""
     cwd = project_dir(cfg, project)
     if not ensure_trusted(cfg, cwd):
-        raise NotTrusted(NOT_TRUSTED)
+        folder = trust_folder(cwd)
+        raise NotTrusted(NOT_TRUSTED.format(
+            folder=folder, quoted=shlex.quote(str(folder)),
+            git=" Trust in a parent folder doesn't cover a git repository inside it." if (folder / ".git").exists() else ""))
     permission = permission if permission in PERMS else cfg.session_permission
     name = re.sub(r"[^\w .:-]", "", (name or f"{Path(project).name} task"))[:60] or "orchAgent task"
     return {"key": os.urandom(5).hex(), "id": None, "sessionId": None, "name": name, "project": project,

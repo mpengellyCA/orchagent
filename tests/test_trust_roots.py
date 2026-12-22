@@ -2,12 +2,13 @@
 import json
 import os
 import stat
+import subprocess
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from tests.helpers import TempConfig
-from orchagent import config, launcher
+from orchagent import config, launcher, sessions
 
 
 class TrustRootsTest(unittest.TestCase):
@@ -73,6 +74,132 @@ class TrustRootsTest(unittest.TestCase):
         with TempConfig() as t:
             cfg = config.load(config.write_default(t.root / "c3.toml", trust_roots=["~/Dev"]))
             self.assertEqual(cfg.trust_roots, [Path(os.path.expanduser("~/Dev"))])
+
+
+def git(*args):
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "protocol.file.allow=always", *map(str, args)],
+                   check=True, capture_output=True)
+
+
+class TrustRuleTest(unittest.TestCase):
+    """Which folders an accepted trust question covers: Claude Code's rule, in its permissions documentation under
+    "Project allow rules and workspace trust"."""
+
+    def setUp(self):
+        t = TempConfig()
+        self.t = t.__enter__()
+        self.addCleanup(t.__exit__)
+        self.home = Path(os.path.realpath(self.t.root)) / "home"
+        self.dev = self.home / "Dev"
+        self.dev.mkdir(parents=True)
+        for p in (mock.patch.object(Path, "home", return_value=self.home),
+                  mock.patch.dict(os.environ, {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": ""})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def trust(self, *folders):
+        (self.home / ".claude.json").write_text(json.dumps(
+            {"projects": {str(f): {"hasTrustDialogAccepted": True} for f in folders}}))
+
+    def repo(self, path):
+        git("init", "-q", "-b", "main", path)
+        git("-C", path, "commit", "-q", "--allow-empty", "-m", "a")
+        (path / "src").mkdir()
+        return path
+
+    def folder(self, path):
+        path.mkdir(parents=True)
+        return path
+
+    def config(self, *roots):
+        return config.load(config.write_default(self.t.root / "c2.toml", state_dir=str(self.t.root / "state"),
+                                                workspace_roots=[str(self.dev)], trust_roots=list(map(str, roots))))
+
+    def test_without_git_a_parent_counts(self):
+        plain = self.folder(self.dev / "notes" / "2026")
+        self.trust(self.dev)
+        self.assertTrue(launcher.is_trusted(plain))
+        self.trust(plain)
+        self.assertFalse(launcher.is_trusted(plain.parent))
+
+    def test_a_repository_in_a_trusted_folder_is_not_trusted(self):
+        app = self.repo(self.dev / "app")
+        self.trust(self.dev)
+        self.assertFalse(launcher.is_trusted(app))
+        self.assertFalse(launcher.is_trusted(app / "src"))
+        self.trust(app)
+        self.assertTrue(launcher.is_trusted(app))
+        self.assertTrue(launcher.is_trusted(app / "src"))
+
+    def test_a_repository_in_a_trusted_repository(self):
+        app = self.repo(self.dev / "app")
+        inner = self.repo(app / "vendor" / "lib")
+        self.trust(app)
+        self.assertTrue(launcher.is_trusted(app / "vendor"))
+        self.assertFalse(launcher.is_trusted(inner / "src"))
+
+    def test_a_submodule(self):
+        app, lib = self.repo(self.dev / "app"), self.repo(self.dev / "lib")
+        git("-C", app, "submodule", "add", "-q", lib, "sub")
+        self.trust(app)
+        self.assertFalse(launcher.is_trusted(app / "sub"))
+        self.trust(app / "sub")
+        self.assertTrue(launcher.is_trusted(app / "sub"))
+
+    def test_a_worktree_goes_by_the_main_checkout(self):
+        app = self.repo(self.dev / "app")
+        for wt in (self.home / "elsewhere" / "wt", app / ".worktrees" / "wt"):
+            with self.subTest(wt=wt.parent.name):
+                git("-C", app, "worktree", "add", "-q", wt, "-b", wt.parent.name.strip("."))
+                (wt / "deep").mkdir()
+                self.trust(wt.parent, wt)
+                self.assertFalse(launcher.is_trusted(wt))
+                self.trust(app)
+                self.assertTrue(launcher.is_trusted(wt))
+                self.assertTrue(launcher.is_trusted(wt / "deep"))
+
+    def test_a_git_file_that_only_claims_to_be_a_worktree(self):
+        app, fake = self.repo(self.dev / "app"), self.folder(self.dev / "fake")
+        git("-C", app, "worktree", "add", "-q", self.dev / "wt", "-b", "wt")
+        (fake / ".git").write_text((self.dev / "wt" / ".git").read_text())
+        self.trust(app)
+        self.assertTrue(launcher.is_trusted(self.dev / "wt"))
+        self.assertFalse(launcher.is_trusted(fake))
+        (fake / ".git").write_bytes(b"\xff\x00")
+        self.assertFalse(launcher.is_trusted(fake))
+
+    def test_a_worktree_of_a_bare_repository(self):
+        app = self.repo(self.dev / "app")
+        git("clone", "-q", "--bare", app, self.dev / "bare.git")
+        git("-C", self.dev / "bare.git", "worktree", "add", "-q", self.dev / "wt", "-b", "wt")
+        self.trust(self.dev)
+        self.assertFalse(launcher.is_trusted(self.dev / "wt"))
+        self.trust(self.dev / "wt")
+        self.assertTrue(launcher.is_trusted(self.dev / "wt"))
+
+    def test_what_a_trust_root_marks(self):
+        """The folder that Claude Code looks up, and only if that one is under a trust root."""
+        app = self.repo(self.dev / "app")
+        git("-C", app, "worktree", "add", "-q", self.dev / "wts" / "wt", "-b", "wt")
+        self.trust(self.dev)
+        self.assertFalse(launcher.ensure_trusted(self.config(self.dev / "wts"), self.dev / "wts" / "wt"))
+        self.assertFalse(launcher.ensure_trusted(self.config(app / "src"), app / "src"))
+        cfg = self.config(self.dev)
+        self.assertTrue(launcher.ensure_trusted(cfg, self.dev / "wts" / "wt"))
+        projects = json.loads((self.home / ".claude.json").read_text())["projects"]
+        self.assertEqual(set(projects), {str(self.dev), str(app)})
+
+    def test_launch_says_what_to_do_before_it_starts(self):
+        app = self.repo(self.dev / "my app")
+        self.trust(self.dev)
+        cfg = self.config()
+        with mock.patch.object(launcher.tmuxctl, "new_session") as start, \
+                self.assertRaises(launcher.NotTrusted) as caught:
+            launcher.launch(cfg, "my app", "go")
+        start.assert_not_called()
+        self.assertEqual(sessions.active_entries(cfg), [])
+        self.assertIn(f"`cd '{app}' && claude`", str(caught.exception))
+        self.assertIn("parent folder doesn't cover", str(caught.exception))
 
 
 if __name__ == "__main__":

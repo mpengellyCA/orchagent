@@ -35,9 +35,12 @@ Snapshot: `checkout-redesign` (demo-app) is busy on the checkout page, on its ow
 
 A managed session can't answer Claude Code's trust prompt. Tell the user the two ways out and let them choose:
 
-- open the folder once in Claude Code and accept the prompt, or
+- open the folder that `orch launch` names once in Claude Code and accept the prompt, or
 - run `orch setup --trust-root <parent>` (for example `~/Dev`), after which orchAgent marks the folders it launches
   in under that parent as trusted.
+
+Trust in a parent folder doesn't cover a git repository inside it, and a worktree needs its main checkout trusted. If a
+session reaches the prompt all the same, you get `NEEDS_INPUT` about it: it hasn't started, and only the user can answer.
 
 ## Sessions in tmux
 

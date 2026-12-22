@@ -86,7 +86,7 @@ class RelayTest(unittest.TestCase):
         (self.home / ".claude.json").write_text(json.dumps({"projects": {}}))
         code, _, err = run_cli("launch", "demo-app", "do the task", sid=None)
         self.assertEqual(code, 3)
-        self.assertIn("Folder not trusted yet", err)
+        self.assertIn("doesn't trust", err)
         code, _, err = run_cli("launch", "no-such-project", "x", sid=None)
         self.assertEqual(code, 1)
 

@@ -179,6 +179,8 @@ class Watcher:
                 else:
                     self.digest.setdefault(label, []).append(f"{kind}: {_said(text, 80)}")
             if live.get("state") == "needs_input" and live.get("needsAt"):
+                if sessions.unattended(e) and self._dialog_is_the_users(e):
+                    self.seen.add(("needs", sid, live["needsAt"]))  # BLOCKED_AUTO said it
                 self._emit(out, ("needs", sid, live["needsAt"]), f"NEEDS_INPUT {label}: {_said(live.get('needs'))}")
             ended = live.get("turnEndedAt")
             if ended and self.turn_end.get(sid) != ended:
@@ -191,6 +193,13 @@ class Watcher:
             elif sid not in self.turn_end:
                 self.turn_end[sid] = ""
             self._oversee(e, sid, live, label)
+
+    def _dialog_is_the_users(self, e):
+        """Is a call of this session held at Claude Code's dialog for the user? The gate waits there, and the dialog goes
+        when it answers."""
+        from . import queue, sessions
+        return any(it.get("category") == "auto" and it.get("gatePid") and it.get("sessionId") in sessions.lineage(e)
+                   for it in queue.list(self.cfg, "open"))
 
     def _auto_off(self, out, e, live, label):
         """Say once, also over restarts, that a session isn't in the auto mode it was started in: when that lasts for a
