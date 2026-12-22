@@ -4,6 +4,7 @@ An approval covers exactly what was shown, so all text from the session is drawn
 to act on the terminal, and `a` works only after the last page."""
 import json
 import os
+import re
 import select
 import signal
 import termios
@@ -14,18 +15,33 @@ from contextlib import contextmanager
 from . import cli, queue, sessions, tmux_sessions
 
 GUARD_SECONDS = 1.0    # keys this soon after something new is drawn were meant for what was there before
+SETTLE_SECONDS = 0.05  # a key counts once nothing has followed it for this long,
+QUIET_SECONDS = 0.3    # and if nothing came this long before it: a held key repeats faster
+TYPING_SECONDS = 0.01  # the same in a typed line, where only text sent by a program comes this fast
+PASTE_SECONDS = 2.0    # how long the end of a paste may take to follow
+PASTE = (b"\x1b[200~", b"\x1b[201~")  # what a terminal puts around pasted text
+MODES = "\x1b[?7l\x1b[?2004h"       # no wrapping by the terminal; mark pasted text
+MODES_OFF = b"\x1b[?2004l\x1b[?7h"
 MIN_WIDTH, MIN_ROWS = 50, 3   # below this the keys, or a useful part of a page, would not fit
-MAX_MARKS = 3          # combining marks on one character; more could be drawn over other rows
 SIGNALS = (signal.SIGHUP, signal.SIGTERM)
-# drawn as nothing or as a blank, though their category doesn't say so: fillers and variation selectors
-BLANK = {0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0, 0x034F, *range(0x180B, 0x1810),
-         *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)}
+# letters that join into one syllable (Hangul Jamo) or are blank (fillers)
+NO_WIDTH = {*range(0x1100, 0x1200), *range(0xA960, 0xA980), *range(0xD7B0, 0xD800), 0x3164, 0xFFA0}
 
 
 # ---------------------------------------------------------------- text
 
-def _is_mark(char):
-    return unicodedata.category(char) in ("Mn", "Me")
+def char_width(char: str) -> int:
+    """The columns of a character that is drawn as itself; 0 for one that is shown as its code. Only characters whose
+    width every terminal agrees on are drawn: if one took more room than counted, rows would run over and a command
+    could push its own start off the screen. So no symbols, emoji or combining marks."""
+    if " " <= char <= "~":
+        return 1
+    category = unicodedata.category(char)
+    if ord(char) in NO_WIDTH or not (category[0] == "L" or category == "Nd"):
+        return 0
+    if unicodedata.east_asian_width(char) in ("W", "F"):
+        return 2 if category[0] == "L" else 0
+    return 1
 
 
 def _escape(char):
@@ -35,56 +51,63 @@ def _escape(char):
 
 
 def clean(text: str) -> str:
-    """`text` with everything that is invisible, reorders text or controls the terminal shown as text (\\x1b), and
-    newlines kept."""
-    out, marks = [], MAX_MARKS  # a mark with no character before it would land on the screen's own margin
-    for char in str(text):
-        marks = marks + 1 if _is_mark(char) else 0
-        # C*: controls, formats, surrogates, private and unassigned characters. Z*: spaces and line separators
-        if char in " \n" or not (unicodedata.category(char)[0] in "CZ" or ord(char) in BLANK or marks > MAX_MARKS):
-            out.append(char)
-            if char == "\n":
-                marks = MAX_MARKS
-        else:
-            out.append(_escape(char))
-    return "".join(out)
+    """`text` with everything that isn't plainly drawn (controls, invisible or reordering characters, symbols) as its
+    code (\\x1b), and newlines kept."""
+    return "".join(c if c == "\n" or char_width(c) else _escape(c) for c in str(text))
 
 
-def char_width(char: str) -> int:
-    if _is_mark(char):
-        return 0
-    # regional indicators (flags): terminals differ, so take the wider
-    return 2 if unicodedata.east_asian_width(char) in "WF" or 0x1F1E6 <= ord(char) <= 0x1F1FF else 1
+def _cells(text):
+    """One line of text as (what is drawn, its columns, whether it is a code)."""
+    return [(c, char_width(c), False) if char_width(c) else (_escape(c), len(_escape(c)), True) for c in text]
+
+
+def _drawn(cells):
+    """The codes are in reverse video, so that typed text `\\x1b` can't pass for one."""
+    out, reverse = "", False
+    for text, _, code in cells:
+        if code != reverse:
+            out += "\x1b[7m" if code else "\x1b[27m"
+            reverse = code
+        out += text
+    return out + ("\x1b[27m" if reverse else "")
 
 
 def _rows(text, width):
-    """`text`, cleaned, as rows of at most `width` columns. The first column is the screen's own: "⏎" is a line break
-    in the text, "↪" a wrapped row, so no text can pass for another field."""
+    """`text` (or a list of texts, drawn with " · " between them) as rows of at most `width` columns. The first column
+    is the screen's own: "⏎" is a line break in the text, "↪" a wrapped row, so no text can pass for another
+    field."""
+    lines = [[]]
+    for n, part in enumerate(text if isinstance(text, list) else [text]):
+        if n:
+            lines[-1] += [(c, 1, False) for c in " · "]
+        first, *more = str(part).split("\n")
+        lines[-1] += _cells(first)
+        lines += map(_cells, more)
     rows = []
-    for n, line in enumerate(clean(text).split("\n")):
-        row, used = "⏎" if n else " ", 1
-        for char in line:
-            if used + char_width(char) > width:
-                rows.append(row)
-                row, used = "↪", 1
-            row += char
-            used += char_width(char)
-        rows.append(row)
+    for n, line in enumerate(lines):
+        mark, row, used = "⏎" if n else " ", [], 1
+        for cell in line:
+            if used + cell[1] > width:
+                rows.append(mark + _drawn(row))
+                mark, row, used = "↪", [], 1
+            row.append(cell)
+            used += cell[1]
+        rows.append(mark + _drawn(row))
     return rows
 
 
 def _fields(item):
-    """What the item says, as texts; "" is an empty row."""
+    """What the item says, as texts for _rows; "" is an empty row."""
     where = [f"Folder: {item['cwd']}"] if item.get("cwd") else []
     where += [f"Branch: {item['branch']}"] if item.get("branch") else []
     why = (item.get("escalation") or {}).get("why")
     why = [f"Why: {why}", ""] if why else []
-    head = f"{item.get('project') or '-'} · {item['id']} · "
+    head = [item.get("project") or "-", item["id"]]
     if item.get("type") == "question":
         options = [f"{n}. {o}" for n, o in enumerate(item.get("options") or [], 1)]
         more = [f"{label}: {item[key]}" for label, key in (("Recommended", "recommend"), ("Meanwhile", "meanwhile"))
                 if item.get(key)]
-        return [head + "has a question" + (" (urgent)" if item.get("urgent") else ""), "", item.get("question") or "",
+        return [[*head, "has a question" + (" (urgent)" if item.get("urgent") else "")], "", item.get("question") or "",
                 "", *options, *([""] if options else []), *why, *more, *where]
     given = item.get("input")
     given = dict(given) if isinstance(given, dict) else {"input": given}
@@ -98,9 +121,15 @@ def _fields(item):
         for r in item.get("review") or []:
             review.append(f"- {r.get('file')}{':%s' % r['line'] if r.get('line') else ''}: {r.get('why')}")
             review += [f"    {r['text']}"] if r.get("text") else []
+            if r.get("length"):
+                review.append(f"    (cut: {len(r['text'])} of {r['length']} characters shown)")
+        left_out = item.get("reviewLeftOut") or {}
+        if left_out:
+            review.append(f"Not shown: {sum(left_out.values())} more flagged lines")
+            review += [f"- {file}: {count} more" for file, count in left_out.items()]
         review.append("")
     rule = item.get("rule") or item.get("category")
-    return [head + f"needs your approval ({rule})", "",
+    return [[*head, f"needs your approval ({rule})"], "",
             *([tool, *rest] if command is None else [command]), "", *why, *review,
             *([] if command is None else [tool, *rest]), *where]
 
@@ -134,42 +163,62 @@ def _keys(item, complete, more, back, width):
 class Term:
     """A terminal in single-key mode; made by terminal(). EOFError when it is gone."""
 
-    def __init__(self, fd_in, fd_out, line_mode, key_mode):
-        self.fd_in, self.fd_out, self.line_mode, self.key_mode = fd_in, fd_out, line_mode, key_mode
+    def __init__(self, fd_in, fd_out):
+        self.fd_in, self.fd_out = fd_in, fd_out
+        self.began = self.last = 0.0  # when the latest burst of input began, and when input last arrived
 
     def read_key(self) -> str:
-        """The next key. "" for anything else: an escape sequence (arrows, mouse), pasted text, or half a second
-        without a key, so that the caller sees a new window size."""
-        if not select.select([self.fd_in], [], [], 0.5)[0]:
-            return ""
-        data = self._read()
-        if data == b"\x1b" and select.select([self.fd_in], [], [], 0.05)[0]:
-            data += self._read()
-        text = data.decode("utf-8", "replace")
-        return text[0] if len(set(text)) == 1 and text != "\x1b" else ""  # a held key can arrive as "aaa"
+        """The next key pressed by itself. "" for anything else: a held key, pasted text, an escape sequence
+        (arrows, mouse), or half a second without input, so that the caller sees a new window size."""
+        before = self.last
+        text = self._burst(0.5, SETTLE_SECONDS).decode("utf-8", "replace")
+        return text if len(text) == 1 and text != "\x1b" and self.began - before >= QUIET_SECONDS else ""
 
-    def _read(self):
+    def _burst(self, timeout, settle):
+        """What arrives together, with less than `settle` between its parts; a bracketed paste as a whole. b"" when
+        nothing arrives within `timeout`."""
+        data = b""
         try:
-            data = os.read(self.fd_in, 65536)
-        except OSError:
-            data = b""
-        if not data:
-            raise EOFError
+            while select.select([self.fd_in], [], [], timeout)[0]:
+                part = os.read(self.fd_in, 65536)
+                if not part:
+                    raise EOFError
+                self.last = self.clock()
+                if not data:
+                    self.began = self.last
+                data += part
+                timeout = PASTE_SECONDS if data.rfind(PASTE[0]) > data.rfind(PASTE[1]) else settle
+        except (OSError, ValueError):
+            raise EOFError from None
         return data
 
     def read_line(self, prompt: str) -> str:
-        """A line typed by the user; "" when they cancel it with Ctrl-C or Ctrl-D."""
-        try:
-            import readline  # noqa: F401  (input() then edits properly, and takes a pasted newline as text)
-        except ImportError:
-            pass
-        termios.tcsetattr(self.fd_in, termios.TCSADRAIN, self.line_mode)
-        try:
-            return input(prompt)
-        except (EOFError, KeyboardInterrupt, UnicodeDecodeError):
-            return ""
-        finally:
-            termios.tcsetattr(self.fd_in, termios.TCSADRAIN, self.key_mode)
+        """A line typed by the user; "" when they cancel it with Escape or Ctrl-C. Pasted text becomes part of the
+        line: only Enter by itself ends it."""
+        typed, data = "", b"."
+        while True:
+            if data:  # the end of the line, as much as fits
+                left, tail = self.size()[0] - 1 - len(prompt), []
+                for cell in reversed(_cells(typed)):
+                    left -= cell[1]
+                    if left < 0:
+                        break
+                    tail.insert(0, cell)
+                self.write("\r\x1b[K" + prompt + _drawn(tail))
+            data = self._burst(0.5, TYPING_SECONDS)
+            text = data.decode("utf-8", "replace")
+            if text in ("\r", "\n"):
+                return typed
+            if text in ("\x1b", "\x03", "\x04"):
+                return ""
+            if text and not text.strip("\x7f\b"):
+                typed = typed[:-len(text)]
+            elif text == "\x15":  # Ctrl-U
+                typed = ""
+            elif PASTE[0] in data or not text.startswith("\x1b"):
+                for marker in PASTE:
+                    text = text.replace(marker.decode(), "")
+                typed += "".join(c for c in re.sub(r"[\r\n]+", " ", text) if c.isprintable())
 
     def write(self, text: str) -> None:
         data = text.encode("utf-8", "replace")
@@ -181,10 +230,16 @@ class Term:
 
     def flush(self) -> None:
         """Drop what was typed and not read yet."""
-        termios.tcflush(self.fd_in, termios.TCIFLUSH)
+        try:
+            termios.tcflush(self.fd_in, termios.TCIFLUSH)
+        except (OSError, termios.error):
+            raise EOFError from None
 
     def size(self) -> tuple[int, int]:
-        return tuple(os.get_terminal_size(self.fd_out))
+        try:
+            return tuple(os.get_terminal_size(self.fd_out))
+        except OSError:
+            raise EOFError from None
 
     def clock(self) -> float:
         return time.monotonic()
@@ -197,20 +252,28 @@ def _exit(signum, frame):
 @contextmanager
 def terminal(fd_in=0, fd_out=1):
     """A Term on this process's terminal, whose settings are restored however this ends."""
-    before = termios.tcgetattr(fd_in)
-    mode = termios.tcgetattr(fd_in)
+    try:
+        before, mode = termios.tcgetattr(fd_in), termios.tcgetattr(fd_in)
+    except termios.error:
+        raise EOFError from None
     mode[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG)  # Ctrl-C is read as a key
     mode[6][termios.VMIN], mode[6][termios.VTIME] = 1, 0
     handlers = {s: signal.getsignal(s) for s in SIGNALS}
     try:
         for s in SIGNALS:
             signal.signal(s, _exit)
-        termios.tcsetattr(fd_in, termios.TCSAFLUSH, mode)
-        yield Term(fd_in, fd_out, before, mode)
+        try:
+            termios.tcsetattr(fd_in, termios.TCSAFLUSH, mode)
+        except termios.error:
+            raise EOFError from None
+        term = Term(fd_in, fd_out)
+        term.write(MODES)
+        yield term
     finally:
         try:
             termios.tcsetattr(fd_in, termios.TCSADRAIN, before)
-        except termios.error:
+            os.write(fd_out, MODES_OFF)
+        except (OSError, termios.error):
             pass  # the terminal is gone
         for s, handler in handlers.items():
             signal.signal(s, handler)
@@ -218,14 +281,17 @@ def terminal(fd_in=0, fd_out=1):
 
 @contextmanager
 def _unbroken():
-    """Closing the terminal must not come between a decision and telling the session. (Not SIG_IGN: the commands
-    run meanwhile would inherit it.)"""
-    old = {s: signal.signal(s, lambda *_: None) for s in SIGNALS}
+    """A signal must not come between a decision and telling the session: it ends the screen after that. (Not
+    SIG_IGN: the commands run meanwhile would inherit it.)"""
+    got = []
+    old = {s: signal.signal(s, lambda signum, _: got.append(signum)) for s in SIGNALS}
     try:
         yield
     finally:
         for s, handler in old.items():
             signal.signal(s, handler)
+        if got:
+            _exit(got[0], None)
 
 
 # ---------------------------------------------------------------- the screen
@@ -242,7 +308,7 @@ def _draw(term, rows):
 
 def notice(term, text) -> None:
     """Show a message until a key is pressed."""
-    _draw(term, _rows(text, max(term.size()[0], 3)) + ["", " Press any key."])
+    _draw(term, _rows(text, max(term.size()[0] - 1, 12)) + ["", " Press any key."])
     term.flush()
     while not term.read_key():
         pass
@@ -272,21 +338,23 @@ def _show(cfg, key, term, item, count):
         if size != term.size():
             size, page, complete, draw, guarded = term.size(), 0, False, True, True
             # below the page: an empty row, the status, the keys and the row a prompt is typed in
-            height = size[1] - 3 - len(_keys(item, True, True, True, size[0]))
-            views = pages(item, size[0], height) if size[0] >= MIN_WIDTH and height >= MIN_ROWS else []
+            width = size[0] - 1  # the last column stays free: a character there could make the terminal wrap
+            height = size[1] - 3 - len(_keys(item, True, True, True, width))
+            views = pages(item, width, height) if size[0] >= MIN_WIDTH and height >= MIN_ROWS else []
         if draw:
             if views:
                 of = f"page {page + 1} of {len(views)}" if len(views) > 1 else ""
-                complete = complete or page == len(views) - 1
+                if page == len(views) - 1 and not complete:
+                    complete = guarded = True  # now `a` works: not for a key meant to turn the page
                 status = " · ".join(filter(None, (changed, count, of)))
                 _draw(term, [*views[page].split("\n"), "", *([" " + status] if status else []),
-                             *_keys(item, complete, page + 1 < len(views), page > 0, size[0])])
+                             *_keys(item, complete, page + 1 < len(views), page > 0, width)])
             else:
-                _draw(term, _rows("Too small.\n[q] later", max(size[0], 3)))
+                _draw(term, _rows("Too small.\n[q] later", max(width, 12)))
             draw = False
         if guarded:
             term.flush()
-            ready, guarded = term.clock() + GUARD_SECONDS, False
+            ready, guarded = term.clock() + GUARD_SECONDS + SETTLE_SECONDS, False
         pressed = term.read_key()
         if not pressed or term.clock() < ready or size != term.size():
             continue
@@ -310,7 +378,7 @@ def _show(cfg, key, term, item, count):
                 notice(term, problem)
             if not now:
                 return True
-            item, size, changed = now, None, "changed: read it again"
+            item, size, changed = now, None, "changed, read it again"
         draw = guarded = True
 
 
@@ -347,7 +415,10 @@ def _carry_out(cfg, key, item, act):
     with _unbroken():
         try:
             act()
-            tmux_sessions.deliver(cfg, key, answered=True)
+            delivery = tmux_sessions.deliver(cfg, key, answered=True)["delivery"]
+            if delivery.startswith("left in its mailbox"):
+                return None, (f"{item['id']} is answered, but the session doesn't know yet ({delivery}). Send it any "
+                              "message (finish the draft or dialog there first) and it gets the answer too.")
             return None, ""
         except queue.Changed:
             now = queue.get(cfg, item["id"])

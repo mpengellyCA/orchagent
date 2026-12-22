@@ -130,7 +130,7 @@ def _decision_out(cfg, item):
 def _review_extra(rv, v):
     """The queue item fields for a run whose changed code was flagged."""
     return {"review": rv["report"], "reviewSummary": review.summary(rv), "reviewHashes": rv["hashes"],
-            "reviewRepo": rv["common"], "reviewAt": rv["at"],
+            "reviewLeftOut": rv["leftOut"], "reviewRepo": rv["common"], "reviewAt": rv["at"],
             "runnerRule": next(iter(sorted(review.RUNNER_RULES & ({v.rule} | set(v.allows)))), v.rule)}
 
 

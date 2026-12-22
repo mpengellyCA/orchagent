@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 import time
+from collections import Counter
 
 from . import policy, sessions, store
 
@@ -42,6 +43,7 @@ def runner_only(v):
     return v.category == "allow" and rules <= RUNNER_RULES | {"allow:nav", "allow:shell-syntax"}
 RULE = "judge:unreviewed-code"
 BUDGET = 3.0            # seconds for one check; past it the run goes to the master
+MAX_LINE = 2000         # characters kept of a flagged line
 MAX_TEXT = 2_000_000    # bytes of added code to scan
 MAX_COMMANDS = 40       # changed command lines to evaluate
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -297,6 +299,13 @@ def _scripts(text):
         return None
 
 
+def _flagged(path, line, why, text):
+    """A line of the report; `length` is there when its text was cut."""
+    text = text.strip()
+    return {"file": path, "line": line, "why": why, "text": text[:MAX_LINE],
+            **({"length": len(text)} if len(text) > MAX_LINE else {})}
+
+
 def check(cfg, entry, cwd, project=None, branch=None):
     """None when the code this run would execute passes the guards; else a dict with what was flagged
     (report), the content hashes an approval would cover (hashes) and the repo (common)."""
@@ -317,7 +326,7 @@ def check(cfg, entry, cwd, project=None, branch=None):
     report, hashes, clean = [], {}, {}
 
     def flag(path, why, line=None, text=""):
-        report.append({"file": path, "line": line, "why": why, "text": text.strip()[:160]})
+        report.append(_flagged(path, line, why, text))
 
     try:
         names = _git(top, "diff", "--name-only", "-z", "--no-renames", base, "--", timeout=left()).decode(
@@ -478,7 +487,9 @@ def check(cfg, entry, cwd, project=None, branch=None):
         per[r["file"]] = per.get(r["file"], 0) + 1
         if per[r["file"]] <= 5:
             shown.append(r)
-    return {"report": shown[:200], "flagged": len(report), "files": sorted(per), "hashes": hashes,
+    shown = shown[:200]
+    left_out = Counter(r["file"] for r in report) - Counter(r["file"] for r in shown)
+    return {"report": shown, "leftOut": dict(left_out), "flagged": len(report), "files": sorted(per), "hashes": hashes,
             "common": common, "at": started}
 
 
@@ -600,21 +611,21 @@ def check_run(cfg, entry, cwd, command, project=None, branch=None):
             rel = os.path.relpath(_repo(d)[1], (_repo(cwd) or (None, cwd))[1]) if cwd else d
             for r in sub["report"]:
                 extra.append(dict(r, file=f"{rel}/{r['file']}"))
-            rv = rv or {"report": [], "flagged": 0, "files": [], "hashes": {}, "common": sub["common"],
+            rv = rv or {"report": [], "leftOut": {}, "flagged": 0, "files": [], "hashes": {}, "common": sub["common"],
                         "at": sub["at"]}
             rv["hashes"].update({f"{rel}/{k}": v for k, v in sub["hashes"].items()})
+            rv["leftOut"].update({f"{rel}/{k}": n for k, n in sub["leftOut"].items()})
             rv["flagged"] += sub["flagged"]
     for pl in outside:
         extra.append({"file": pl, "line": None, "why": "a run executes code outside any git repo (can't be "
                       "checked against a baseline)", "text": ""})
     for seg in unknown:
-        extra.append({"file": ".", "line": None, "why": "a run in a folder that can't be known (cd $X)",
-                      "text": seg[:160]})
+        extra.append(_flagged(".", None, "a run in a folder that can't be known (cd $X)", seg))
     if not extra:
         return rv
     r0 = _repo(cwd) if cwd and os.path.isdir(cwd) else None
-    rv = rv or {"report": [], "flagged": 0, "files": [], "hashes": {}, "common": r0[0] if r0 else None,
-                "at": time.time()}
+    rv = rv or {"report": [], "leftOut": {}, "flagged": 0, "files": [], "hashes": {},
+                "common": r0[0] if r0 else None, "at": time.time()}
     rv["report"] = rv["report"] + extra
     rv["flagged"] += len(extra)
     rv["files"] = sorted(set(rv.get("files") or []) | {x["file"] for x in extra})

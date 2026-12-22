@@ -280,7 +280,7 @@ class RecheckTest(EarlyGateBase):
         self.assertFalse(self.items()[0].get("consumed"))
 
     def test_code_that_changed_during_the_hold_is_stopped(self):
-        clean, flagged = None, {"report": [], "flagged": 1, "files": ["a.py"], "hashes": {"a.py": "h"},
+        clean, flagged = None, {"report": [], "leftOut": {}, "flagged": 1, "files": ["a.py"], "hashes": {"a.py": "h"},
                                 "common": "/r", "at": 1}
         seen = [clean]
         with mock.patch.object(review, "check_run", side_effect=lambda *a, **k: seen[-1]):
@@ -289,7 +289,7 @@ class RecheckTest(EarlyGateBase):
         self.assertEqual([i["rule"] == review.RULE for i in self.items()], [False, True])
 
     def test_flagged_code_is_not_held(self):
-        flagged = {"report": [], "flagged": 1, "files": ["a.py"], "hashes": {"a.py": "h"}, "common": "/r", "at": 1}
+        flagged = {"report": [], "leftOut": {}, "flagged": 1, "files": ["a.py"], "hashes": {"a.py": "h"}, "common": "/r", "at": 1}
         ft = FakeTime()
         with mock.patch.object(review, "check_run", return_value=flagged):
             self.assertEqual(self.verdict(self.pre(self.event("pytest -q && touch x"), ft=ft))[0], "deny")

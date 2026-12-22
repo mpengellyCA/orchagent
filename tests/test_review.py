@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests.helpers import TempConfig
+from tests.test_cli import run_cli
 from tests.test_gate import FakeTime, no_judge
 from orchagent import cli, gate, launcher, mailbox, policy, queue, review, sessions
 
@@ -113,6 +114,30 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(self.ptu("make test"), "held")
         item_report = review.check(self.cfg, sessions.managed_entry(self.cfg, "s1"), str(self.repo))["report"]
         self.assertTrue(any("command not allowed" in r["why"] for r in item_report))
+
+    def test_what_is_cut_is_recorded(self):
+        long = "import os; os.system('" + "x" * 2500 + "')"
+        middle = "import os; os.system('" + "y" * 500 + "')"
+        flagged = "import subprocess; subprocess.run('id')"
+        self.write("tests/test_a.py", "\n".join([long, middle] + [flagged] * 6) + "\n")
+        self.write("tests/test_b.py", "import os; os.system('id')\n")
+        self.assertEqual(self.ptu("pytest"), "held")
+        item = queue.list(self.cfg)[0]
+        shown = [r for r in item["review"] if r["file"] == "tests/test_a.py"]
+        self.assertEqual((shown[0]["text"], shown[0]["length"]), (long[:2000], len(long)))
+        self.assertEqual(shown[1]["text"], middle)
+        self.assertNotIn("length", shown[1])
+        self.assertEqual(item["reviewLeftOut"], {"tests/test_a.py": 3})
+        self.assertIn("9 flagged line(s)", item["reviewSummary"])
+
+    def test_the_other_readers_keep_their_length(self):
+        self.write("tests/test_a.py", "import os; os.system('" + "x" * 500 + "')\n")
+        self.assertEqual(self.ptu("pytest"), "held")
+        _, out, _ = run_cli("pending")
+        self.assertIn("xxx", out)
+        self.assertLess(max(map(len, out.splitlines())), 200)
+        web = Path(review.__file__).resolve().parents[2] / "server" / "web" / "app.js"
+        self.assertIn("esc(r.text.slice(0, 160))", web.read_text())
 
     def test_html_comment_forms(self):
         for body in ["<!--> <script>require('child_process')</script>\n", "<!---> fetch('https://x.example')\n"]:
