@@ -61,7 +61,7 @@ pattern = '''{git}(push|send-pack|subtree\s+push)\b'''
 name = "floor:deploy"
 category = "floor"
 tool = "Bash"
-pattern = '''^(kubectl|helm)\b|\b(?:terraform|tofu)\s+(?:-chdir=\S+\s+)?apply\b|\bfly(?:ctl)?\s+deploy\b|^gcloud\s+(?:(?:alpha|beta)\s+)?(?:run|app|functions)\s+(?:jobs\s+)?deploy\b|^gem\s+push\b|\bwrangler\s+(deploy|publish)\b|^rsync\b.*\s\S+:\S*|^scp\b.*\s\S+:\S*|^ssh\s|^(npm|pnpm|yarn|bun|cargo|gem|uv|poetry|flit|hatch)\s+(?:(?:--(?:filter|dir|prefix|cwd|workspace|registry)|-[FC]|workspace)\s+\S+\s+|-\S+\s+(?:(?!publish\b)[^\s-]\S*\s+)?|npm\s+)*+publish(?![\w:-])|^yarn\s+workspaces\s+foreach\b.*\spublish(?![\w:-])|^python[\d.]*\s+-m\s+twine\s+upload\b|^(?:docker|podman)\s+(?:(?:--(?:context|config|host|log-level|connection|url)|-[cHl])(?:\s+|=)\S+\s+|-\S+\s+)*+(?:(?:image|compose(?:\s+-\S+(?:\s+(?!push\b)[^\s-]\S*)?)*+)\s+)?push\b|^(?:docker|podman)\s+(?:(?:--(?:context|config|host|log-level|connection|url)|-[cHl])(?:\s+|=)\S+\s+|-\S+\s+)*+(?:buildx|build|(?:image|compose)\b.*\sbuild)\b.*\s--push\b|^(?:(?:npx|bunx|uvx|yarn(?:\s+(?:dlx|exec))?|pnpm(?:\s+(?:dlx|exec))?|npm\s+exec|(?:uv|poetry|pipx)\s+run)\s+(?:-\S+\s+)*)?(?:vercel\b(?!(?:\s+/\S*)*\s+(?:logs?|ls|list|inspect|env|pull|build|dev|help)\b).*\s--prod|firebase\b(?!(?:\s+/\S*)*\s+help\b|.*\s(?:--help|-h)(?:\s|$)).*\sdeploy|(?:netlify|ntl)\s+deploy\b.*\s(?:--prod|-p)|(?:lerna|changeset)\s+(?:-\S+\s+)*publish|twine\s+upload)\b|^gh\s+(?:(?:-R|--repo)[\s=]*\S+\s+)*(?:pr\s+(?:(?:-R|--repo)[\s=]*\S+\s+)*merge|workflow\s+run|release\s+(create|upload|delete|edit)|repo\s+(delete|create|edit|rename|archive|transfer))\b|^gh\s+api\b(?:(?!.*\s(?:-X|--method)[\s=]*GET\b)(?=.*\s(?:(?:-X|--method)[\s=]*(?:PUT|POST|PATCH|DELETE)\b|-[fF]|--(?:raw-)?field|--input)).*/(?:merges?(?![\w/-])|git/refs\b|contents/)|.*\b(?:mergePullRequest|enablePullRequestAutoMerge)\b)'''
+pattern = '''^(kubectl|helm)\b|\b(?:terraform|tofu)\s+(?:-chdir=\S+\s+)?apply\b|\bfly(?:ctl)?\s+deploy\b|^gcloud\s+(?:(?:alpha|beta)\s+)?(?:run|app|functions)\s+(?:jobs\s+)?deploy\b|^gem\s+push\b|\bwrangler\s+(deploy|publish)\b|^rsync\b.*\s\S+:\S*|^scp\b.*\s\S+:\S*|^ssh\s|^(npm|pnpm|yarn|bun|cargo|gem|uv|poetry|flit|hatch)\s+(?:(?:--(?:filter|dir|prefix|cwd|workspace|registry)|-[FC]|workspace)\s+\S+\s+|-\S+\s+(?:(?!publish\b)[^\s-]\S*\s+)?|npm\s+)*+publish(?![\w:-])|^yarn\s+workspaces\s+foreach\b.*\spublish(?![\w:-])|^python[\d.]*\s+-m\s+twine\s+upload\b|^(?:docker|podman)\s+(?:(?:--(?:context|config|host|log-level|connection|url)|-[cHl])(?:\s+|=)\S+\s+|-\S+\s+)*+(?:(?:image|compose(?:\s+-\S+(?:\s+(?!push\b)[^\s-]\S*)?)*+)\s+)?push\b|^(?:docker|podman)\s+(?:(?:--(?:context|config|host|log-level|connection|url)|-[cHl])(?:\s+|=)\S+\s+|-\S+\s+)*+(?:buildx|build|(?:image|compose)\b.*\sbuild)\b.*\s--push\b|^(?:(?:npx|bunx|uvx|yarn(?:\s+(?:dlx|exec))?|pnpm(?:\s+(?:dlx|exec))?|npm\s+exec|(?:uv|poetry|pipx)\s+run)\s+(?:-\S+\s+)*)?(?:vercel\b(?!(?:\s+/\S*)*\s+(?:logs?|ls|list|inspect|env|pull|build|dev|help)\b).*\s--prod|firebase\b(?!(?:\s+/\S*)*\s+help\b|.*\s(?:--help|-h)(?:\s|$)).*\sdeploy|(?:netlify|ntl)\s+deploy\b.*\s(?:--prod|-p)|(?:lerna|changeset)\s+(?:-\S+\s+)*publish|twine\s+upload)\b|^gh\s+(?:(?:-R|--repo)[\s=]*\S+\s+)*(?:pr\s+(?:(?:-R|--repo)[\s=]*\S+\s+)*merge|workflow\s+run|release\s+(create|upload|delete|edit)|repo\s+(delete|create|edit|rename|archive|transfer))\b|^gh\s+api\b(?:(?!(?!.*\s(?:-X|--method)[\s=]*(?:PUT|POST|PATCH|DELETE)\b).*\s(?:-X|--method)[\s=]*GET\b)(?=.*\s(?:(?:-X|--method)[\s=]*(?:PUT|POST|PATCH|DELETE)\b|-[fF]|--(?:raw-)?field|--input)).*/(?:merges?(?![\w/-])|git/refs\b|contents/)|.*\b(?:mergePullRequest|enablePullRequestAutoMerge)\b)'''
 
 [[rule]]
 name = "floor:sudo"
@@ -137,7 +137,8 @@ tool = "Bash"
 programs = true
 pattern = '''(?s)^(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua)\b.*(?:["']git["']\s*,\s*\[?\s*(?:["']-[^"']*["']\s*,\s*(?:(?!["'])[^,\]\n]{1,100},\s*|["'](?!push["'])[^"']*["']\s*,\s*)?)*+["']push["']|\b(?:system|run|call|check_\w+|Popen|getoutput|exec\w*|spawn\w*)\s*\(\s*f?["'`]git\s[^"'`\n]*\bpush\b)'''
 
-# orchAgent's own controls: a managed session must not decide its own requests or edit the queue/policy
+# orchAgent's own controls: a managed session must not decide its own requests or edit the queue/policy. These,
+# floor:runs-later and the deny rules can't be removed or replaced in your policy.toml, only added to
 [[rule]]
 name = "floor:orch-control"
 category = "floor"
@@ -230,6 +231,13 @@ name = "floor:orch-control"
 category = "floor"
 tool = "Edit|Write|MultiEdit|NotebookEdit"
 pattern = '''^({state_dir}|{policy_dir})(/|$)|^{config_path}$|^{above}/(?:CLAUDE(?:\.local)?\.md$|\.claude(?:/|$))|^{home}/\.local/bin/orch(?:agent)?$'''
+
+# a browser or HTTP tool on the dashboard. The pattern sees all of the call's input, as JSON
+[[rule]]
+name = "floor:orch-control"
+category = "floor"
+tool = "mcp__.*"
+pattern = '''(?is)(?:\blocalhost|\b127(?:\.\d+){1,3}|\b0\.0\.0\.0|\[::[\w:.]*\]):{port}\b|^(?=.*(?:\blocalhost\b|\b127\.|::1))(?=.*"port":\s*"?{port}\b)'''
 
 # ---- allow: routine work ----
 [[rule]]

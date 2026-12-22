@@ -5,6 +5,7 @@ Fast and stdlib-only: it runs in the PreToolUse hook of every managed session.
 import glob
 import hashlib
 import itertools
+import json
 import os
 import re
 import shlex
@@ -460,6 +461,8 @@ def _first_word(seg, notes=None):
         base = word.rsplit("/", 1)[1] or word
         if notes is not None and not _SYS_BIN.match(word) and base not in _REPO_RUNNERS:
             notes["held"] = True
+            if re.search(_RUNS, seg[m.end():].translate(_UNQUOTE)):
+                notes["ok"] = False  # `vendor/bin/sail bash -c 'git push'`
         word = base
     if word == "orchagent" and re.match(r"\s+" + _SESSION_VERB, seg[m.end():]):
         word = "orch"  # which it hands these to
@@ -734,8 +737,8 @@ class _TooMuch(Exception):
 _UNQUOTE = str.maketrans("", "", "'\"\\")
 _MOVES = re.compile(r"\b(cd|pushd|popd|switch|checkout|stash|rebase|branch|symbolic-ref)\b")  # may change the folder or the branch
 # what runs a command given as arguments or a string, at a place only its own option parsing tells
-_RUNNER = re.compile(r"(?:^|[\s/])(?:(?:ba|z|da|k)?sh|eval|flock|watch|xargs|sudo|doas|run0|timeout|env|setsid|nohup)\s"
-                     r"|^\s*(?:(?:\w+=\S*|then|do|else|if|while|until|!|time)\s+)*+\d*[<>]")  # or a redirection before it
+_RUNS = r"(?:^|[\s/])(?:(?:ba|z|da|k)?sh|eval|flock|watch|xargs|sudo|doas|run0|timeout|env|setsid|nohup)\s"
+_RUNNER = re.compile(_RUNS + r"|^\s*(?:(?:\w+=\S*|then|do|else|if|while|until|!|time)\s+)*+\d*[<>]")  # or a redirection before it
 
 
 def _readings(command):
@@ -1038,11 +1041,12 @@ def _load_rules_file(path, cfg, layer=False):
     return rules
 
 
-# Byte-for-byte copies of the templates `orch setup` 0.2.0–0.2.7 wrote as the user's policy.toml. An untouched
+# Byte-for-byte copies of earlier templates, as `orch setup` 0.2.0–0.2.7 wrote as the user's policy.toml. An untouched
 # copy holds no choices of the user's, so it's ignored and the current shipped rules apply.
 SHIPPED_COPIES = {
     "9b229bfceaeb9c618abd6d8f03267988cbc0e144aaf8642ba3faa355291b77ae",
     "96850f4be44c81790a0dd25465937a2c61391e826262dffaf4ee5995ec14e0d5",
+    "4b5b82b1b70cec815c066b2f7472d9d493e0d9ef357b00a7accf9d78530dc00e",  # the 0.2.8 template, copied by hand
 }
 
 
@@ -1083,22 +1087,21 @@ def rules_from(cfg, path, layer=False):
 
 
 def _layer(base, over):
-    """The shipped rules with the user's on top. A user rule replaces the shipped rules with its name and tool,
-    or is added; `disabled = true` removes the shipped rules with its name (and tool, if given)."""
-    out = list(base)
-    for r in over:
-        same = (lambda b, r=r: b["name"] == r["name"]
-                and (r["tool_src"] is None and r.get("disabled") or b["tool_src"] == r["tool_src"]))
-        if r.get("disabled"):
-            out = [b for b in out if not same(b)]
-            continue
-        idx = [i for i, b in enumerate(out) if same(b)]
-        if idx:
-            out[idx[0]] = r
-            out = [b for i, b in enumerate(out) if i not in idx[1:]]
-        else:
-            out.append(r)
-    return out
+    """The shipped rules with the user's on top. The user's rules replace the shipped ones with their name and tool,
+    or are added; `disabled = true` removes the shipped rules with its name (and tool, if given). The rules that hold a
+    session (_protected) stay in any case."""
+    gone = [r for r in over if not _protected(r)]
+    own = [r for r in over if not r.get("disabled")]
+    return [b for b in base if not any(_same_rule(b, r) for r in gone)] + own
+
+
+def _same_rule(b, r):
+    return b["name"] == r["name"] and (r["tool_src"] is None and r.get("disabled") or b["tool_src"] == r["tool_src"])
+
+
+def _protected(r):
+    """Rules without which a session could decide its own requests, or run something later that nobody sees."""
+    return r["name"] in ("floor:orch-control", "floor:runs-later") or r["name"].startswith("deny:")
 
 
 # the first line of the template that `orch setup` 0.2.0–0.2.7 copied whole into the user's policy.toml
@@ -1115,14 +1118,31 @@ def is_legacy_copy(path):
         return False
 
 
+def kept(cfg):
+    """The names of the shipped rules that the user's file would remove or replace, and that stay (_protected)."""
+    path, base = cfg.policy_dir / "policy.toml", [r for r in rules_from(cfg, TEMPLATE) or [] if _protected(r)]
+    if is_legacy_copy(path):
+        own = [(r["name"], r["pattern"], r["check"]) for r in rules_from(cfg, path) or []]
+        lost = [r for r in base if own and (r["name"], r["pattern"], r["check"]) not in own]
+    else:
+        lost = [b for b in base if any(_same_rule(b, r) for r in rules_from(cfg, path, layer=True) or [])]
+    return sorted({r["name"] for r in lost})
+
+
+def kept_text(cfg):
+    names = kept(cfg)
+    return names and (f"{cfg.policy_dir / 'policy.toml'} removes, replaces or lacks shipped rules that always stay on: "
+                      f"{', '.join(names)}. Your rules of these names only add to them.")
+
+
 def rules(cfg):
     """The shipped policy, layered with the user's <policy_dir>/policy.toml (or, for an edited full copy of an
-    old template, that file alone)."""
+    old template, that file and the shipped rules that always stay)."""
     path = cfg.policy_dir / "policy.toml"
     if is_legacy_copy(path):
         own = rules_from(cfg, path)
         if own:
-            return own
+            return [r for r in rules_from(cfg, TEMPLATE) or [] if _protected(r)] + own
     base = rules_from(cfg, TEMPLATE) or []
     over = rules_from(cfg, path, layer=True)
     return _layer(base, over) if over else base
@@ -2566,6 +2586,11 @@ def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
         items = [x for y in (segs, *readings) for x in placed(y)]
     else:
         items = [(s, cwd, branch) for s in _file_subjects(tool, tool_input, cwd)]
+        if tool.startswith("mcp__"):
+            whole = json.dumps(tool_input or {}, ensure_ascii=False)
+            v = _classify(rs, tool, whole, cwd, branch)  # an allow rule is for a path (_file_subjects), not for this
+            if v.category in ("floor", "deny"):
+                items.append((whole, cwd, branch))
         vs = {}
     allow_rules = set()
     # commands that write a file, which a later cat may feed to xargs

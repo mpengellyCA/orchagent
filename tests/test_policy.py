@@ -891,6 +891,18 @@ class PolicyTest(unittest.TestCase):
                           ("./x/git push", "floor:push"), ("f() ( git push )", "floor:push"), ("./x; trap 'git push' EXIT", "floor:push"), ("./x; bash <<< 'git push'", "floor:push"))
         self.assertEqual(self.bash("T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT").category, "judge")
 
+    def test_a_program_run_by_its_path_that_runs_another(self):
+        self.assert_rules(*((cmd, "floor:push") for cmd in (
+            "vendor/bin/sail bash -c 'git push'", "./bin/run bash -c 'git push'", "./x timeout 5 git push", "./x 'env' A=b git push")))
+        self.assertEqual(self.bash(
+            "vendor/bin/pint --dirty && git commit -m \"$(cat <<'EOF'\nfix: drop the .env fallback; git push works\nEOF\n)\"").category, "judge")
+
+    def test_a_get_in_a_text_hides_no_other_method(self):
+        for cmd in ("gh api -X PUT repos/o/r/pulls/3/merge -f commit_title='was -X GET before'",
+                    "gh api --method GET x -X PUT repos/o/r/git/refs/a"):
+            self.assert_rules((cmd, "floor:deploy"))
+        self.assertNotEqual(self.bash("gh api -X GET repos/o/r/pulls/3/merge").category, "floor")
+
     def test_more_natural_spellings(self):
         self.assert_rules(*((cmd, "floor:deploy") for cmd in (
             "yarn workspaces foreach -A npm publish", "yarn workspaces foreach --all --no-private npm publish --tolerate-republish",

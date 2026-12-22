@@ -559,9 +559,11 @@ def cmd_setup(a):
     if not a.no_command:
         from . import master_cli
         print(master_cli.install_command(cfg, old_state))
+    if policy.kept(cfg):
+        print(f"  note: {policy.kept_text(cfg)}")
     if policy.is_legacy_copy(pol):
-        print(f"  note: {pol} is an edited copy of an older template, so it is still the whole policy and new\n"
-              f"  shipped rules don't apply. To get them, keep only your changes in it (see\n"
+        print(f"  note: {pol} is an edited copy of an older template, so it is still the whole policy and other\n"
+              f"  new shipped rules don't apply. To get them, keep only your changes in it (see\n"
               f"  {PLUGIN_ROOT / 'templates' / 'policy.local.toml'}); the shipped rules then layer underneath.")
 
 

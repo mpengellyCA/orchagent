@@ -9,7 +9,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import cli, config, events, launcher, queue, service, sessions, store
+from . import cli, config, events, launcher, policy, queue, service, sessions, store
 
 PROMPT = "/orchagent:master"
 # what a managed session does with `orch`: these pass through from inside one too
@@ -93,6 +93,8 @@ def start(cfg, resume, force, extra):
         print(f"orchagent: can't find `{launcher._claude(cfg)}`. Install Claude Code, or set claude_bin in "
               f"{cfg.path}.", file=sys.stderr)
         return 2
+    if policy.kept(cfg):
+        print(f"orchagent: note: {policy.kept_text(cfg)}", file=sys.stderr)
     folder = Path(cfg.state_dir) / "master"
     try:
         # relative paths, before the folder changes under them
