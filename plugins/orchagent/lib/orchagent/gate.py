@@ -279,7 +279,7 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
         queue.mark_prompted(cfg, item["id"])
         return None
     if v.category == "auto" and item.get("status") != "escalated":
-        item = queue.escalate(cfg, item["id"], ASKED, by="auto")
+        item = queue.escalate(cfg, item["id"], ASKED)
 
     # 5. hold. If the human answers the dialog meanwhile, Claude Code kills this process (spike, spec §11):
     # the SIGTERM handler marks the item answered_locally; a SIGKILL is caught later by sweep_dead_gates.
@@ -641,7 +641,7 @@ def permission_denied(cfg, event):
         item = queue.create(cfg, "permission", sid, project, tool=tool, input=inp, cwd=cwd, branch=branch,
                             fingerprint=fp, category="auto", rule="auto:blocked")
         reason = store.cut(str(event.get("reason") or "no reason given"), 500)
-        queue.escalate(cfg, item["id"], f"auto mode blocked it: {reason}", by="auto")
+        queue.escalate(cfg, item["id"], f"auto mode blocked it: {reason}")
 
 
 def ran(cfg, event):

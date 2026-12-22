@@ -160,7 +160,7 @@ delegations) and quote it. If the answer takes investigation, tell the session t
    `orch decide <id> allow|deny --by user "<their words>"` or `orch answer <id> --by user "<their words>"`.
    The request screen and the dashboard record it themselves.
 
-A floor item still open after 60 s, and a `blocked` report, reach the user without you: settle what you can at once.
+A floor or auto-mode item still open after 60 s, and a `blocked` report, reach the user without you: settle what you can at once.
 If the user is offline, the item waits; the child keeps working on other things.
 
 ## Permission modes

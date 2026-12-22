@@ -18,7 +18,7 @@ from . import cli, kitty, queue, sessions, store, tmux_sessions, tmuxctl
 from .request_screen import shortened
 
 log = logging.getLogger(__name__)
-FLOOR_SECONDS = 60         # how long the master has to settle a floor item (a delegation, or a deny)
+FLOOR_SECONDS = 60         # how long the master has to settle a floor or auto item (a delegation, or a deny)
 ATTACH_SECONDS = 15        # how long a new tab may take to attach
 LEFT_SECONDS = 60          # how long after the user looked away something they left open is brought once more
 RETRY_SECONDS = (30, 120, 600, 1800)  # when neither a tab nor a notification worked; the last one repeats
@@ -84,11 +84,11 @@ def _since(item, offline, now):
     created, escalation = store.parse_ts(item.get("createdAt")) or 0, item.get("escalation") or {}
     if item.get("status") == "escalated" and escalation.get("by") != "gate":
         return store.parse_ts(escalation.get("at")) or created
-    if item.get("category") == "floor" and now >= created + FLOOR_SECONDS:
+    if item.get("category") in queue.USER_ONLY and now >= created + FLOOR_SECONDS:
         return created + FLOOR_SECONDS if offline is None else min(created + FLOOR_SECONDS, max(created, offline))
     if offline is None:
         return None
-    if item.get("category") != "floor" and item.get("gatePid") and queue.pid_alive(item["gatePid"]):
+    if item.get("category") not in queue.USER_ONLY and item.get("gatePid") and queue.pid_alive(item["gatePid"]):
         return None  # a gate that waits while the master is offline is asking the judge
     return max(created, offline)
 

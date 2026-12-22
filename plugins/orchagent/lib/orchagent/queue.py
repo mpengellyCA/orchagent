@@ -200,9 +200,8 @@ def decide(cfg, item_id, behavior, scope, by, reason, shown=None) -> dict:
 
 
 def escalate(cfg, item_id, why, by="gate") -> dict:
-    """Pass an item on to the user. `by`: "master" decided that; the "gate" does it with every floor item, which the
-    master may still settle; "auto" with what auto mode stopped, which is the user's at once. A settled
-    item stays as it is; ValueError tells the master so."""
+    """Pass an item on to the user. `by`: "master" decided that; the "gate" does it with every floor and auto
+    item, which the master may still settle. A settled item stays as it is; ValueError tells the master so."""
     def apply(item):
         if item.get("status") not in (*OPEN, "blocked_auto"):
             if by == "master":

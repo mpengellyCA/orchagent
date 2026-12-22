@@ -114,7 +114,7 @@ class BlockedTest(AutoBase):
         self.block({**self.event(), "tool_input": {"command": JUDGE, "description": "third"}})
         item, = self.items()
         self.assertEqual((item["category"], item["status"], item["tool"]), ("auto", "escalated", "Bash"))
-        self.assertEqual(item["escalation"]["by"], "auto")
+        self.assertEqual(item["escalation"]["by"], "gate")
         self.assertIn(REASON, item["escalation"]["why"])
         self.assertEqual(item["cwd"], str(self.repo))
 
@@ -438,12 +438,15 @@ class OldQueueTest(AutoBase):
 
 
 class AttentionTest(test_attention.Base):
-    def test_the_user_is_told_once(self):
+    def test_the_user_is_told_once_after_the_masters_minute(self):
         event = {"session_id": "sid-k1", "cwd": str(self.t.root), "tool_name": "Bash", "tool_input": {"command": "x"},
                  "permission_mode": "auto", "tool_use_id": "c1", "reason": REASON}
         for _ in range(2):
             gate.permission_denied(self.cfg, event)
             self.step()
+        self.assertEqual((self.due(50), self.sent), ([], []))  # the master may deny it, with advice
+        self.assertEqual(self.due(61), ["p1"])
+        self.step(61)
         self.step(300)
         self.assertEqual((self.tabs, len(self.sent)), (["k1"], 1))
         self.assertIn("p1", self.saved()["announced"])
@@ -453,8 +456,8 @@ class AttentionTest(test_attention.Base):
     def test_a_question_at_the_dialog_too(self):
         item = queue.create(self.cfg, "permission", "sid-k1", "demo-app", tool="Bash", input={}, category="auto",
                             rule="auto:asked", gatePid=os.getpid())  # its gate waits meanwhile
-        queue.escalate(self.cfg, item["id"], "asked", by="auto")
-        self.assertEqual(self.due(), [item["id"]])
+        queue.escalate(self.cfg, item["id"], "asked")
+        self.assertEqual(self.due(61), [item["id"]])
 
 
 class MasterLinesTest(AutoBase):
