@@ -4,9 +4,10 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import TempConfig
-from orchagent import mailbox, queue, sessions
+from orchagent import mailbox, queue, sessions, store
 
 HOOK = Path(__file__).resolve().parent.parent / "plugins" / "orchagent" / "scripts" / "hook.py"
 
@@ -171,6 +172,67 @@ class HookTest(unittest.TestCase):
     def test_session_end(self):
         self.hook("SessionEnd", {"reason": "exit"})
         self.assertEqual(sessions.live_get(self.cfg, "s1")["state"], "ended")
+
+
+class MasterReminderTest(unittest.TestCase):
+    """The master is reminded, with each prompt of the user's, that sessions do the work."""
+    setUp, tearDown, hook, manage = HookTest.setUp, HookTest.tearDown, HookTest.hook, HookTest.manage
+
+    def prompt(self, text="add a dark mode", **kw):
+        return self.hook("UserPromptSubmit", {"prompt": text}, **kw)
+
+    def master(self, **fields):
+        store.write(self.cfg.state_dir / "master.json", {"title": "m", "sessionId": "s1", **fields})
+
+    def test_master_is_reminded(self):
+        self.master()
+        text = json.loads(self.prompt())["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("new one", text)
+        self.assertIn("only when the user asks you to do it yourself", text)
+        self.assertLessEqual(len(text.split()), 60)
+        self.assertNotIn("\n", text)
+        self.assertEqual(sessions.live_get(self.cfg, "s1")["state"], "busy")
+
+    def test_also_outside_the_workspace(self):
+        self.master()
+        out = self.hook("UserPromptSubmit", {"prompt": "hi", "cwd": "/"})
+        self.assertIn("additionalContext", out)
+
+    def test_not_on_automatic_prompts(self):
+        self.master()
+        for text in ("APPROVAL p42 demo-app Bash: ls (judge)", "WATCH_ERROR x", "[orchAgent] You have a message.",
+                     "<task-notification>\nDONE x\n</task-notification>", "Another Claude session sent a message"):
+            with self.subTest(text):
+                self.assertEqual(self.prompt(text), "")
+        self.assertEqual(self.prompt(env={"ORCH_HEADLESS": "1"}), "")
+
+    def test_not_for_other_or_managed_sessions(self):
+        self.master(sessionId="another")
+        self.assertEqual(self.prompt(), "")
+        self.master()
+        self.manage()
+        self.assertEqual(self.prompt(), "")
+
+    def test_damaged_master_file(self):
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        for text in ("{", "[]"):
+            (self.cfg.state_dir / "master.json").write_text(text)
+            self.assertEqual(self.prompt(), "")
+            self.assertEqual(sessions.live_get(self.cfg, "s1")["state"], "busy")
+
+
+class IsMasterTest(unittest.TestCase):
+    def test_the_same_process_after_clear(self):
+        with TempConfig() as t:
+            me = {"sessionId": "old", "claudePid": os.getpid(), "claudeStarted": sessions.process_started(os.getpid())}
+            sessions.master_heartbeat(t.cfg, me)
+            for pid, expected in ((os.getpid(), True), (os.getppid(), False), (None, False)):
+                with mock.patch.object(sessions, "claude_ancestor_pid", return_value=pid):
+                    self.assertEqual(sessions.is_master(t.cfg, "new"), expected)
+            self.assertTrue(sessions.is_master(t.cfg, "old"))
+            sessions.master_heartbeat(t.cfg, {**me, "claudeStarted": 1})  # the pid was used again
+            with mock.patch.object(sessions, "claude_ancestor_pid", return_value=os.getpid()):
+                self.assertFalse(sessions.is_master(t.cfg, "new"))
 
 
 if __name__ == "__main__":

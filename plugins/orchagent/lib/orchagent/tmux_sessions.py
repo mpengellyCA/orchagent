@@ -22,6 +22,7 @@ STOP_SECONDS = 10       # how long Claude may take to shut down
 INTERRUPT_SECONDS = 5   # how long Escape may take to bring the prompt back
 LOCK_SECONDS = 10
 CLOSE_SECONDS = 7200
+STUCK_SECONDS = 300     # how long mail may wait for an idle session whose prompt isn't free
 MAX_ARG = 128 * 1024    # Linux's limit for one argument, with its closing NUL
 
 
@@ -114,6 +115,7 @@ def _reopen(cfg, e, with_line):
         # every flush
         x["status"], x["rcUrl"], x["openedAt"] = "active", None, time.time()
         x.pop("waitingShown", None)
+        x.pop("needsShown", None)
         if with_line:
             x["wokenAt"] = time.time()
         if cwd != x.get("cwd"):
@@ -207,12 +209,16 @@ def _type_or_hold(cfg, e, interrupt, answered):
     on_screen = tmuxctl.busy_on_screen(name)
     if interrupt and (state in BUSY or on_screen):
         return _interrupt(cfg, e, live)
-    seen = store.parse_ts(live.get("updatedAt"))
-    if on_screen or (state in BUSY and (not seen or time.time() - seen <= QUIET_SECONDS)):
+    if on_screen or _in_turn(live, time.time()):
         return "queued; delivered when its current turn ends"
     if tmuxctl.attached(name) and not (interrupt or answered):
         return "someone is attached; it goes out with their next prompt, or when they detach"
     return "" if _type(cfg, e) else "its prompt isn't empty, or a dialog is open"
+
+
+def _in_turn(live, now):
+    seen = store.parse_ts(live.get("updatedAt"))
+    return live.get("state") in BUSY and (not seen or now - seen <= QUIET_SECONDS)
 
 
 def _type(cfg, e):
@@ -251,11 +257,37 @@ def waiting_text(count) -> str:
 
 
 def _show_waiting(cfg, e):
-    """Show the number of waiting messages in the status bar, only when it changed: others write there too."""
+    """Show the number of waiting messages in the status bar, only when it changed, and not over what the session
+    needs from the user (show_need)."""
+    e = launcher.find(cfg, e["key"]) or e  # typing took a second or more
     count = len(mailbox.pending(cfg, e["sessionId"]))
     if count != (e.get("waitingShown") or 0):
-        tmuxctl.set_status(e["tmux"], waiting_text(count))
+        if not e.get("needsShown"):
+            tmuxctl.set_status(e["tmux"], waiting_text(count))
         _update(cfg, e["key"], None, lambda x: x.update(waitingShown=count))
+
+
+def show_need(cfg, e, text) -> None:
+    """Show in the status bar what the session needs from the user; "" brings the waiting mail back."""
+    if text == (e.get("needsShown") or ""):
+        return
+    count = len(mailbox.pending(cfg, e["sessionId"]))
+    tmuxctl.set_status(e["tmux"], text or waiting_text(count))
+    _update(cfg, e["key"], None, lambda x: x.update(needsShown=text, waitingShown=count))
+
+
+def stuck_mail(cfg, e, now: float) -> tuple[int, float]:
+    """(how many messages wait, since when) if the oldest has waited five minutes for a detached session that is idle
+    but can't be typed into: a dialog is open, or a draft is in its prompt. Else (0, 0)."""
+    mail = [m for i in sessions.lineage(e) for m in mailbox.pending(cfg, i)]
+    oldest = min((store.parse_ts(m.get("ts")) or now for m in mail), default=now)
+    name = e["tmux"]
+    # a line typed a moment ago is about to start a turn that reads the mail
+    if now - oldest < STUCK_SECONDS or now - (e.get("wokenAt") or 0) < QUIET_SECONDS or \
+            _in_turn(sessions.live_get(cfg, e["sessionId"]), now) or not tmuxctl.exists(name) or \
+            tmuxctl.attached(name) or tmuxctl.busy_on_screen(name) or tmuxctl.ready_for_input(name):
+        return 0, 0
+    return len(mail), oldest
 
 
 # ---------------------------------------------------------------- the watcher's calls

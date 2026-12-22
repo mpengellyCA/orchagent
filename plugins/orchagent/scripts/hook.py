@@ -98,6 +98,21 @@ def is_orch_prompt(prompt):
     return bool(m) and m.group(1) not in HUMAN_TAGS
 
 
+REMINDER = ("[orchAgent] You are the orchAgent master. By default, hand the work in this message to a session: a new "
+            "one, unless it depends on a session's unfinished work. Do it yourself only when the user asks you to do it "
+            "yourself.")
+EVENT_LINE = re.compile(r"(APPROVAL|ASK|ANSWERED_IN_SESSION|BLOCKED|BLOCKED_AUTO|DONE|REPORT|NEEDS_INPUT|IDLE|STALLED|"
+                        r"CHECKIN|INBOX|DELIVER|DIGEST|WATCHING|WATCH_BUSY|WATCH_ERROR) ")
+
+
+def remind_master(cfg, sessions, sid, prompt):
+    """With each prompt the user types to the master: what it read at startup fades in a long session."""
+    if is_orch_prompt(prompt) or EVENT_LINE.match(prompt.lstrip()) or not sessions.is_master(cfg, sid) or \
+            sessions.headless_claude_ancestor():
+        return
+    out({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": REMINDER}})
+
+
 def _answers_text(resp):
     if isinstance(resp, dict):
         ans = resp.get("answers")
@@ -135,6 +150,8 @@ def main():
         managed = sessions.follow_switch(cfg, managed, sid)
     _state["managed"] = bool(managed)
     _state["background"] = bool(managed) and sessions.unattended(managed)
+    if event == "UserPromptSubmit" and not managed:
+        remind_master(cfg, sessions, sid, data.get("prompt") or "")  # the master may run outside the workspace
     if not managed and not cfg.in_workspace(cwd):
         return
     pid = sessions.claude_ancestor_pid() if event in ("SessionStart", "UserPromptSubmit") else None

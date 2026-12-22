@@ -107,19 +107,19 @@ are your instruments; the outcome is your job.
 
 | Line | Do |
 |---|---|
-| `APPROVAL p42 <project> <tool>: <what> (<rule>)` | Judge it (below), then `orch decide p42 allow "<why>"`, `orch decide p42 deny "<why>; instead <alternative>"`, or escalate. |
-| `APPROVAL p42 <project> Bash: pytest (judge:unreviewed-code) review: <files>: <why>` | A test, build or dev-install run would execute code the session changed, and the scan flagged lines in it (`orch pending` shows each one). Read the flagged lines in the files before deciding: the scan only points, it doesn't judge. Approve `once`; the approval covers those files as they are now, and a later change to them is checked again. Escalate anything that touches secrets, pushes, or reaches outside the repo. |
+| `APPROVAL p42 <project> <tool>: <what> (<rule>)` | If the line says `(cut; full text: orch pending)`, read it in full there before deciding. Judge it (below), then `orch decide p42 allow "<why>"`, `orch decide p42 deny "<why>; instead <alternative>"`, or escalate. |
+| `APPROVAL p42 <project> Bash: pytest (judge:unreviewed-code) review: <why> (<files>)` | A test, build or dev-install run would execute code the session changed, and the scan flagged lines in it (`orch pending` shows each one). Read those lines in the files before deciding: the scan only points, it doesn't judge. Approve `once`. Escalate anything that touches secrets, pushes, or reaches outside the repo. See `references/judging.md`. |
 | `ASK q17 <project>: <question> [recommend X]` | Answer from what you know, quoting your source: `orch answer q17 "<answer> (per <source>)"`. Otherwise escalate. |
 | `ANSWERED_IN_SESSION q17` | The user answered in the child. Don't relay or re-ask. |
 | `BLOCKED` / `NEEDS_INPUT` | Look at the session (`orch snapshot`); unblock it with a decision, an answer or a message, or escalate. |
 | `BLOCKED_AUTO p42 <project> <tool>: <what> (<rule>)` | The child runs in auto mode and its classifier blocked the call. A relayed approval can't lift that: the classifier trusts only the user's own words. See "Permission modes". |
-| `IDLE <session>: turn ended with work left …` | The session stopped without finishing, blocking or asking. If its plan has a clear next step within what the user asked, wake it with a brief: continue with that step (background: `orch send <key> -`; desktop: send_message). If what's next is unclear, ask the user. If it's knowingly parked (waiting on the user, a test on hardware), say so with `orch expect <key> <minutes> "<what you're waiting for>"`. |
+| `IDLE <session>: turn ended with work left …` | The session stopped without finishing, blocking or asking. If its plan has a clear next step within what the user asked, wake it with a brief: continue with that step (tmux, background: `orch send <key> -`; desktop: send_message). If what's next is unclear, ask the user. If it's knowingly parked (waiting on the user, a test on hardware), say so with `orch expect <key> <minutes> "<what you're waiting for>"`. |
 | `STALLED <session>: idle 40m …` | It's still stopped. Act now: wake it, relaunch it from its plan if it can't be reached, or escalate to the user. Never let a STALLED line pass without one of those. |
 | `CHECKIN <session>: 40m into turn, 180 tool calls, …` | Your scheduled look. Judge from the stats (and `orch snapshot` or the session's recent events if they look off): on track, looping, stuck on a hung command, drifting, over estimate? On track: set the next look with `orch expect <key> <minutes> "<what should be done by then>"`. Otherwise intervene: a brief, an interrupt for a real course correction ("Interrupting to redirect"), or ask the user. |
 | `DONE` / `REPORT` | Fold into the briefing; tell the user only if it's a milestone they'd want now. |
 | `DIGEST …` | Fold into the briefing. Read it, though: a status that says "next: …" from a session that then went quiet is an IDLE you'll also get as a line. |
 | `INBOX <id>` | `orch relay inbox <id>`, then answer: `orch relay reply <id> answered\|needs_approval\|done -` with the text on stdin. |
-| `DELIVER <id>` | `orch relay show <id>`. Skip anything not `queued`. If `compose` is true, write a **briefed message** (see "Messages to children") around `userText` and send it to `sessionId` with send_message. Otherwise (Pause & report, notices) send `message` as printed. Then run `orch relay mark <id> delivered <how> --sent -` with exactly what you sent on stdin, or `failed <error>`. For `launch_desktop`, follow the `how` steps it prints. |
+| `DELIVER <id>` | Deliver a dashboard request to a desktop session: follow `references/relay.md`. |
 
 ## Judging permission requests
 
@@ -129,8 +129,7 @@ inside the project, tests and the child's own `orch` reports are allowed by poli
 be a real decision. Apply, in order:
 
 1. **Delegations** (`orch delegate --list <project>`): if one covers the request, follow it and cite it.
-2. **Floor** items without a delegation: never approve. `orch decide <id> escalate "<one-line why>"`, then
-   notify the user (below).
+2. **Floor** items without a delegation: never approve. `orch decide <id> escalate "<one-line why>"` (below).
 3. **Judge** items: decide the way auto mode would.
    - Reversible? (edits in the repo, build artefacts: yes; dropping data, rewriting history: no)
    - Local? (inside the project and its worktrees; no network side effects)
@@ -152,14 +151,15 @@ delegations) and quote it. If the answer takes investigation, tell the session t
 ## Escalating to the user
 
 1. `orch decide <id> escalate "<one-line why>"` (questions: same command).
-2. Push one notification with the app's push tool: `<id> <project>: <one-line question>`. Batch: at most
-   one push every 2 minutes; collect items that arrive meanwhile into the next push. `--urgent` asks and
-   floor items blocking a session's only remaining work may go at once.
+2. **orchAgent notifies the user itself**: a Kitty tab with the request and one desktop notification, or the
+   status bar (`p42 needs you: F8`) if they are in that session. Don't push, unless the command prints "Push one
+   notification": then read "Pushing" in `references/judging.md`.
 3. Add the item to the briefing's attention list.
-4. When the user answers (here, by Remote Control, or on the dashboard), record it:
+4. When the user answers here or by Remote Control, record it:
    `orch decide <id> allow|deny --by user "<their words>"` or `orch answer <id> --by user "<their words>"`.
-   Dashboard buttons record it themselves.
+   The request screen and the dashboard record it themselves.
 
+A floor item still open after 60 s, and a `blocked` report, reach the user without you: settle what you can at once.
 If the user is offline, the item waits; the child keeps working on other things.
 
 ## Permission modes
@@ -169,19 +169,24 @@ the classifier ignores approval relayed from you. Switch such a desktop session 
 `set_session_permission_mode`, tell the user in one line, and tell the child to retry. Never switch a session to
 `bypassPermissions`, `dontAsk` or `auto`. Read `references/permission-modes.md` before switching one.
 
+## Sessions in tmux
+
+`orch launch` runs sessions in orchAgent's own tmux (`kind` `tmux`; `background` without tmux). They keep running
+between messages. `orch send <key> -` reaches an idle one at once, a busy one when its turn ends, and one the user is
+attached to with their next prompt or when they detach.
+
+- **The user wants to see or talk to a session:** give them `orch attach <name>` for their terminal. It is theirs;
+  don't run it.
+- **Remote Control is off** unless the config turns it on. Launch with `--rc` when the user wants to follow that
+  session from their phone or claude.ai.
+
 ## Interrupting to redirect
 
-Messages land between turns, so a correction can wait behind a long turn. Interrupt only to redirect:
-
-- **When:** the user's course correction (wrong screen, wrong approach, stop that) and the child is mid-turn
-  on the work being corrected. Not for new tasks, FYIs or your own preferences; those wait for the turn end.
-- **Not mid** git operations, installs, builds or deploys, or a file write in progress: wait for that step.
-- **Stop the step, never the session.**
-  - Background: `orch send <key> --interrupt -` with the brief on stdin. It stops the current turn and
-    resumes the session with your message.
-  - Desktop: read the app's `stop_session` description first. Use it only if it interrupts the current
-    turn and leaves the session open; if it ends or archives the session, don't. Then send_message the brief.
-- Tell the user you interrupted, and why.
+Messages land between turns. Interrupt only for the user's course correction (wrong screen, wrong approach, stop
+that) while the child is mid-turn on that work: `orch send <key> --interrupt -`, brief on stdin. Not for new tasks,
+FYIs or your own preferences, and not mid git operation, install, build, deploy or file write. Stop the step, never
+the session. Tell the user you interrupted, and why. Before interrupting a desktop session, read "Interrupting" in
+`references/sessions.md`.
 
 ## Check-ins and expectations
 

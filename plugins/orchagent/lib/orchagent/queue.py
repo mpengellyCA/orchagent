@@ -185,14 +185,16 @@ def decide(cfg, item_id, behavior, scope, by, reason, shown=None) -> dict:
     return item
 
 
-def escalate(cfg, item_id, why) -> dict:
+def escalate(cfg, item_id, why, by="gate") -> dict:
+    """Pass an item on to the user. `by`: "master" decided that; the "gate" does it with every floor item, which the
+    master may still settle."""
     def apply(item):
         if item.get("status") in OPEN:
             item["status"] = "escalated"
-        item["escalation"] = {"why": why, "at": store.now()}
+        item["escalation"] = {"why": why, "by": by, "at": store.now()}
 
     item = _update(cfg, item_id, apply)
-    _log(cfg, "escalated", id=item_id, why=why, sessionId=item.get("sessionId"))
+    _log(cfg, "escalated", id=item_id, why=why, by=by, sessionId=item.get("sessionId"))
     return item
 
 

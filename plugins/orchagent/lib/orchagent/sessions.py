@@ -445,8 +445,27 @@ def active_entries(cfg):
     return [e for e in store.read(_registry_path(cfg), []) if e.get("status") == "active"]
 
 
-def master_heartbeat(cfg):
+def master_session() -> dict:
+    """The Claude session that runs this process (`orch watch`), as master_heartbeat records it."""
+    sid, pid = session_id_from_process()
+    return {"sessionId": sid, "claudePid": pid, "claudeStarted": process_started(pid) if pid else None}
+
+
+def is_master(cfg, session_id) -> bool:
+    """For a hook: is its session the recorded master? /clear gives the master a new id in the same process."""
+    d = store.read(cfg.state_dir / "master.json", {})
+    if not isinstance(d, dict):
+        return False
+    if d.get("sessionId") == session_id:
+        return True
+    pid = d.get("claudePid")
+    return bool(pid) and claude_ancestor_pid(max_depth=2) == pid and is_running(pid, d.get("claudeStarted"))
+
+
+def master_heartbeat(cfg, session=None):
+    """`session`: master_session(). Written each time, as the master may write its title over the file."""
     with store.locked(cfg.state_dir / "master.json", {}) as d:
+        d.update(session or {})
         d["heartbeat"] = store.now()
         d["heartbeatEpoch"] = time.time()
         d["pid"] = os.getpid()

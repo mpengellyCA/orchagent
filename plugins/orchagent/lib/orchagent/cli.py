@@ -163,8 +163,10 @@ def cmd_whoami(cfg, a):
 def cmd_decide(cfg, a):
     reason = " ".join(a.reason).strip()
     if a.action == "escalate":
-        item = queue.escalate(cfg, a.id, reason or "needs the user")
-        print(f"{a.id}: escalated. Push one notification to {cfg.user_name} with the id, project and question.")
+        queue.escalate(cfg, a.id, reason or "needs the user", by="master")
+        print(f"{a.id}: escalated. " + (
+            f"Push one notification to {cfg.user_name} with the id, project and question." if cfg.push else
+            f"orchAgent is notifying {cfg.user_name}: don't send a notification yourself."))
         return
     item = apply_decision(cfg, a.id, a.action, a.scope, a.by, reason)
     print(f"{a.id}: {a.action} ({a.scope}, by {a.by}); {item.get('project') or ''} child notified")

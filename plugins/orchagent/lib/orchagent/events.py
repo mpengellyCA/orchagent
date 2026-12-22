@@ -8,7 +8,8 @@ it works or when the master's `orch expect` falls due.
 
 Two processes:
 - the producer, `orch watchd` (systemd unit orchagent-watch.service), polls the state, sweeps dead gates and
-  appends lines to <state_dir>/events.stream. It runs whether or not a master is open.
+  appends lines to <state_dir>/events.stream. It runs whether or not a master is open. Beside that it delivers
+  waiting mail to tmux sessions and brings the user what needs them (attention.py).
 - the follower, `orch watch`, is what the master session runs (a plugin monitor in a terminal session, the Monitor
   tool in the desktop app, which expires every 30 min). It prints new stream lines from a saved cursor and writes
   the master heartbeat. `--resume` continues from the cursor, so re-arming neither loses nor repeats a line.
@@ -52,8 +53,9 @@ def _one(text, n=SUMMARY):
 
 
 def _said(text, n=SUMMARY):
-    """The same for a text it wrote to be read, where a line break is only a space."""
-    return _one(str(text or "").replace("\r\n", " ").replace("\n", " "), n)
+    """The same for a text it wrote to be read: a line break is only a space, and more letters stay readable."""
+    from .request_screen import shortened
+    return shortened(str(text or "").replace("\r\n", " ").replace("\n", " "), n, prose=True)
 
 
 def _name(text):
@@ -62,9 +64,10 @@ def _name(text):
 
 
 def _line(text):
-    """An event as exactly one line for every reader, whatever is in it: all but plain characters as codes."""
+    """An event as exactly one line for every reader, whatever is in it. Commands, names and paths were made plain
+    where they were put in; what else may stay are the letters and typography of prose."""
     from .request_screen import one_line
-    return "…".join(re.sub(r"[^ -~]+", lambda m: one_line(f".{m.group()}.")[1:-1], part) for part in text.split("…"))
+    return re.sub(r"[^ -~]+", lambda m: one_line(f".{m.group()}.", prose=True)[1:-1], text)
 
 
 def _lines(data):
@@ -120,7 +123,7 @@ class Watcher:
                     out.append(f"APPROVAL {iid} {_name(proj)} {_name(it.get('tool'))}: {what} "
                                f"({_name(it.get('rule'))}){cut}" + (f" review: {rv}" if rv else ""))
                 else:
-                    rec = f" [recommend {_name(it['recommend'])}]" if it.get("recommend") else ""
+                    rec = f" [recommend {_said(it['recommend'], 4000)}]" if it.get("recommend") else ""
                     urg = " URGENT" if it.get("urgent") else ""
                     out.append(f"ASK {iid} {_name(proj)}:{urg} {_said(it.get('question'), 140)}{rec}")
             elif st == "blocked_auto":
@@ -256,13 +259,13 @@ class Watcher:
             text = last.get("text") if last and last.get("from") not in MASTER_SENDERS else m.get("text")
             tag = "reply" if last else "new"
             projs = ",".join(m.get("projects") or ([m["project"]] if m.get("project") else [])) or "general"
-            self._emit(out, key, f"INBOX {m.get('id')} ({tag}, {projs}{', APPROVED' if m.get('approved') else ''}): "
-                                 f"{_said(text)}")
+            approved = ", APPROVED" if m.get("approved") else ""
+            self._emit(out, key, f"INBOX {_name(m.get('id'))} ({tag}, {_name(projs)}{approved}): {_said(text)}")
         for r in store.read(self.cfg.state_dir / "session-requests.json", []):
             if r.get("status") == "queued":
                 self._emit(out, ("deliver", r.get("id")),
-                           f"DELIVER {r.get('id')} -> {r.get('sessionId') or r.get('project')} "
-                           f"({r.get('kind')}: {_said(r.get('title'), 60)})")
+                           f"DELIVER {_name(r.get('id'))} -> {_name(r.get('sessionId') or r.get('project'))} "
+                           f"({_name(r.get('kind'))}: {_said(r.get('title'), 60)})")
 
     def _digest(self, out):
         if self.clock() - self.last_digest < DIGEST_SECONDS:
@@ -417,35 +420,42 @@ def watchd(cfg, interval=2.0):
     if lk is None:
         print("WATCHD_BUSY another orch watchd is already running for this state_dir", flush=True)
         return 0
-    from . import launcher
+    from . import attention, launcher
     p = Producer(cfg)
     links = launcher.RcLinks(cfg)
+    background = attention.Background(cfg)
     print(f"orch watchd: writing {cfg.state_dir / STREAM}", flush=True)
     while True:
         try:
             p.step()
         except Exception as e:  # keep producing
             print(f"watchd error: {e!r}", flush=True)
-        try:
-            links.step()
-        except Exception as e:
-            print(f"watchd error: {e!r}", flush=True)
+        for part in (links, background):  # both leave what is slow to a thread
+            try:
+                part.step()
+            except Exception as e:
+                print(f"watchd error: {e!r}", flush=True)
         time.sleep(interval)
 
 
 def watch(cfg, resume=False, interval=1.0):
     """`orch watch`: the master's follower. One per state_dir; it also writes the master heartbeat."""
     import os
-    from . import sessions
+    from . import kitty, sessions
     lk = _lock(cfg, ".watch.lock")
     if lk is None:
         print("WATCH_BUSY another orch watch is already running for this machine; not starting a second one",
               flush=True)
         return 0
+    try:
+        kitty.record_socket(cfg)
+    except OSError as e:
+        print(f"WATCH_ERROR no Kitty tabs: {e!r}", flush=True)
+    master = sessions.master_session()
     f = Follower(cfg, resume=resume)
     print(f"WATCHING orchAgent events (pid {os.getpid()}{', resumed' if resume else ''})", flush=True)
     while True:
-        sessions.master_heartbeat(cfg)
+        sessions.master_heartbeat(cfg, master)
         store.write(cfg.state_dir / "relay.json", {"heartbeat": store.now(), "pid": os.getpid()})
         try:
             for line in f.poll():

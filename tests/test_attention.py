@@ -1,0 +1,659 @@
+"""When the user is needed: a Kitty tab and one notification, or the status bar of a session they are attached to.
+Kitty, notify-send and tmux are fakes, and the time is given: nothing is opened, sent or waited for."""
+import json
+import os
+import stat
+import threading
+import time
+import unittest
+import warnings
+from unittest import mock
+
+from tests.helpers import TempConfig
+from tests.test_cli import run_cli
+from tests.test_tmux_sessions import FakeTime, FakeTmux
+from orchagent import attention, events, kitty, launcher, mailbox, queue, sessions, store, tmux_sessions
+
+SOCKET = "unix:@kitty-1"
+
+
+class Base(unittest.TestCase):
+    config = {}
+
+    def setUp(self):
+        t = TempConfig(**self.config)
+        self.t = t.__enter__()
+        self.addCleanup(t.__exit__)
+        self.cfg = self.t.cfg
+        self.tmux = FakeTmux()
+        self.tmux.clients = set()  # names of the attached sessions
+        self.tmux.attached = lambda name: name in self.tmux.clients
+        self.statuses = []
+        self.tmux.set_status = lambda name, text: self.statuses.append((name, text))
+        self.clock = FakeTime()
+        self.now = self.clock.now
+        self.tabs, self.sent = [], []
+        self.tab_works = True
+        for p in (mock.patch.object(tmux_sessions, "tmuxctl", self.tmux),
+                  mock.patch.object(attention, "tmuxctl", self.tmux),
+                  mock.patch.object(launcher, "tmuxctl", self.tmux),
+                  mock.patch.object(tmux_sessions, "time", self.clock),
+                  mock.patch.object(attention.kitty, "open_tab", side_effect=self.open_tab),
+                  mock.patch.object(attention, "notify", side_effect=lambda *a: self.sent.append(a))):
+            p.start()
+            self.addCleanup(p.stop)
+        self.add("k1")
+        self.master(True)
+
+    def open_tab(self, cfg, entry):
+        self.tabs.append(entry["key"])
+        return self.tab_works
+
+    def add(self, key, project="demo-app", kind="tmux", **fields):
+        e = {"key": key, "sessionId": f"sid-{key}", "name": f"job {key}", "project": project, "kind": kind,
+             "status": "active", "createdAt": store.now(), **fields}
+        if kind == "tmux":
+            e["tmux"] = f"orch-{key}"
+        with sessions.registry(self.cfg) as reg:
+            reg.append(e)
+
+    def change(self, key="k1", **fields):
+        with sessions.registry(self.cfg) as reg:
+            next(x for x in reg if x["key"] == key).update(fields)
+
+    def master(self, alive):
+        if alive:
+            sessions.master_heartbeat(self.cfg)
+            with store.locked(self.cfg.state_dir / "master.json", {}) as d:
+                d["heartbeatEpoch"] = self.now + 1e6  # alive for the whole test
+        else:
+            (self.cfg.state_dir / "master.json").unlink(missing_ok=True)
+
+    def item(self, key="k1", category="judge", command="make deploy", **fields):
+        rule = "floor:push" if category == "floor" else "judge"
+        it = queue.create(self.cfg, "permission", f"sid-{key}", "demo-app", tool="Bash", input={"command": command},
+                          category=category, rule=rule, **fields)
+        if category == "floor":
+            queue.escalate(self.cfg, it["id"], "floor: floor:push")
+        return it["id"]
+
+    def ask(self, text, key="k1"):
+        return queue.create(self.cfg, "question", f"sid-{key}", "demo-app", question=text)["id"]
+
+    def escalate(self, item_id):
+        code, out, err = run_cli("decide", item_id, "escalate", "targets main", sid=None)
+        self.assertEqual(code, 0, err)
+        return out
+
+    def report(self, kind, text, key="k1"):
+        with store.locked(self.cfg.state_dir / "live" / f"sid-{key}.json", {}) as d:
+            d.setdefault("reports", []).append({"ts": store.now(), "kind": kind, "text": text})
+
+    def step(self, after=0):
+        attention.step(self.cfg, self.now + after)
+
+    def due(self, after=0):
+        return [key for key, _, _ in attention.due(self.cfg, self.now + after)]
+
+    def saved(self):
+        return json.loads((self.cfg.state_dir / "attention.json").read_text())
+
+
+class DueTest(Base):
+    def test_master_escalation_is_due(self):
+        for item in (self.item(), self.ask("Which DB?"), self.item(category="floor", command="git push")):
+            self.assertNotIn(item, self.due())
+            self.escalate(item)
+            self.assertEqual(queue.get(self.cfg, item)["escalation"]["by"], "master")
+            self.assertIn(item, self.due())
+
+    def test_floor_waits_60s(self):
+        p = self.item(category="floor")
+        self.assertEqual(queue.get(self.cfg, p)["escalation"]["by"], "gate")
+        created = store.parse_ts(queue.get(self.cfg, p)["createdAt"]) - self.now
+        self.assertEqual(self.due(created + 59), [])
+        self.assertEqual(self.due(created + 60), [p])
+        self.master(False)
+        self.assertEqual(self.due(created), [p])
+
+    def test_floor_decided_in_time_is_silent(self):
+        p = self.item(category="floor")
+        self.step(30)
+        queue.decide(self.cfg, p, "deny", "once", "master", "use a branch")
+        self.step(61)
+        self.assertEqual((self.tabs, self.sent, self.statuses), ([], [], []))
+
+    def test_judge_item_with_master_alive_is_silent(self):
+        self.item()
+        self.ask("Which DB?")
+        self.step(3000)
+        self.assertEqual((self.tabs, self.sent, self.statuses), ([], [], []))
+
+    def test_judge_item_with_master_offline_is_due(self):
+        p, q = self.item(), self.ask("Which DB?")
+        self.master(False)
+        self.assertEqual(self.due(), [p, q])
+
+    def test_not_while_the_offline_judge_is_deciding(self):
+        self.master(False)
+        p = self.item(gatePid=os.getpid(), gateEarly=True)
+        self.assertEqual(self.due(), [])
+        queue._update(self.cfg, p, lambda it: it.pop("gatePid"))
+        self.assertEqual(self.due(), [p])
+
+    def test_blocked_report_is_due(self):
+        self.report("blocked", "need the API key")
+        (key, entry, text), = attention.due(self.cfg, self.now)
+        self.assertEqual((entry["key"], text), ("k1", "blocked: need the API key"))
+        self.step()
+        self.step(2)
+        self.assertEqual((self.tabs, len(self.sent)), (["k1"], 1))
+        self.report("blocked", "need the other key")
+        self.step(100)
+        self.assertEqual((self.tabs, len(self.sent)), (["k1", "k1"], 2))
+
+    def test_no_longer_blocked(self):
+        self.report("blocked", "need a key")
+        self.report("status", "going on without it")
+        self.assertEqual(self.due(), [])
+        self.report("blocked", "need a key")
+        sessions.live_update(self.cfg, "sid-k1", turnStartedAt=store.now())  # it got a message
+        self.assertEqual(self.due(), [])
+
+    def test_sessions_no_longer_managed(self):
+        self.master(False)
+        p = self.item()
+        self.report("blocked", "x")
+        self.change(status="retired")
+        self.assertEqual(self.due(), [])
+        self.escalate(p)  # the master wants an answer all the same
+        self.step()
+        self.assertEqual((self.tabs, len(self.sent)), ([], 1))
+
+    def test_item_of_an_unknown_session(self):
+        self.escalate(self.item("gone"))
+        self.step()
+        self.assertEqual((self.tabs, len(self.sent)), ([], 1))
+
+    def test_item_under_an_earlier_id(self):
+        p = self.item()
+        self.change(sessionId="sid-new", previousIds=["sid-k1"])
+        self.escalate(p)
+        self.step()
+        self.assertEqual(self.tabs, ["k1"])
+
+
+class MailTest(Base):
+    def setUp(self):
+        super().setUp()
+        mailbox.post(self.cfg, "sid-k1", "hello")
+        sessions.live_update(self.cfg, "sid-k1", state="idle")
+        self.tmux.ready = False
+
+    def test_mail_behind_a_dialog_is_due_after_5_minutes(self):
+        self.step(299)
+        self.assertEqual(self.sent, [])
+        self.step(302)
+        mailbox.post(self.cfg, "sid-k1", "more")
+        self.step(304)
+        self.assertEqual((self.tabs, len(self.sent)), (["k1"], 1))
+        self.assertIn("1 message waiting", self.sent[0][1])
+
+    def test_not_when_it_can_be_delivered_or_is_being_read(self):
+        for change in ({"ready": True}, {"busy": True}, {"alive": False}, {"clients": {"orch-k1"}}):
+            with self.subTest(change), mock.patch.multiple(self.tmux, **change):
+                self.assertEqual(self.due(400), [])
+        self.change(wokenAt=self.now + 390)  # the line was typed a moment ago
+        self.assertEqual(self.due(400), [])
+        self.assertEqual(len(self.due(460)), 1)
+
+
+class BringTest(Base):
+    def test_once_per_item(self):
+        self.escalate(self.item())
+        self.step()
+        self.step(2)
+        code = ("import sys; from unittest import mock; from orchagent import attention, config\n"
+                "with mock.patch.object(attention, 'notify') as n, mock.patch.object(attention.kitty, 'open_tab') as t:\n"
+                "    attention.step(config.load(), float(sys.argv[1]))\n"
+                "print(n.call_count, t.call_count)")
+        import subprocess
+        import sys
+        import tests
+        r = subprocess.run([sys.executable, "-c", code, str(self.now + 20)], capture_output=True, text=True,
+                           env=dict(os.environ, PYTHONPATH=str(tests.LIB)), timeout=20)
+        self.assertEqual(r.stdout.strip(), "0 0", r.stderr)
+        self.assertEqual((self.tabs, len(self.sent)), (["k1"], 1))
+
+    def test_detached_opens_tab_and_notifies(self):
+        p = self.item(category="floor")
+        self.step(61)
+        self.assertEqual((self.tabs, self.statuses), (["k1"], []))
+        self.assertEqual(self.sent, [("demo-app needs you", f"{p}: Bash needs your approval (floor:push)")])
+
+    def test_attached_sets_status_only(self):
+        self.tmux.clients.add("orch-k1")
+        p = self.item()
+        self.escalate(p)
+        self.step()
+        self.step(2)
+        self.assertEqual(self.statuses, [("orch-k1", f"{p} needs you: F8")])
+        self.assertEqual((self.tabs, self.sent), ([], []))
+
+    def test_status_after_the_tab_is_attached_and_for_several(self):
+        p = self.item()
+        self.escalate(p)
+        self.step()
+        self.tmux.clients.add("orch-k1")
+        self.step(2)
+        self.report("blocked", "no key")
+        self.escalate(self.ask("Which DB?"))
+        self.step(4)
+        self.step(6)
+        self.assertEqual([s for _, s in self.statuses], [f"{p} needs you: F8", "2 requests need you: F8"])
+        self.assertEqual((self.tabs, len(self.sent)), (["k1"], 1))
+
+    def test_blocked_status(self):
+        self.tmux.clients.add("orch-k1")
+        self.report("blocked", "no key")
+        self.step()
+        self.assertEqual(self.statuses[-1][1], "blocked: needs you")
+
+    def test_status_clears(self):
+        self.tmux.clients.add("orch-k1")
+        for mail, shown in ((0, ""), (2, "2 messages waiting")):
+            with self.subTest(mail):
+                p = self.item(command=f"x{mail}")
+                self.escalate(p)
+                self.step()
+                for _ in range(mail):
+                    mailbox.post(self.cfg, "sid-k1", "hello")
+                tmux_sessions.flush(self.cfg)  # the item's text stays while the number of messages changes
+                self.step()
+                self.assertEqual(self.statuses[-1][1], f"{p} needs you: F8")
+                queue.decide(self.cfg, p, "deny", "once", "user", "no")
+                tmux_sessions.flush(self.cfg)
+                self.step()
+                self.assertEqual(self.statuses[-1][1], shown)
+                n = len(self.statuses)
+                tmux_sessions.flush(self.cfg)
+                self.step()
+                self.assertEqual(len(self.statuses), n)
+        mailbox.take(self.cfg, "sid-k1")
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual(self.statuses[-1][1], "")
+
+    def test_status_of_a_detached_session_is_not_left_wrong(self):
+        self.tmux.clients.add("orch-k1")
+        p = self.item()
+        self.escalate(p)
+        self.step()
+        self.tmux.clients.clear()
+        self.step(2)
+        self.assertEqual((self.tabs, self.sent), ([], []))  # they saw it, and left it for later
+        queue.decide(self.cfg, p, "deny", "once", "user", "no")
+        self.step(4)
+        self.assertEqual(self.statuses[-1][1], "")
+
+    def test_tab_failure_still_notifies(self):
+        self.tab_works = False
+        self.escalate(self.item())
+        self.step()
+        self.escalate(self.item(command="another"))  # no tab is on its way, so it is tried again
+        self.step(2)
+        self.assertEqual((self.tabs, len(self.sent)), (["k1", "k1"], 2))
+
+    def test_tab_error_still_notifies(self):
+        with mock.patch.object(attention.kitty, "open_tab", side_effect=OSError("boom")):
+            self.escalate(self.item())
+            with self.assertLogs("orchagent.attention", "WARNING"):
+                self.step()
+            self.step(2)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_non_tmux_session_only_notifies(self):
+        for kind in ("background", "desktop", "joined"):
+            self.add(kind, kind=kind)
+            self.escalate(self.item(kind))
+        self.step()
+        self.assertEqual((self.tabs, self.statuses, len(self.sent)), ([], [], 1))
+
+    def test_no_second_tab_while_the_first_is_attaching(self):
+        self.escalate(self.item())
+        self.step()
+        self.escalate(self.item(command="two"))
+        self.step(14)
+        self.assertEqual((self.tabs, len(self.sent)), (["k1"], 2))
+        self.escalate(self.item(command="three"))
+        self.step(16)
+        self.assertEqual((self.tabs, len(self.sent)), (["k1", "k1"], 3))
+
+    def test_several_for_one_session(self):
+        a, b = self.item(), self.item(command="two")
+        self.escalate(a)
+        self.escalate(b)
+        self.step()
+        self.assertEqual(self.tabs, ["k1"])
+        self.assertEqual(self.sent, [("demo-app needs you", f"2 things need you: {a}, {b}")])
+
+    def test_several_sessions(self):
+        self.add("k2", project="shop")
+        self.add("k3")
+        self.tmux.clients.add("orch-k3")
+        a, b, c = self.item(), self.item("k2"), self.item("k3")
+        for p in (a, b, c):
+            self.escalate(p)
+        self.step()
+        self.assertEqual(self.tabs, ["k1", "k2"])
+        (title, body), = self.sent
+        self.assertEqual(title, "2 sessions need you")
+        self.assertEqual(body.split("\n"), [f"demo-app (job k1): {a}: Bash needs your approval (judge)",
+                                            f"shop (job k2): {b}: Bash needs your approval (judge)"])
+        self.assertEqual(self.statuses, [("orch-k3", f"{c} needs you: F8")])
+
+
+class StateFileTest(Base):
+    def test_pruned(self):
+        a, b, c = self.item(), self.item(command="two"), self.item(command="three")
+        for p in (a, b, c):
+            self.escalate(p)
+        self.report("blocked", "x")
+        self.step()
+        self.assertEqual(len(self.saved()["announced"]), 4)
+        queue.decide(self.cfg, a, "deny", "once", "user", "no")
+        (self.cfg.state_dir / "queue" / f"{b}.json").unlink()
+        self.report("status", "going on")
+        self.step(2)
+        kept = self.saved()["announced"]
+        self.assertEqual((a in kept, b in kept, c in kept, len(kept)), (False, False, True, 2))
+        self.step(8 * 86400)
+        self.assertEqual(list(self.saved()["announced"]), [c])
+
+    def test_an_open_item_is_not_forgotten_when_the_master_comes_back(self):
+        self.master(False)
+        self.item()
+        self.step()
+        self.master(True)
+        self.step(2)
+        self.master(False)
+        self.step(4)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_damaged_file(self):
+        path = self.cfg.state_dir / "attention.json"
+        for text in ("{", "[]", '{"announced": 3}', '{"announced": {"p1": "x"}}', "\0"):
+            with self.subTest(text):
+                self.escalate(self.item(command="old " + text))
+                self.sent.clear()
+                path.write_text(text)
+                new = self.item(command="new " + text)
+                self.escalate(new)
+                # everything up to here was announced before the last write, except `new`
+                at = store.parse_ts(queue.get(self.cfg, new)["escalation"]["at"])
+                os.utime(path, (at - 0.0005, at - 0.0005))
+                self.step()
+                self.assertEqual([body.split(":")[0] for _, body in self.sent], [new])
+                self.step(2)
+                self.assertEqual(len(self.sent), 1)
+
+    def test_nothing_is_sent_when_it_cannot_be_recorded(self):
+        self.escalate(self.item())
+        with mock.patch.object(attention.store, "write", side_effect=OSError("disk full")):
+            for _ in range(3):
+                with self.assertRaises(OSError):
+                    self.step()
+        self.assertEqual((self.tabs, self.sent), ([], []))
+        self.step()
+        self.assertEqual((self.tabs, len(self.sent)), (["k1"], 1))
+
+
+class TextTest(Base):
+    def body(self):
+        (_, body), = self.sent
+        return body
+
+    def test_no_command_and_no_secret(self):
+        p = self.item(command="curl -H 'X: hunter2' https://x")
+        self.escalate(p)
+        self.step()
+        self.assertEqual(self.body(), f"{p}: Bash needs your approval (judge)")
+
+    def test_secrets_in_a_question_are_masked(self):
+        for secret in ("ghp_a1B2c3D4e5F6g7H8i9J0k1L2", "password=hunter2", "API key: hunter2", "token is hunter2",
+                       "https://bob:hunter2@host/x", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "Bearer hunter2",
+                       "AKIAIOSFODNN7EXAMPLE", "DB_PASSWORD='hunter2 x'"):
+            with self.subTest(secret):
+                self.ask(f"Use {secret} for it?")
+                self.master(False)
+                text = attention.due(self.cfg, self.now)[-1][2]
+                self.assertNotIn("hunter2", text)
+                self.assertNotIn(secret, text)
+                self.assertIn("***", text)
+
+    def test_a_huge_text_costs_nothing(self):
+        for text in ("a" * 300_000, "a1" * 150_000, "token " * 50_000, "://" * 100_000, "- " * 150_000):
+            began = time.monotonic()
+            attention._said(text)
+            self.assertLess(time.monotonic() - began, 1, text[:10])
+
+    def test_session_text_is_cleaned_and_cut(self):
+        self.escalate(self.ask("a\x1b[31m\nb\u202e " + "c" * 500))
+        self.step()
+        self.assertIn("a\\x1b[31m\\nb\\u202e ccc", self.body())
+        self.assertLess(len(self.body()), 130)
+        self.assertTrue(self.body().endswith("\u2026"))
+
+
+class NotifyTest(unittest.TestCase):
+    def send(self, title, body):
+        with mock.patch.dict(os.environ, {"ORCH_NOTIFY_SEND": "notify-send"}), \
+                mock.patch.object(attention.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            attention.notify(title, body)
+        (argv,), kw = run.call_args
+        self.assertFalse(kw.get("shell"))
+        self.assertLessEqual(kw["timeout"], 5)
+        return argv
+
+    def test_arguments(self):
+        self.assertEqual(self.send("demo-app needs you", "p1: x"),
+                         ["notify-send", "--app-name=orchAgent", "--", "demo-app needs you", "p1: x"])
+        argv = self.send("--icon=x", "-u critical")
+        self.assertEqual(argv[-3:], ["--", "--icon=x", "-u critical"])
+
+    def test_markup(self):
+        title, body = self.send("<b>a&b</b>", "<a href='x'>&amp;\n")[-2:]
+        self.assertNotRegex(title, "[<>&]")
+        self.assertEqual(body, "&lt;a href='x'&gt;&amp;amp;\n")
+
+    def test_backslashes_stay_text(self):
+        # notify-send turns \074 in the body, but not in the title, into "<"
+        self.assertEqual(self.send(r"\074b", r"\074b\076 \x1b")[-2:], [r"\074b", r"\\074b\\076 \\x1b"])
+
+    def test_failure_is_survived(self):
+        import subprocess
+        for error in (FileNotFoundError("notify-send"), subprocess.TimeoutExpired("notify-send", 5)):
+            with mock.patch.object(attention.subprocess, "run", side_effect=error), \
+                    self.assertLogs("orchagent.attention", "WARNING"):
+                attention.notify("t", "b")
+
+
+class KittyTest(unittest.TestCase):
+    config = {}
+
+    def setUp(self):
+        t = TempConfig(**self.config)
+        self.t = t.__enter__()
+        self.addCleanup(t.__exit__)
+        self.cfg = self.t.cfg
+        self.bin = self.t.root / "bin"
+        self.bin.mkdir()
+        self.kitty = self.bin / "kitty"
+        self.kitty.write_text("#!/bin/sh\n")
+        self.kitty.chmod(0o755)
+        self.entry = {"key": "k1", "name": "fix login", "kind": "tmux", "tmux": "orch-k1"}
+        self.path = self.cfg.state_dir / "kitty.json"
+
+    def record(self, socket=SOCKET):
+        with mock.patch.dict(os.environ, {"KITTY_LISTEN_ON": socket, "PATH": str(self.bin)}):
+            kitty.record_socket(self.cfg)
+
+    def open(self, code=0, **entry):
+        with mock.patch.object(kitty.subprocess, "run") as run:
+            run.return_value.returncode = code
+            self.opened = kitty.open_tab(self.cfg, {**self.entry, **entry})
+        self.run_args = run.call_args
+        return run.call_args.args[0] if run.called else None
+
+    def test_record_socket(self):
+        kitty.record_socket(self.cfg)
+        self.assertFalse(self.path.exists())
+        self.record()
+        self.assertEqual(json.loads(self.path.read_text()), {"socket": SOCKET, "kitty": str(self.kitty)})
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        kitty.record_socket(self.cfg)  # a master outside Kitty keeps the one that is known
+        self.record("fd:5")            # only the process it was given to can use that
+        self.assertEqual(json.loads(self.path.read_text())["socket"], SOCKET)
+        self.record("unix:/run/user/1/k")
+        self.assertEqual(json.loads(self.path.read_text())["socket"], "unix:/run/user/1/k")
+
+    def test_open_tab_command(self):
+        (self.cfg.state_dir / "current" / "bin").mkdir(parents=True)
+        orch = self.cfg.state_dir / "current" / "bin" / "orch"
+        orch.touch()
+        self.record()
+        argv = self.open()
+        self.assertTrue(self.opened)
+        self.assertEqual(argv, [str(self.kitty), "@", "--to", SOCKET, "launch", "--type=tab", "--keep-focus",
+                                "--tab-title", "fix login", "--env", f"ORCH_CONFIG={self.t.path}",
+                                "--env", f"ORCH_TMUX_SOCKET={os.environ['ORCH_TMUX_SOCKET']}",
+                                str(orch), "attach", "k1", "--request"])
+        self.assertFalse(self.run_args.kwargs.get("shell"))
+        self.assertLessEqual(self.run_args.kwargs["timeout"], 5)
+
+    def test_title_and_key(self):
+        self.record()
+        for name, title in (("--hold", "hold"), ("a\x1b]0;b", "a\\x1b]0;b"), ("-", "k1"), (None, "k1")):
+            argv = self.open(name=name)
+            self.assertEqual(argv[argv.index("--tab-title") + 1], title)
+        for key in ("--hold", "a b", "", None, "../x"):
+            self.assertIsNone(self.open(key=key))
+            self.assertFalse(self.opened)
+
+    def test_no_tab(self):
+        self.assertIsNone(self.open())  # no socket known
+        self.path.parent.mkdir(parents=True)
+        for text in ("{", "[]", '{"socket": 3}', '{"socket": "--x"}'):
+            self.path.write_text(text)
+            self.assertIsNone(self.open())
+            self.assertFalse(self.opened)
+        self.record()
+        self.open(code=1)  # that Kitty is closed
+        self.assertFalse(self.opened)
+        import subprocess
+        for error in (OSError("x"), subprocess.TimeoutExpired("kitty", 5)):
+            with mock.patch.object(kitty.subprocess, "run", side_effect=error):
+                self.assertFalse(kitty.open_tab(self.cfg, self.entry))
+
+    def test_open_tabs_off(self):
+        self.record()
+        self.cfg = type(self.cfg)(**{**vars(self.cfg), "open_tabs": "off"})
+        self.assertIsNone(self.open())
+        self.assertFalse(self.opened)
+
+
+class WatcherTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self.finish)  # before the state folder goes
+
+    def finish(self):
+        for t in threading.enumerate():
+            if t.name == "orch-attention":
+                t.join(10)
+
+    def watchd(self, polls, **patches):
+        class Stop(BaseException):
+            pass
+        order = []
+
+        def during(_):
+            order.append("poll")
+            if len([o for o in order if o == "poll"]) >= polls:
+                raise Stop
+            for t in threading.enumerate():
+                if t.name == "orch-attention":
+                    t.join(0.5)
+        with mock.patch.object(events.time, "sleep", side_effect=during), mock.patch("builtins.print") as out, \
+                mock.patch.multiple(tmux_sessions, flush=patches.get("flush", lambda c: order.append("flush")),
+                                    close_idle=lambda c, n: order.append("close_idle")), \
+                mock.patch.object(attention, "step", patches.get("step", lambda c, n: order.append("step"))), \
+                warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            with self.assertRaises(Stop):
+                events.watchd(self.cfg)
+        return order, [str(c.args[0]) for c in out.call_args_list]
+
+    def stream(self):
+        return (self.cfg.state_dir / events.STREAM).read_text()
+
+    def test_order(self):
+        order, _ = self.watchd(3)
+        self.assertEqual(order[:4], ["flush", "step", "close_idle", "poll"])
+
+    def test_step_error_does_not_stop_producer(self):
+        def boom(cfg, now):
+            boom.calls += 1
+            self.item(command=f"after {boom.calls}")
+            raise RuntimeError("boom")
+        boom.calls = 0
+        order, printed = self.watchd(3, step=boom)
+        self.assertIn("after 1", self.stream())
+        self.assertGreaterEqual(boom.calls, 2)
+        self.assertIn("close_idle", order)
+        self.assertTrue(any("boom" in line for line in printed), printed)
+
+    def test_a_slow_flush_does_not_delay_events(self):
+        release, started = threading.Event(), []
+        self.addCleanup(release.set)  # before finish()
+
+        def slow(cfg):
+            started.append(1)
+            release.wait(20)
+        self.item(command="make it")
+        began = time.monotonic()
+        with mock.patch.object(threading.Thread, "join"):
+            self.watchd(4, flush=slow)
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertEqual(len(started), 1)  # no second one beside it
+        self.assertIn("make it", self.stream())
+
+    def test_watch_records_the_socket(self):
+        class Stop(BaseException):
+            pass
+        with mock.patch.dict(os.environ, {"KITTY_LISTEN_ON": SOCKET, "ORCH_SESSION_ID": "the-master"}), \
+                mock.patch.object(events.time, "sleep", side_effect=Stop), mock.patch("builtins.print"), \
+                warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            with self.assertRaises(Stop):
+                events.watch(self.cfg)
+        self.assertEqual(store.read(self.cfg.state_dir / "kitty.json", {})["socket"], SOCKET)
+        self.assertTrue(sessions.is_master(self.cfg, "the-master"))
+
+
+class DecideTextTest(Base):
+    def test_orchagent_notifies(self):
+        out = self.escalate(self.item())
+        self.assertIn("orchAgent is notifying alice", out)
+        self.assertNotIn("Push", out)
+
+
+class DecidePushTest(Base):
+    config = {"push": True}
+
+    def test_push(self):
+        self.assertIn("Push one notification to alice", self.escalate(self.item()))
+
+
+if __name__ == "__main__":
+    unittest.main()

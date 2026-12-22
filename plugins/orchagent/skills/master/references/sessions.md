@@ -38,3 +38,25 @@ A managed session can't answer Claude Code's trust prompt. Tell the user the two
 - open the folder once in Claude Code and accept the prompt, or
 - run `orch setup --trust-root <parent>` (for example `~/Dev`), after which orchAgent marks the folders it launches
   in under that parent as trusted.
+
+## Sessions in tmux
+
+- A session that reported `done` and then sat idle for two hours with nobody attached is closed. It stays managed: the
+  next message reopens the conversation, and so does `orch attach`.
+- Nothing is typed while the user is attached, nor over a draft or an open dialog. Mail that waits five minutes for an
+  idle session because of a dialog or draft is brought to the user.
+- `orch attach <key> --request` is what orchAgent's Kitty tabs run: the session with its open requests on top. Inside a
+  session, F8 opens them. `<key>` can be the registry key, the project or the session's name.
+- An answer given there is the user's own and reaches the session by itself: don't relay it.
+
+## Interrupting
+
+Messages land between turns, so a correction can wait behind a long turn. Interrupt only to redirect:
+
+- **When:** the user's course correction and the child is mid-turn on the work being corrected. New tasks, FYIs and
+  your own preferences wait for the turn end.
+- **Not mid** git operations, installs, builds or deploys, or a file write in progress: wait for that step.
+- **tmux and background:** `orch send <key> --interrupt -` with the brief on stdin. It stops the current turn (in tmux
+  by pressing Escape, also while the user is attached) and the session goes on with your message.
+- **Desktop:** read the app's `stop_session` description first. Use it only if it interrupts the current turn and
+  leaves the session open; if it ends or archives the session, don't. Then send_message the brief.
