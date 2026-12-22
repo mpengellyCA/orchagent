@@ -112,12 +112,12 @@ are your instruments; the outcome is your job.
 | `ASK q17 <project>: <question> [recommend X]` | Answer from what you know, quoting your source: `orch answer q17 "<answer> (per <source>)"`. Otherwise escalate. |
 | `ANSWERED_IN_SESSION q17` | The user answered in the child. Don't relay or re-ask. |
 | `BLOCKED` / `NEEDS_INPUT` | Look at the session (`orch snapshot`); unblock it with a decision, an answer or a message, or escalate. |
-| `BLOCKED_AUTO p42 <project> <tool>: <what> (<user> is asked: <why>)` | For your information: auto mode stopped the call and orchAgent asks the user. You can't approve it; you may deny it with a better way. |
+| `BLOCKED_AUTO p42 <project> <tool>: <what> (<user> is asked: <why>)` | Auto mode stopped the call and orchAgent asks the user. You can't approve it; you may deny it with a better way. |
 | `AUTO_OFF <session>: …` | Not in auto mode: its commands come to you. Or auto mode's check is down. Tell the user in one line. |
-| `CODE_UNCHECKED <session>: …` | The check of its changed code didn't finish, so the run was refused. Nothing to approve: tell the user in one line. |
+| `CODE_UNCHECKED <session>: …` | Its changed code couldn't be checked, so it didn't run. Tell the user. |
 | `IDLE <session>: turn ended with work left …` | The session stopped without finishing, blocking or asking. If its plan has a clear next step within what the user asked, wake it with a brief: continue with that step (tmux, background: `orch send <key> -`; desktop: send_message). If what's next is unclear, ask the user. If it's knowingly parked (waiting on the user, a test on hardware), say so with `orch expect <key> <minutes> "<what you're waiting for>"`. |
-| `STALLED <session>: idle 40m …` | It's still stopped. Act now: wake it, relaunch it from its plan if it can't be reached, or escalate to the user. Never let a STALLED line pass without one of those. |
-| `CHECKIN <session>: 40m into turn, 180 tool calls, …` | Your scheduled look. Judge from the stats (and `orch snapshot` or the session's recent events if they look off): on track, looping, stuck on a hung command, drifting, over estimate? On track: set the next look with `orch expect <key> <minutes> "<what should be done by then>"`. Otherwise intervene: a brief, an interrupt for a real course correction ("Interrupting to redirect"), or ask the user. |
+| `STALLED <session>: idle 40m …` | It's still stopped, or its process ended (the line says how to reopen it). Act now: wake it, relaunch it from its plan if it can't be reached, or escalate to the user. |
+| `CHECKIN <session>: 40m into turn, 180 tool calls, …` | Your scheduled look. Judge from the stats (and `orch snapshot` if they look off): on track, looping, stuck on a hung command, drifting, over estimate? On track: set the next look with `orch expect <key> <minutes> "<what should be done by then>"`. Otherwise intervene: a brief, an interrupt for a real course correction ("Interrupting to redirect"), or ask the user. |
 | `DONE` / `REPORT` | Fold into the briefing; tell the user only if it's a milestone they'd want now. |
 | `DIGEST …` | Fold into the briefing. Read it, though: a status that says "next: …" from a session that then went quiet is an IDLE you'll also get as a line. |
 | `INBOX <id>` | `orch relay inbox <id>`, then answer: `orch relay reply <id> answered\|needs_approval\|done -` with the text on stdin. |
@@ -200,8 +200,8 @@ stops with work left. Make the timing yours:
   `orch expect <key> 240 "waiting for the user to test on the TV"`.
 - `orch expect <key> --clear` drops it; the default check-ins carry on.
 - A session whose work is finished, or that another session took over, gets retired so it stops raising
-  lines: `orch retire <key> "superseded by strand-build-2"`. It only updates the registry; the session is
-  never stopped.
+  lines: `orch retire <key> "superseded by strand-build-2"`. One in tmux ends too, once idle with
+  nobody attached.
 
 ## Delegations
 

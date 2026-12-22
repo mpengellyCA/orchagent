@@ -19,7 +19,11 @@ def unit_dir() -> Path:
 
 def systemctl(*args):
     exe = os.environ.get("ORCH_SYSTEMCTL") or "systemctl"
-    r = subprocess.run([exe, "--user", *args], capture_output=True, text=True)
+    try:
+        r = subprocess.run([exe, "--user", *args], capture_output=True, text=True)
+    except OSError as e:
+        return 127, (f"can't run {exe} ({e.strerror}). Without systemd, keep `orch watchd` and the dashboard "
+                     "(server/server.py) running yourself.")
     return r.returncode, (r.stdout + r.stderr).strip()
 
 

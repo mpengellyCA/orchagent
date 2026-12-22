@@ -160,10 +160,15 @@ class Watcher:
             sessions.resolve_desktop(self.cfg)  # desktop sessions launched from the dashboard
         except Exception:
             pass
+        died = []
         for e in sessions.active_entries(self.cfg):
             sid = e.get("sessionId")
             if not sid:
                 continue
+            key = ("ended", e.get("key"), (e.get("ended") or {}).get("at"))
+            if e.get("ended") and key not in self.seen:
+                self.seen.add(key)
+                died.append(e)
             live = sessions.live_get(self.cfg, sid)
             label = f"{_name(e.get('name'))} ({_name(e.get('project'))})"
             self._auto_off(out, e, live, label)
@@ -197,11 +202,26 @@ class Watcher:
                 self.turn_end[sid] = ended
                 if prev is not None and not self.first and not reported_this_turn:
                     self.digest.setdefault(label, []).append("turn ended")
-            elif ended:
+            elif died:
                 self.turn_end[sid] = ended
             elif sid not in self.turn_end:
                 self.turn_end[sid] = ""
             self._oversee(e, sid, live, label)
+        if self.first and self.resume:
+            return  # said before the restart
+        if len(died) == 1:
+            out.append(f"STALLED {_name(died[0].get('name'))} ({_name(died[0].get('project'))}): {self._ended(died[0])}")
+        elif died:
+            out.append(f"STALLED {len(died)} sessions (did the computer restart?): " + "; ".join(
+                f"{_name(e.get('name'))} ({_name(e.get('project'))}): {self._ended(e)}" for e in died))
+
+    @staticmethod
+    def _ended(e):
+        from . import tmux_sessions
+        key = _name(e.get("key"))
+        return f"its process ended {e['ended'].get('how')}; " + (
+            f"`orch send {key} -` reopens it" if tmux_sessions.reopens(e) else
+            f"nothing to reopen: find out why, then `orch retire {key}` and launch it again")
 
     def _dialog_is_the_users(self, e):
         """Is a call of this session held at Claude Code's dialog for the user? The gate waits there, and the dialog goes

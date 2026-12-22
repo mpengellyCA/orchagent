@@ -91,7 +91,7 @@ def new_session(name: str, cwd: str, argv: list[str], env: dict[str, str], orch_
         args += ["-e", _arg(f"{key}={value}")]
     cmd = _command([*args, "--", *map(_arg, argv)])
     # not those that mark what runs inside a Claude session: the user's own windows on this server would have them too
-    server_env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
+    server_env = sessions.without_claude(os.environ)
     server_env["ORCH_BIN"] = orch_bin or server_env.get("ORCH_BIN") or str(PLUGIN_ROOT / "bin" / "orch")
     if tmux("list-sessions")[0] != 0:  # this call starts the server
         # in its own scope it survives a restart of the service that started it
@@ -130,6 +130,15 @@ def exists(name: str) -> bool:
     return tmux("has-session", "-t", _session(name))[0] == 0
 
 
+NO_SESSION = re.compile(r"can't find session|no server running|error connecting")
+
+
+def gone(name: str) -> bool:
+    """Is it certain that there is no such session? tmux can also time out, or be missing."""
+    code, out = tmux("has-session", "-t", _session(name))
+    return code == 1 and NO_SESSION.match(out) is not None
+
+
 class Presence(NamedTuple):
     attached: bool
     focused: bool        # the user looks at it
@@ -146,7 +155,7 @@ def presence(name: str) -> Presence:
     code, out = tmux("list-clients", "-t", _session(name), "-F",
                      "client #{client_created} #{client_activity} #{client_flags} #{client_name}", ";",
                      "show-options", "-t", _pane(name), ";", "show-options", "-s")
-    if code == 1 and re.match(r"can't find session|no server running|error connecting", out):
+    if code == 1 and NO_SESSION.match(out):
         return Presence(False, False, 0)
     clients, looked, popup = [], set(), False
     try:

@@ -95,7 +95,8 @@ class Base(unittest.TestCase):
         return queue.create(self.cfg, "question", f"sid-{key}", "demo-app", question=text)["id"]
 
     def escalate(self, item_id):
-        code, out, err = run_cli("decide", item_id, "escalate", "targets main", sid=None)
+        with mock.patch.object(events, "held", return_value=True), mock.patch.dict(os.environ, {"ORCH_NOTIFY_SEND": "true"}):
+            code, out, err = run_cli("decide", item_id, "escalate", "targets main", sid=None)
         self.assertEqual(code, 0, err)
         return out
 
@@ -111,6 +112,31 @@ class Base(unittest.TestCase):
 
     def saved(self):
         return json.loads((self.cfg.state_dir / "attention.json").read_text())
+
+
+class PausedAndAsleepTest(Base):
+    def test_the_pause_the_user_asked_for_is_not_news(self):
+        mailbox.post(self.cfg, "sid-k1", "pause", kind="pause_report")
+        mailbox.take(self.cfg, "sid-k1")
+        self.report("blocked", "Paused: phase 2 is half done")
+        self.assertEqual(self.due(), [])
+        self.report("blocked", "the database is gone")
+        self.assertEqual(len(self.due()), 1)
+        mailbox.post(self.cfg, "sid-k1", "go on")
+        mailbox.take(self.cfg, "sid-k1")
+        self.report("blocked", "Paused: I need a key")
+        self.assertEqual(len(self.due()), 1)
+
+    def test_a_suspend_does_not_make_the_master_offline(self):
+        self.item()
+        with mock.patch.object(sessions, "_asleep", return_value=100.0):
+            sessions.master_heartbeat(self.cfg)
+        slept = 8 * 3600
+        with mock.patch.object(sessions, "_asleep", return_value=100.0 + slept):
+            self.assertEqual(self.due(slept + 1), [])
+            self.assertEqual(len(self.due(slept + 1e4)), 1)  # it doesn't come back either
+        with mock.patch.object(sessions, "_asleep", return_value=0.0):  # the computer was restarted
+            self.assertEqual(len(self.due(slept)), 1)
 
 
 class DueTest(Base):
@@ -799,6 +825,7 @@ class WatcherTest(Base):
                     t.join(0.5)
         with mock.patch.object(events.time, "sleep", side_effect=during), mock.patch("builtins.print") as out, \
                 mock.patch.multiple(tmux_sessions, flush=patches.get("flush", lambda c: order.append("flush")),
+                                    note_ended=lambda c, n: order.append("note_ended"),
                                     close_idle=lambda c, n: order.append("close_idle")), \
                 mock.patch.object(attention, "step", patches.get("step", lambda c, n: order.append("step"))), \
                 warnings.catch_warnings():
@@ -812,7 +839,7 @@ class WatcherTest(Base):
 
     def test_order(self):
         order, _ = self.watchd(3)
-        self.assertEqual(order[:4], ["flush", "step", "close_idle", "poll"])
+        self.assertEqual(order[:4], ["flush", "note_ended", "step", "close_idle"])
 
     def test_step_error_does_not_stop_producer(self):
         def boom(cfg, now):

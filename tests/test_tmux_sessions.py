@@ -16,12 +16,19 @@ from unittest import mock
 
 from tests.helpers import TempConfig
 from tests.test_cli import ORCH, run_cli
-from orchagent import cli, gate, launcher, mailbox, queue, relay, sessions, store, tmux_sessions, tmuxctl
+from orchagent import attention, cli, events, gate, launcher, mailbox, queue, relay, sessions, store, tmux_sessions, tmuxctl
 
 LINE = tmuxctl.LINE
 KEY = "k123456789"
 NAME = "orch-demo-app-k123"
 SID = "11111111-2222-4333-8444-555555555555"
+# what Claude Code 2.1.356 gave a command it ran, and what a user may have set for all of theirs
+CLAUDES = ("AI_AGENT", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_EXECPATH", "CLAUDE_EFFORT",
+           "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_PERSONS_COREDUMP_FILTER", "CLAUDE_PID",
+           "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+           "CLAUDE_PROJECT_DIR", "CLAUDE_PLUGIN_ROOT", "CLAUDE_ENV_FILE")
+USERS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "ANTHROPIC_MODEL",
+         "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_EFFORT_LEVEL")
 SERVER_DIR = Path(__file__).resolve().parent.parent / "plugins" / "orchagent" / "server"
 
 
@@ -57,6 +64,9 @@ class FakeTmux:
 
     def exists(self, name):
         return self.alive
+
+    def gone(self, name):
+        return not self.alive
 
     def attached(self, name):
         return self.client
@@ -215,7 +225,7 @@ class LaunchTest(Base):
                 "print(json.dumps([sys.argv[1:], dict(os.environ), os.getpid(), stat]))")
         spec.write_text(json.dumps([sys.executable, "-c", code, "a b", "$HOME"]))
         dirty = {"CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli", "TMUX": "x", "TMUX_PANE": "%1",
-                 "KITTY_LISTEN_ON": "unix:x", "KEEP_ME": "yes"}
+                 "KITTY_LISTEN_ON": "unix:x", "KEEP_ME": "yes", **{name: "1" for name in (*CLAUDES, *USERS)}}
         r = subprocess.run([sys.executable, str(ORCH), "_exec", "abc"], capture_output=True, text=True, timeout=30,
                            env={**os.environ, **dirty})
         return r, spec
@@ -225,8 +235,10 @@ class LaunchTest(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         argv, env, pid, proc_stat = json.loads(r.stdout)
         self.assertEqual(argv, ["a b", "$HOME"])
-        for name in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE", "KITTY_LISTEN_ON"):
+        for name in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE", "KITTY_LISTEN_ON", *CLAUDES):
             self.assertNotIn(name, env)
+        for name in USERS:
+            self.assertIn(name, env)
         self.assertEqual(env["KEEP_ME"], "yes")
         self.assertFalse(spec.exists())
         # the process the hooks will find: exec changes neither its pid nor its start time (field 22)
@@ -923,6 +935,41 @@ class LifeCycleTest(SessionBase):
         mailbox.post(self.cfg, "s-old", "x")
         self.assertEqual((self.close(), self.tmux.did("kill")), ([], []))
 
+    def test_retired_and_removed_sessions_end_once_nobody_uses_them(self):
+        def retire():
+            return run_cli("retire", KEY, "finished", sid=None)[1]
+
+        def remove():
+            launcher.forget(self.cfg, KEY)
+        for end in (retire, remove):
+            for use in ({}, {"state": "busy"}, {"client": True}, {"known": False}, {"ready": False}, {"busy": True}):
+                with self.subTest(end.__name__, use=use):
+                    self.tmux.alive, self.tmux.client, self.tmux.known, self.tmux.ready, self.tmux.busy = True, False, True, True, False
+                    self.live(state=use.get("state", "idle"), turnStartedAt=self.iso(-90), turnEndedAt=self.iso(-80))
+                    for k, v in use.items():
+                        setattr(self.tmux, k, v)
+                    with sessions.registry(self.cfg) as reg:
+                        reg[0].update(status="active")
+                    out = end()
+                    self.assertEqual(self.tmux.alive, bool(use))
+                    if out:
+                        self.assertIn("it ends as soon as" if use else "has ended", out)
+                    self.close()
+                    self.assertEqual(self.tmux.alive, bool(use))
+                    self.tmux.client, self.tmux.known, self.tmux.ready, self.tmux.busy = False, True, True, False
+                    self.live(state="idle")
+                    self.close()
+                    self.assertFalse(self.tmux.alive)
+                    self.assertNotIn("closing", self.entry())
+
+    def test_a_retired_session_that_joined_again_is_left_alone(self):
+        self.live(state="busy")
+        run_cli("retire", KEY, "finished", sid=None)
+        sessions.register(self.cfg, SID, "task", str(self.proj), "tmux")
+        self.live(state="idle")
+        self.close()
+        self.assertTrue(self.tmux.alive)
+
     def test_stop_marks_it_only_once_it_is_gone(self):
         real, seen = self.tmux.kill, []
 
@@ -1269,6 +1316,93 @@ time.sleep(60)
         self.assertEqual((cwd, env["ORCH_CONFIG"]), (str(self.proj), str(self.t.path)))
         self.assertNotIn("CLAUDECODE", env)
         self.assertNotIn("TMUX", env)
+
+
+class EndedTest(SessionBase):
+    """A session's process that ends with work to do is said once: no hook does."""
+
+    def setUp(self):
+        super().setUp()
+        self.w = events.Watcher(self.cfg, clock=lambda: self.clock.now, resume=True)
+        self.w.poll()
+
+    def die(self, **live):
+        self.live(**live)
+        self.tmux.alive = False
+        tmux_sessions.note_ended(self.cfg, self.clock.now)
+
+    def lines(self):
+        out = []
+        for _ in range(4):
+            tmux_sessions.note_ended(self.cfg, self.clock.now)
+            out += self.w.poll()
+            self.clock.now += 3600
+        return out
+
+    def test_in_the_middle_of_a_turn(self):
+        self.die(state="busy", turnStartedAt=self.iso(-60))
+        self.assertEqual(self.lines(), [f"STALLED task (demo-app): its process ended in the middle of a turn; `orch send {KEY} -` "
+                                        "reopens it"])
+        self.assertEqual(sessions.live_get(self.cfg, SID)["state"], "ended")
+        with mock.patch.object(tmuxctl, "exists", self.tmux.exists):
+            snap = cli.snapshot(self.cfg)[0]
+        self.assertEqual((snap["running"], snap["ended"]), (False, "in the middle of a turn"))
+        self.assertEqual(len([x for x in events.Watcher(self.cfg).poll() if x.startswith("STALLED")]), 1)  # a new master
+        launcher.message(self.cfg, KEY, "go on")
+        self.assertNotIn("ended", self.entry())
+        self.turn_starts()
+        self.tmux.alive = False
+        self.assertEqual(len(self.lines()), 1)  # another death is news again
+
+    def test_before_the_first_turn(self):
+        (self.cfg.state_dir / "live" / f"{SID}.json").unlink()
+        self.tmux.alive = False
+        self.assertEqual(self.lines(), [f"STALLED task (demo-app): its process ended before its first turn; nothing to reopen: "
+                                        f"find out why, then `orch retire {KEY}` and launch it again"])
+
+    def test_not_while_it_runs_or_starts_or_has_nothing_to_do(self):
+        def idle(): self.live(state="idle", turnStartedAt=self.iso(-60), turnEndedAt=self.iso(-50))
+        def exists(): self.tmux.alive = True
+        def unsure(): self.tmux.gone = lambda name: False
+        def process():
+            with sessions.registry(self.cfg) as reg:
+                reg[0]["process"] = {"pid": os.getpid(), "started": sessions.process_started(os.getpid())}
+        def starting():
+            self.addCleanup(launcher._wake_lock(self.cfg, KEY).close)
+        for case in (idle, exists, unsure, process, starting):
+            with self.subTest(case.__name__):
+                self.live(state="busy", turnStartedAt=self.iso(-60), turnEndedAt="")
+                self.tmux.alive = False
+                self.tmux.__dict__.pop("gone", None)
+                with sessions.registry(self.cfg) as reg:
+                    reg[0].pop("process", None)
+                case()
+                tmux_sessions.note_ended(self.cfg, self.clock.now)
+                self.assertNotIn("ended", self.entry())
+
+    def test_several_at_once_are_one_line(self):
+        with sessions.registry(self.cfg) as reg:
+            reg.append({**reg[0], "key": "other", "sessionId": "s-other", "name": "second", "tmux": "orch-other"})
+        sessions.live_update(self.cfg, "s-other", state="busy", turnStartedAt=self.iso(-60))
+        self.die(state="busy", turnStartedAt=self.iso(-60))
+        lines = self.lines()
+        self.assertEqual(len(lines), 1)
+        for text in ("STALLED 2 sessions", "task (demo-app)", "second (demo-app)", "orch send other -"):
+            self.assertIn(text, lines[0])
+
+    def test_the_user_is_told_once_when_the_master_is_offline(self):
+        sessions.master_heartbeat(self.cfg)
+        self.die(state="busy", turnStartedAt=self.iso(-60))
+        with mock.patch.object(attention, "tmuxctl", self.tmux), mock.patch.object(attention.kitty, "open_tab") as tab, \
+                mock.patch.object(attention, "notify", return_value=True) as notify:
+            attention.step(self.cfg, self.clock.now)
+            notify.assert_not_called()
+            (self.cfg.state_dir / "master.json").unlink()
+            for k in range(5):
+                attention.step(self.cfg, self.clock.now + k * 3600)
+        self.assertEqual(notify.call_count, 1)
+        self.assertIn("its process ended in the middle of a turn", notify.call_args.args[1])
+        tab.assert_not_called()
 
 
 class DashboardLaunchTest(Base):

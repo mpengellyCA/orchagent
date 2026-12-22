@@ -50,7 +50,7 @@ def _claude(cfg):
 
 
 def env():
-    return {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"))}
+    return sessions.without_claude(os.environ)
 
 
 def run(cfg, args, cwd=None, timeout=60):
@@ -588,7 +588,10 @@ def forget(cfg, key):
         for x in reg:
             if x.get("key") == key:
                 x["status"] = "removed"
+                x["closing"] = x.get("kind") == "tmux"
                 sessions.live_update(cfg, x.get("sessionId"), managed=False)
+    from . import tmux_sessions
+    tmux_sessions.close_released(cfg, key)
     return {"ok": True}
 
 

@@ -462,6 +462,15 @@ class TmuxTest(unittest.TestCase):
                 p = tmuxctl.presence("orch-t")
                 self.assertEqual((p.known, p.attached, p.focused), (False, True, False))
 
+    def test_gone(self):
+        self.start(["cat"])
+        self.assertEqual((tmuxctl.gone("orch-t"), tmuxctl.gone("orch-x")), (False, True))
+        for failure in ((tmuxctl.TIMED_OUT, "timed out"), (1, "No such file or directory: 'tmux'"), (1, "lost server")):
+            with mock.patch.object(tmuxctl, "tmux", return_value=failure):
+                self.assertFalse(tmuxctl.gone("orch-t"))
+        self.kill_server()
+        self.assertTrue(tmuxctl.gone("orch-t"))
+
     def test_the_server_does_not_inherit_a_claude_session(self):
         with mock.patch.dict(os.environ, {"CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli", "ORCH_KEEP": "yes"}):
             got = self.dump([])["env"]

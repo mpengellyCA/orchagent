@@ -14,7 +14,7 @@ import threading
 import time
 from typing import NamedTuple
 
-from . import automode, cli, kitty, queue, sessions, store, tmux_sessions, tmuxctl
+from . import automode, cli, kitty, mailbox, queue, sessions, store, tmux_sessions, tmuxctl
 from .gate import ASKED_RULE
 from .request_screen import shortened
 
@@ -121,7 +121,7 @@ def _needs(cfg, now):
         live = sessions.live_get(cfg, e["sessionId"])
         states = [r for r in live.get("reports") or [] if r.get("kind") in cli.REPORT_STATE]
         at = store.parse_ts(states[-1].get("ts")) if states else None
-        if at and states[-1]["kind"] == "blocked" and (store.parse_ts(live.get("turnStartedAt")) or 0) <= at:
+        if at and states[-1]["kind"] == "blocked" and not _paused_by_user(cfg, e, states[-1]) and (store.parse_ts(live.get("turnStartedAt")) or 0) <= at:
             out.append(Need(f"blocked:{e.get('key')}:{states[-1]['ts']}", e, f"blocked: {_said(states[-1].get('text'))}",
                             at))
         down = store.parse_ts(live.get("checkDown"))
@@ -134,12 +134,25 @@ def _needs(cfg, now):
         if e.get("trustAsked"):
             out.append(Need(f"trust:{e.get('key')}:{e['trustAsked']}", e, "it hasn't started: Claude Code asks whether to "
                             "trust its folder. Open the session to answer", e["trustAsked"]))
+        if e.get("ended") and now >= until:  # the master was told if it was there
+            again = f"orchagent attach {e['key']} reopens it" if tmux_sessions.reopens(e) else "it has to be launched again"
+            out.append(Need(f"ended:{e['key']}:{e['ended']['at']}", e, f"its process ended {e['ended']['how']}: {again}",
+                            max(e["ended"]["at"], until)))
         if e.get("kind") == "tmux":
             count, oldest = tmux_sessions.stuck_mail(cfg, e, now)
             if count:
                 out.append(Need(f"mail:{e['key']}:{oldest}", e, f"{tmux_sessions.waiting_text(count)}: a dialog, a "
                                 "request screen or an unsent draft is in the way", oldest + tmux_sessions.STUCK_SECONDS))
     return out
+
+
+def _paused_by_user(cfg, e, report) -> bool:
+    """Does the session say that it is paused, as the user asked it to with PAUSE & REPORT?"""
+    at = str(report.get("ts") or "")
+    mail = [m for i in sessions.lineage(e) for m in mailbox.delivered(cfg, i)
+            if m.get("kind") != "notice" and str(m.get("deliveredAt") or "") <= at]
+    last = max(mail, key=lambda m: str(m.get("deliveredAt")), default={})
+    return last.get("kind") == "pause_report" and str(report.get("text") or "").lower().startswith("paused")
 
 
 def due(cfg, now: float) -> list[tuple[str, dict, str]]:
@@ -253,9 +266,9 @@ def _bring(cfg, now, fresh, before, there, state):
     changed = False
     for key, group in groups.items():
         e = group[0].entry
-        # no tab for what they saw and left
+        # no tab for what they saw and left, nor for a session that has ended
         if e.get("kind") == "tmux" and e.get("status") == "active" and key not in state["tabs"] and \
-                not there.get(key, NOBODY).attached and any(n.key not in before["seen"] for n in group):
+                not there.get(key, NOBODY).attached and any(n.key not in before["seen"] and not n.key.startswith("ended:") for n in group):
             try:
                 if kitty.open_tab(cfg, e):
                     state["tabs"][key], changed = now, True
@@ -351,7 +364,8 @@ class Background:
 
     def _run(self):
         # the mail first: what it can deliver now needs nobody
-        for call in (lambda: tmux_sessions.flush(self.cfg), lambda: step(self.cfg, self.clock()),
+        for call in (lambda: tmux_sessions.flush(self.cfg), lambda: tmux_sessions.note_ended(self.cfg, self.clock()),
+                     lambda: step(self.cfg, self.clock()),
                      lambda: tmux_sessions.close_idle(self.cfg, self.clock())):
             try:
                 call()

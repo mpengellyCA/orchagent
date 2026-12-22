@@ -29,6 +29,13 @@ class ServiceTest(unittest.TestCase):
                 os.environ[k] = v
         self.t.__exit__()
 
+    def test_without_systemctl(self):
+        os.environ["ORCH_SYSTEMCTL"] = str(self.t.root / "none")
+        for action in ("install", "status", "uninstall"):
+            code, out, err = run_cli("service", action, sid=None)
+            self.assertIn("orch watchd", out + err)
+            self.assertEqual(code, 1 if action == "install" else 0)
+
     def test_point_current(self):
         root = self.t.root / "plugin-a"
         root.mkdir()

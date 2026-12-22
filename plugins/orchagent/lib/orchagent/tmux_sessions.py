@@ -120,6 +120,7 @@ def _reopen(cfg, e, with_line):
         x["status"], x["rcUrl"], x["openedAt"] = "active", None, time.time()
         x.pop("waitingShown", None)
         x.pop("needsShown", None)
+        x.pop("closing", None)
         if with_line:
             x["wokenAt"] = time.time()
         if cwd != x.get("cwd"):
@@ -132,7 +133,7 @@ def _reopen(cfg, e, with_line):
         log.warning("could not reopen %s: %s", e["tmux"], ex)
         _update(cfg, e["key"], None, lambda x: x.update(status=e.get("status")))
         return f"couldn't reopen it: {ex}"
-    _update(cfg, e["key"], "reopened")
+    _update(cfg, e["key"], "reopened", lambda x: x.pop("ended", None))
     return ""
 
 
@@ -368,8 +369,11 @@ def _read_rc_url(cfg, e):
 
 def close_idle(cfg, now: float) -> list[str]:
     """Close sessions that reported done and have been idle for two hours with nobody attached. They stay active:
-    the next message reopens the conversation. Returns the keys closed."""
+    the next message reopens the conversation. Returns the keys closed. Also ends retired and removed ones (close_released)."""
     closed = []
+    for e in sessions.entries(cfg):
+        if e.get("closing") and e.get("status") in ("retired", "removed"):
+            close_released(cfg, e["key"])
     for e in _entries(cfg):
         if not _finished(cfg, e, now):
             continue
@@ -394,6 +398,83 @@ def _finished(cfg, e, now):
                 # openedAt: just reopened, its hooks may not have run yet
                 and seen and now - max(seen, e.get("openedAt") or 0) >= CLOSE_SECONDS and not _has_mail(cfg, e)
                 and not any(i.get("sessionId") in sessions.lineage(e) for i in queue.list(cfg, "open")))
+
+
+def _unfinished(cfg, e) -> str:
+    """The work that the session's process still has: how it ended, if it has ended. "" when it is idle."""
+    live = sessions.live_get(cfg, e["sessionId"])
+    turn, end = store.parse_ts(live.get("turnStartedAt")), store.parse_ts(live.get("turnEndedAt"))
+    if not launcher._turn_started_since(cfg, e, 1):
+        return "before its first turn"
+    if e.get("wokenAt") and not launcher._turn_started_since(cfg, e, e["wokenAt"]):
+        return "before it began on its message"
+    return "in the middle of a turn" if turn and (not end or end < turn) else ""
+
+
+def _is_gone(cfg, e):
+    process = e.get("process") or {}
+    return not sessions.is_running(process.get("pid"), process.get("started")) and not _elsewhere(cfg, e) and \
+        tmuxctl.gone(e["tmux"])
+
+
+def note_ended(cfg, now: float) -> None:
+    """Note which sessions' processes ended while they had work to do: no hook says so. The watcher tells the master, and
+    the user when it is offline."""
+    found, locks = {}, []
+    try:
+        for e in _entries(cfg):
+            if e.get("ended"):
+                if _elsewhere(cfg, e):  # the user resumed it in a terminal of their own
+                    _update(cfg, e["key"], None, lambda x: x.pop("ended", None))
+                continue
+            if not _unfinished(cfg, e) or not _is_gone(cfg, e):
+                continue
+            lock = _lock(cfg, e["key"], wait=False)  # held while it is being started
+            if lock is None:
+                continue
+            locks.append(lock)
+            e = launcher.find(cfg, e["key"])
+            how = _unfinished(cfg, e)
+            if e.get("status") == "active" and how and _is_gone(cfg, e):
+                found[e["key"]] = how
+        if not found:
+            return
+        with sessions.registry(cfg) as reg:  # at once, for one line after a restart of the computer
+            for x in reg:
+                if x.get("key") in found:
+                    x["ended"] = {"at": now, "how": found[x["key"]]}
+                    x.setdefault("history", []).append({"ts": store.now(), "event": f"its process ended {found[x['key']]}"})
+                    sessions.live_update(cfg, x["sessionId"], state="ended", needs="", tool="")
+    finally:
+        for lock in locks:
+            lock.close()
+
+
+def reopens(e) -> bool:
+    """Is there a conversation to reopen after its process ended?"""
+    return (e.get("ended") or {}).get("how") != "before its first turn"
+
+
+def close_released(cfg, key) -> bool:
+    """End a session that was retired or removed, if it is idle and nobody is attached: has it ended? If not, close_idle
+    tries again."""
+    lock = _lock(cfg, key, wait=False)
+    if lock is None:
+        return False
+    try:
+        e, now = launcher.find(cfg, key), time.time()
+        if not e or not e.get("closing") or e.get("status") not in ("retired", "removed"):
+            return False
+        if not tmuxctl.gone(e["tmux"]):
+            p = tmuxctl.presence(e["tmux"])
+            if _turn_pending(cfg, e) or _in_turn(sessions.live_get(cfg, e["sessionId"]), now) or p.attached or p.popup or \
+                    not p.known or tmuxctl.busy_on_screen(e["tmux"]) or not tmuxctl.ready_for_input(e["tmux"]):
+                return False
+            tmuxctl.kill(e["tmux"])
+        _update(cfg, key, "closed", lambda x: x.pop("closing", None))
+        return True
+    finally:
+        lock.close()
 
 
 def _elsewhere(cfg, e):

@@ -181,6 +181,54 @@ class CliTest(unittest.TestCase):
         self.assertIn(p["id"], out)
         self.assertIn("touch x", out)
 
+    def test_a_name_that_fits_several_sessions_is_refused(self):
+        for sid, name in (("s1", "old-job"), ("s2", "new-job")):
+            sessions.register(self.cfg, sid, name, str(self.proj), "joined")
+        code, _, err = run_cli("send", "demo-app", "hi", sid=None)
+        self.assertEqual(code, 1)
+        for text in ("2 sessions", "s1  old-job (demo-app)", "s2  new-job (demo-app)"):
+            self.assertIn(text, err)
+        self.assertEqual(mailbox.pending(self.cfg, "s1") + mailbox.pending(self.cfg, "s2"), [])
+        self.assertEqual(run_cli("send", "new-job", "hi", sid=None)[0], 0)
+        self.assertEqual(len(mailbox.pending(self.cfg, "s2")), 1)
+
+    def test_decide_says_how_the_session_was_told(self):
+        sessions.register(self.cfg, "s1", "job", str(self.proj), "joined")
+        for fails in (False, True):
+            it = queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "x"}, category="judge",
+                              rule="judge")
+            with mock.patch.object(cli, "notify_child", return_value={"delivery": "left in its mailbox: gone"}) if fails else \
+                    contextlib.nullcontext():
+                out = run_cli("decide", it["id"], "allow", "ok", sid=None)[1]
+            self.assertIn("session: left in its mailbox: gone" if fails else "session: mailbox", out)
+            self.assertNotIn("notified", out)
+
+    def test_escalating_says_when_the_user_cannot_be_notified(self):
+        for producer, tool, said in ((False, "true", "the watcher isn't running"), (True, "/none", "neither notify-send nor"),
+                                     (True, "true", "orchAgent is notifying")):
+            it = queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "x"}, category="judge")
+            with mock.patch.dict(os.environ, {"ORCH_NOTIFY_SEND": tool}), \
+                    mock.patch("orchagent.events.held", return_value=producer):
+                self.assertIn(said, run_cli("decide", it["id"], "escalate", "x", sid=None)[1])
+
+    def test_snapshot_says_who_has_remote_control(self):
+        sessions.register(self.cfg, "s1", "job", str(self.proj), "background")
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["rc"] = True
+        snap = json.loads(run_cli("snapshot", sid=None)[1])[0]
+        self.assertEqual((snap["remoteControl"], snap["running"], snap["ended"]), (True, None, None))
+
+    def test_setup_says_what_is_missing_and_which_rules_stay(self):
+        self.cfg.policy_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.policy_dir / "policy.toml").write_text('[[rule]]\nname = "floor:orch-control"\ndisabled = true\n')
+        with mock.patch.object(cli.shutil, "which", return_value=None):
+            out = run_cli("setup", "--no-command", sid=None)[1]
+        for text in ("not found: tmux:", "not found: notify-send:", "not found: systemctl:", "not found: Kitty:",
+                     "always stay on: floor:orch-control"):
+            self.assertIn(text, out)
+        with mock.patch.object(cli.shutil, "which", return_value="/bin/x"):
+            self.assertNotIn("not found", run_cli("setup", "--no-command", sid=None)[1])
+
     def test_snapshot_shape(self):
         run_cli("join", "fix login")
         run_cli("status", "working on it")

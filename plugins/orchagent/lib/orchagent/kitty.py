@@ -37,6 +37,12 @@ def record_socket(cfg) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def available(cfg) -> bool:
+    """Could a tab be opened? Kitty may still not answer."""
+    saved = store.read(_path(cfg), None)
+    return cfg.open_tabs != "off" and isinstance(saved, dict) and bool(SOCKET.fullmatch(str(saved.get("socket") or "")))
+
+
 def open_tab(cfg, entry) -> bool:
     """Open a tab with the session and what it needs, leaving the focus where it is. False if that is turned off,
     or no Kitty answers."""

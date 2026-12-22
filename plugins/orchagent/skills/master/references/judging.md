@@ -34,7 +34,8 @@ Each example: the request, its category, the call, and why. Project names are il
 
 - `APPROVAL p40 demo-app Bash: git push origin feat/login (floor:push)`, no delegation → escalate:
   "p40 demo-app: push feat/login to origin?" With a delegation "pushes to feat/* are fine" that lifts
-  `push`, policy already allowed it and you never see it.
+  `push`, policy already allowed it and you never see it. Not in auto mode: there the call reaches you as
+  `APPROVAL … (delegated:d3)`. Check that it is what the delegation covers, then `orch decide <id> allow`.
 - `APPROVAL p41 demo-app Bash: sudo pacman -S jq (floor:sudo)` → escalate, and suggest in the reason that
   a user-space install may do ("p41 demo-app: sudo pacman -S jq? (alternative: a local binary)").
 - A child that waits overnight on a floor item is the failure this system exists to prevent: escalate
@@ -50,7 +51,8 @@ Each example: the request, its category, the call, and why. Project names are il
 ## Changed code (`judge:unreviewed-code`)
 
 Your approval covers the flagged files as they are now. A later change to them is checked again, and reaches you as a
-new request if it is flagged.
+new request if it is flagged. An open request whose code, files or input changed is announced again with its version:
+read it again, and approve it with `orch decide <id> allow --version <n>`.
 
 ## Pushing (only with `[notify] push = true`)
 

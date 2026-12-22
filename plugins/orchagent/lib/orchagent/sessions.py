@@ -10,6 +10,17 @@ from pathlib import Path
 from . import store
 
 
+# what a running Claude Code (2.1.356) puts into its children's environment. The rest of CLAUDE_* is the user's: settings
+# such as CLAUDE_CONFIG_DIR, CLAUDE_CODE_USE_BEDROCK or the models
+_CLAUDES_OWN = re.compile(r"AI_AGENT|CLAUDECODE\w*|CLAUDE_(?:PID|EFFORT|JOB_DIR|PROJECT_DIR|ENV_FILE|(?:PLUGIN|SESSION|AGENT)_\w+)|"
+                          r"CLAUDE_CODE_(?:ENTRYPOINT\w*|EXECPATH|SSE_PORT|(?:CHILD|SESSION|PARENT|MESSAGING|PERSONS|STARTER|REMOTE)_\w+)")
+
+
+def without_claude(env) -> dict:
+    """An environment without what marks a process as run by a Claude session: for a Claude of its own."""
+    return {k: v for k, v in env.items() if not _CLAUDES_OWN.fullmatch(k)}
+
+
 def _registry_path(cfg):
     return cfg.state_dir / "managed.json"
 
@@ -602,6 +613,12 @@ def is_master(cfg, session_id) -> bool:
     return bool(pid) and claude_ancestor_pid(max_depth=2) == pid and is_running(pid, d.get("claudeStarted"))
 
 
+def _asleep() -> float:
+    """How long this machine has been suspended since it started, in seconds."""
+    boot = getattr(time, "CLOCK_BOOTTIME", None)  # Linux: it counts on during a suspend, the monotonic clock doesn't
+    return time.clock_gettime(boot) - time.clock_gettime(time.CLOCK_MONOTONIC) if boot is not None else 0
+
+
 def master_heartbeat(cfg, session=None):
     """`session`: master_session(). Written each time, as the master may write its title over the file."""
     path = cfg.state_dir / "master.json"
@@ -610,6 +627,7 @@ def master_heartbeat(cfg, session=None):
         d.update(session or {})
         d["heartbeat"] = store.now()
         d["heartbeatEpoch"] = time.time()
+        d["asleep"] = _asleep()
         d["pid"] = os.getpid()
         store.write(path, d)
 
@@ -628,6 +646,8 @@ def master_alive_until(cfg) -> float:
         t = store.parse_ts(d.get("heartbeat"))
     if not t:
         return 0
+    if type(d.get("asleep")) in (int, float):  # the time asleep since then doesn't count: nobody could send a heartbeat
+        t += max(0, _asleep() - d["asleep"])
     if type(d.get("pid")) is int and d["pid"]:
         from .queue import pid_alive
         if not pid_alive(d["pid"]):
