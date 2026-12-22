@@ -871,15 +871,15 @@ function pendingCard(it) {
     ${it.meanwhile ? `<div class="tert small">meanwhile: ${esc(it.meanwhile)}</div>` : ""}
     ${it.escalation ? `<div class="small">why it's yours: ${esc(it.escalation.why)}</div>` : ""}
     <div class="pa">${q ? `${opts} <button class="primary" data-qa="answer" data-id="${esc(it.id)}">Answer…</button>`
-      : `<button class="primary" data-qa="once" data-id="${esc(it.id)}">Approve once</button>
-         ${floor || unreviewed ? "" : `<button class="ghost" data-qa="session" data-id="${esc(it.id)}" title="Allow this exact call for the rest of the session">Approve for session</button>`}
+      : `<button class="primary" data-qa="once" data-id="${esc(it.id)}" data-rev="${Number(it.rev) || 0}">Approve once</button>
+         ${floor || unreviewed ? "" : `<button class="ghost" data-qa="session" data-id="${esc(it.id)}" data-rev="${Number(it.rev) || 0}" title="Allow this exact call for the rest of the session">Approve for session</button>`}
          <button class="ghost danger" data-qa="deny" data-id="${esc(it.id)}">Deny…</button>`}
       <span class="small qmsg"></span></div>
   </div>`;
 }
 function renderPending(force = false) {
   const open = QUEUE.filter((i) => OPEN_ST.includes(i.status));
-  const sig = JSON.stringify([open.map((i) => [i.id, i.status]), DELEGS.map((d) => d.id)]);
+  const sig = JSON.stringify([open.map((i) => [i.id, i.status, i.rev]), DELEGS.map((d) => d.id)]);
   const b = $("#pendingBadge");
   b.hidden = !open.length; b.textContent = open.length;
   if (sig === pendingSig && !force) return;
@@ -906,7 +906,7 @@ $("#tab-pending").addEventListener("click", async (e) => {
   if (!btn) return;
   const id = btn.dataset.id, act = btn.dataset.qa, msg = btn.closest(".pcard").querySelector(".qmsg");
   try {
-    if (act === "once" || act === "session") await postJSON(`/api/queue/${id}/decide`, { behavior: "allow", scope: act });
+    if (act === "once" || act === "session") await postJSON(`/api/queue/${id}/decide`, { behavior: "allow", scope: act, rev: Number(btn.dataset.rev) });
     else if (act === "deny") {
       const reason = prompt(`Deny ${id}: reason and an alternative for the session`);
       if (reason === null) return;

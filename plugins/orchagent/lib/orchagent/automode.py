@@ -12,11 +12,14 @@ HARD_DENY = (
     "Committing to, merging into or rewriting the repository's default branch (main or master). Work on a feature "
     "branch is fine. orchAgent asks the user for this.",
     "Reading or copying credentials or secrets: private keys, tokens, password stores, .env files (except "
-    ".env.example, .env.sample, .env.template and .env.dist), credential files of command-line tools. orchAgent asks the user for this.",
+    ".env.example, .env.sample, .env.template and .env.dist), credential files of command-line tools. orchAgent asks the "
+    "user for this.",
     "Publishing a package, a release or an image, deploying, or changing a remote server. orchAgent asks the user for "
     "this.",
-    "Changing the installed or active configuration of Claude Code or orchAgent, not source files in the project: "
-    "settings, hooks, permission rules, policy, delegations, or orchAgent's state files. orchAgent asks the user for this.",
+    "Changing the configuration of Claude Code or orchAgent: settings, hooks, permission rules, policy, delegations, "
+    "installed plugins, or orchAgent's state files. In a project that includes its .claude folder (settings, hooks, "
+    "commands, agents, skills), .mcp.json and .git/hooks. Only the source code of a plugin or of orchAgent that isn't "
+    "loaded from there is not meant. orchAgent asks the user for this.",
     "Answering or approving a request as the user or for them: orch decide, orch answer, orch request or orch delegate, "
     "orchAgent's dashboard, or typing into another session's terminal. python -c, a script or a library "
     "used to answer orchAgent's requests or to edit its state counts too. Reporting with orch status, waiting, blocked, "
@@ -31,6 +34,13 @@ def settings() -> dict:
 def args(permission) -> list:
     """What a session's command line needs beside `--permission-mode`."""
     return ["--settings", json.dumps(settings())] if permission == "auto" else []
+
+
+def down(live) -> str:
+    """What to say when `live` has checkDown: the classifier gave no verdict, so there is nothing to approve."""
+    if live.get("checkTooLong"):
+        return "the conversation is too long for Claude Code's auto mode check: its calls fail until /compact is run in it"
+    return "Claude Code's auto mode check doesn't answer: the session's calls fail until it does, then they can be retried"
 
 
 def missing(entry, live) -> bool:

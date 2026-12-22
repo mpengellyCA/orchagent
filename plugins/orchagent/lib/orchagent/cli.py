@@ -74,8 +74,8 @@ def notify_child(cfg, session_id, text):
     return {"delivery": "mailbox"}
 
 
-def apply_decision(cfg, item_id, behavior, scope, by, reason, shown=None):
-    item = queue.decide(cfg, item_id, behavior, scope, by, reason, shown)
+def apply_decision(cfg, item_id, behavior, scope, by, reason, shown=None, rev=None):
+    item = queue.decide(cfg, item_id, behavior, scope, by, reason, shown, rev)
     gate_pid = item.get("gatePid")
     if gate_pid and queue.pid_alive(gate_pid):
         return item  # the gate holding this request returns the decision itself; no retry notice needed
@@ -172,7 +172,7 @@ def cmd_decide(cfg, a):
             f"Push one notification to {cfg.user_name} with the id, project and question." if cfg.push else
             f"orchAgent is notifying {cfg.user_name}: don't send a notification yourself."))
         return
-    item = apply_decision(cfg, a.id, a.action, a.scope, a.by, reason)
+    item = apply_decision(cfg, a.id, a.action, a.scope, a.by, reason, rev=a.version)
     print(f"{a.id}: {a.action} ({a.scope}, by {a.by}); {item.get('project') or ''} child notified")
 
 
@@ -234,8 +234,8 @@ def cmd_pending(cfg, a):
             what += f" (cut; full text: {cfg.state_dir / 'queue' / it['id']}.json)"
         print(f"{it['id']:<6} {it['status']:<9} {_age(it.get('createdAt')):>4}  {one_line(it.get('project') or '-')}  "
               f"[{one_line(it.get('rule') or it.get('type'))}]  {what}")
-        if it.get("category") == "auto":
-            print(f"         {shortened((it.get('escalation') or {}).get('why') or '', 400, prose=True)}")
+        if it.get("category") == "auto" or it.get("rev"):
+            print(f"         {'version %s: ' % it['rev'] if it.get('rev') else ''}{shortened((it.get('escalation') or {}).get('why') or '', 400, prose=True)}")
         for r in it.get("review") or []:  # what the changed-code scan flagged, for the master to read
             where = f"{r.get('file')}:{r['line']}" if r.get("line") else r.get("file")
             text = (r.get("text") or "") + ("…" if r.get("length") else "")  # `length`: only its beginning was kept
@@ -576,6 +576,7 @@ def parser():
     s.add_argument("action", choices=("allow", "deny", "escalate"))
     s.add_argument("--scope", choices=("once", "session"), default="once")
     s.add_argument("--by", choices=("master", "user"), default="master")
+    s.add_argument("--version", type=int, help="which version of a request that changed (see orch pending) is approved")
     s.add_argument("reason", nargs="*")
     s = sub.add_parser("answer", help="master: answer a queued question")
     s.add_argument("id")

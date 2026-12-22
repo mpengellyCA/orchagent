@@ -187,7 +187,8 @@ class H(BaseHTTPRequestHandler):
                     return self.send(400, {"error": "the dashboard decides; escalation is the master's"})
                 item = cli.apply_decision(CFG, item_id, behavior, b.get("scope") or "once", "user",
                                           (b.get("reason") or "").strip() or ("approved on the dashboard"
-                                                                              if behavior == "allow" else "denied on the dashboard"))
+                                                                              if behavior == "allow" else "denied on the dashboard"),
+                                          rev=b.get("rev"))
             elif action == "answer":
                 text = (b.get("text") or "").strip()
                 if not text:

@@ -205,9 +205,8 @@ class Watcher:
         """Say once, also over restarts, that a session isn't in the auto mode it was started in: when that lasts for a
         minute or into another turn. Once it was back in auto mode, it is said again."""
         if live.get("checkDown"):
-            self._emit(out, ("check", live["checkDown"], e.get("key")), f"AUTO_OFF {label}: Claude Code's auto mode check "
-                       f"doesn't answer in {_name(e.get('name'))}: its calls fail until it does, and it may retry them "
-                       "later. There is nothing to approve")
+            self._emit(out, ("check", live["checkDown"], e.get("key")), f"AUTO_OFF {label}: {automode.down(live)}. "
+                       "There is nothing to approve")
         from . import sessions
 
         def said(at):

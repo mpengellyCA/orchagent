@@ -65,8 +65,8 @@ class EarlyGateBase(unittest.TestCase):
     def items(self):
         return queue.list(self.cfg)
 
-    def decide(self, behavior="allow", scope="once", by="master", reason="routine", which=-1):
-        return cli.apply_decision(self.cfg, self.items()[which]["id"], behavior, scope, by, reason)
+    def decide(self, behavior="allow", scope="once", by="master", reason="routine", which=-1, **kw):
+        return cli.apply_decision(self.cfg, self.items()[which]["id"], behavior, scope, by, reason, **kw)
 
     def deciding(self, *a, at=3, **kw):
         return FakeTime(lambda n: self.decide(*a, **kw) if n == at else None)

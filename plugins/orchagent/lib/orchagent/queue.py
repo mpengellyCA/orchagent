@@ -146,7 +146,23 @@ def _check_shown(item, shown):
         raise Changed(f"{item['id']} is no longer open ({item.get('status')})")
     own = ("status", "gatePid", "gateEarly", "judged")
     if any(item.get(k) != shown.get(k) for k in (item.keys() | shown.keys()) - set(own)):
-        raise Changed(f"{item['id']} changed since it was shown")
+        raise Changed(f"{item['id']} changed since it was shown: read it again")
+
+
+def revise(cfg, item_id, why, **fields) -> bool:
+    """What an open item's call would do has changed: say so on it, and count up its `rev`. Then an approval of what it was
+    before is refused (see decide). False when it is no longer open."""
+    done = []
+
+    def apply(item):
+        if item.get("status") in OPEN:
+            item.update(fields, rev=item.get("rev", 0) + 1)
+            escalation = item.setdefault("escalation", {"why": "", "by": "gate", "at": store.now()})
+            if why not in escalation["why"]:
+                escalation["why"] = f"{why}. {escalation['why']}".strip()
+            done.append(True)
+    _update(cfg, item_id, apply)
+    return bool(done)
 
 
 def _from_blocked_auto(item):
@@ -155,8 +171,9 @@ def _from_blocked_auto(item):
         item["category"] = "auto"
 
 
-def decide(cfg, item_id, behavior, scope, by, reason, shown=None) -> dict:
-    """`shown`: the item as the user saw it. Changed is raised unless it is still open and the same."""
+def decide(cfg, item_id, behavior, scope, by, reason, shown=None, rev=None) -> dict:
+    """`shown`: the item as the user saw it. Changed is raised unless it is still open and the same. Who has only seen its
+    text gives its `rev`: an approval needs that of an item that was revised."""
     if behavior not in ("allow", "deny"):
         raise ValueError("behavior must be allow or deny")
     if scope not in ("once", "session"):
@@ -167,6 +184,9 @@ def decide(cfg, item_id, behavior, scope, by, reason, shown=None) -> dict:
     def apply(item):
         if shown is not None:
             _check_shown(item, shown)
+        elif behavior == "allow" and item.get("status") in OPEN and (rev or 0) != item.get("rev", 0):
+            raise Changed(f"{item_id} changed since it was filed: read it again and approve version {item.get('rev', 0)} "
+                          "(orch pending shows it; orch decide takes --version)")
         _from_blocked_auto(item)
         if item.get("type") != "permission":
             raise ValueError(f"{item_id} is a question, not a permission request: answer it with `orch answer`")
@@ -225,7 +245,8 @@ def escalate(cfg, item_id, why, by="gate") -> dict:
         _from_blocked_auto(item)
         item["status"] = "escalated"
         before = (item.get("escalation") or {}).get("why")
-        both = f"{why} ({before})" if item.get("category") == "auto" and before else why  # what auto mode said counts
+        # what auto mode said counts, and what has changed
+        both = f"{why} ({before})" if before and (item.get("category") == "auto" or item.get("rev")) else why
         item["escalation"] = {"why": both, "by": by, "at": store.now()}
 
     item = _update(cfg, item_id, apply)

@@ -14,7 +14,7 @@ import threading
 import time
 from typing import NamedTuple
 
-from . import cli, kitty, queue, sessions, store, tmux_sessions, tmuxctl
+from . import automode, cli, kitty, queue, sessions, store, tmux_sessions, tmuxctl
 from .gate import ASKED_RULE
 from .request_screen import shortened
 
@@ -126,8 +126,7 @@ def _needs(cfg, now):
                             at))
         down = store.parse_ts(live.get("checkDown"))
         if down and now - down < DOWN_SECONDS:
-            out.append(Need(f"check:{e.get('key')}:{live['checkDown']}", e, "Claude Code's auto mode check doesn't answer: "
-                            "the session's calls fail until it does", down))
+            out.append(Need(f"check:{e.get('key')}:{live['checkDown']}", e, automode.down(live), down))
         if e.get("trustAsked"):
             out.append(Need(f"trust:{e.get('key')}:{e['trustAsked']}", e, "it hasn't started: Claude Code asks whether to "
                             "trust its folder. Open the session to answer", e["trustAsked"]))

@@ -10,6 +10,7 @@ What a delegation lifts from the floor is the master's to decide there.
 """
 import functools
 import hashlib
+import json
 import os
 import re
 import signal
@@ -48,14 +49,22 @@ MIXED = ("orchAgent: the master may approve {rule} here, but this command also d
          "Nothing ran. Run the delegated command by itself, and the rest as a call of its own.")
 MOVED_ON = ("orchAgent: request {id} was decided, but what this call would do changed while it waited. Nothing ran. Retry "
             "the same call: it is checked again.")
-MAX_FILES, MAX_LOOKS = 64, 50_000  # files and folders a command may name, and paths tried to find them
-MAX_HASHED = 8 * 1024 * 1024       # bytes; a larger file is known by its inode's state instead
+TOO_MANY = ("orchAgent: this command names too many files to approve; split it. Nothing ran, and no request was filed.")
+MAX_NAMED, MAX_LOOKS = 5000, 500_000  # files and folders a command may name, and paths tried to find them
+# files whose content is compared, and up to how many bytes; others are known by their inode's state
+MAX_HASHED_FILES, MAX_HASHED = 64, 8 * 1024 * 1024
+NODE_ENDS = (".js", ".cjs", ".mjs", ".json", ".node", ".ts", ".tsx", ".jsx")
 APPROVAL_SECONDS = 24 * 3600       # how long the user's approval of a floor or auto item waits for its call
 ASKED_RULE = "auto:asked"
 OWN_REPORT = {"allow:orch-report"}
-# the whole of what Claude Code 2.1.355 says when its classifier gave no verdict. Any other reason counts as a block
+# the whole of what Claude Code 2.1.356 says when its classifier gave no verdict. Any other reason counts as a block
 NO_VERDICT = re.compile(r"(Classifier unavailable( - blocking for safety)?|"
                         r"Auto mode could not evaluate this action( and is blocking it for safety)?)\.?\s*")
+TOO_LONG = re.compile(r"Auto mode classifier transcript exceeded context window, so this action was not reviewed and did "
+                      r"not run\.?( Nobody can approve it here\.)?( Shorten the conversation or start a new session to "
+                      r"continue\.)?\s*")
+TOO_LONG_CHILD = ("[orchAgent] This conversation is too long for auto mode's check: your calls aren't reviewed and don't run. "
+                  "It won't pass by waiting. Run /compact if you can; if not, end your turn and ask {user} to. They were told.")
 NO_VERDICTS, NO_VERDICT_SECONDS, NO_VERDICT_AGAIN = 3, 300, 3600  # so many in so long are said, once an hour
 ASKED = ("auto mode asks before this call: it paused after several blocks, or a protected path or one of your ask rules "
          "is involved")
@@ -186,52 +195,106 @@ def _auto(event):
     return event.get("permission_mode") == "auto"
 
 
-def _file_state(path):
-    st = os.stat(path)
-    if st.st_size <= MAX_HASHED:
+def _file_state(path, read=True):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return "gone"
+    if read and st.st_size <= MAX_HASHED:
         try:
             with open(path, "rb") as fh:
                 return hashlib.sha256(fh.read(MAX_HASHED + 1)).hexdigest()
-        except PermissionError:  # for `sudo cat x`
+        except OSError:  # it may be readable for the call, as in `sudo cat x`
             pass
     return f"{st.st_ino} {st.st_size} {st.st_mtime_ns} {st.st_ctime_ns}"
 
 
+def _names(command):
+    """The words of a command that may name a file, and what an interpreter makes of them: `python -m a.b`, `node dir`."""
+    names = {}
+    for seg in [command, *map(str, policy.segments(command))]:
+        words = [re.sub(r"^\d*[<>&|]+", "", re.sub(r"\$(PWD\b|\{PWD\})", ".", re.sub(
+            r"\$(HOME\b|\{HOME\})", lambda m: os.path.expanduser("~"), w))) for w in policy._words(seg) or seg.split()]
+        tools = [os.path.basename(w) for w in words]
+        python = any(re.fullmatch(r"(python|pypy)[\d.]*", t) for t in tools)
+        node = any(t in ("node", "nodejs", "bun", "deno", "tsx", "ts-node") for t in tools)
+        own = []
+        for w, following in zip(words, [*words[1:], ""]):
+            value = w.partition("=")[2]
+            # `--file=x`, `-fx`, `@x`, `x::test`
+            own += w, value, w[2:] if w[:1] == "-" else "", w.lstrip("@"), value.lstrip("@"), w.partition("::")[0]
+            m = python and re.fullmatch(r"-[A-Za-z]*?m(.*)", w)
+            if m:
+                parts = (m[1] or following).split(".")
+                own += ["/".join(parts) + ".py", *("/".join(parts[:n + 1]) + "/__init__.py" for n in range(len(parts))),
+                        "/".join(parts) + "/__main__.py"]
+        ends = ["/__main__.py"] * python + [d + e for d in ("", "/index") for e in NODE_ENDS] * node + \
+            ["/package.json"] * node
+        names.update(dict.fromkeys([*own, *(n + end for n in own if n for end in ends)]))
+    return [n for n in names if n and len(n) <= 4096]
+
+
+def _named(command, cwd):
+    """The files and folders a command names, resolved through links; None if there are too many. A name may be below any
+    folder that the command names: it can `cd` there."""
+    absolute, dotted, plain = [], [], {}
+    for name in map(os.path.expanduser, _names(command)):
+        first = name.split("/")[0]
+        if not first:
+            absolute.append(name)
+        elif first in (".", ".."):
+            dotted.append(name)
+        else:
+            plain.setdefault(first, []).append(name)
+    found, folders, looks = set(), [cwd], 0
+    for folder in folders:  # it grows
+        there = plain
+        if len(plain) > 100:  # many words, as in a heredoc: only those that are there
+            try:
+                entries = os.listdir(folder)
+                looks += len(entries)
+                there = plain.keys() & set(entries)
+            except OSError:
+                pass
+        names = [*absolute, *dotted, *(n for first in there for n in plain[first])]
+        absolute = []
+        looks += len(names)
+        if looks > MAX_LOOKS:
+            return None
+        for name in names:
+            path = os.path.join(folder, name)
+            if not os.path.exists(path):
+                continue
+            real = os.path.realpath(path)
+            if real in found or real.startswith(("/proc/", "/sys/")):
+                continue
+            found.add(real)
+            if len(found) > MAX_NAMED:
+                return None
+            if os.path.isdir(real):
+                folders.append(real)
+    return sorted(found)
+
+
 def _files(tool, inp, cwd):
-    """What a call names on disk, resolved through links: a file tool's target, and for Bash each file and folder that is
-    a word of the command, with the state of the files. None (it can't be told) equals nothing. Not seen: what those files
-    load in turn, globs, and names the shell puts together."""
+    """What a call names on disk, as one value to compare: a file tool's target, resolved through links, and for Bash a
+    digest of the files and folders the command names and the state of those files. None: too many to approve. Not seen:
+    what those files load in turn, what is in a folder, globs, and names the shell puts together from other variables."""
     if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
         p = next((inp[k] for k in policy.FILE_KEYS if isinstance(inp.get(k), str)), "")
-        return {os.path.realpath(os.path.join(cwd, os.path.expanduser(p))): ""}
+        return os.path.realpath(os.path.join(cwd, os.path.expanduser(p)))
     if tool != "Bash":
-        return {}
-    command, names = str(inp.get("command") or ""), {}
-    for seg in [command, *map(str, policy.segments(command))]:
-        for w in policy._words(seg) or seg.split():
-            w = re.sub(r"^\d*[<>&|]+", "", w)
-            # `--file=x`, `-fx`, `@x`, `x::test`
-            names.update(dict.fromkeys((w, w.partition("=")[2], w[2:] if w[:1] == "-" else "", w.lstrip("@"),
-                                        w.partition("=")[2].lstrip("@"), w.partition("::")[0])))
-    found, folders, looks = {}, [cwd], 0
-    try:
-        for folder in folders:  # it grows: the command may `cd` into any folder it names
-            for name in names:
-                looks += 1
-                if looks > MAX_LOOKS or len(found) == MAX_FILES:
-                    return None
-                path = os.path.join(folder, os.path.expanduser(name))
-                if not name or len(name) > 4096 or not os.path.exists(path):
-                    continue
-                real = os.path.realpath(path)
-                if real in found or real.startswith(("/proc/", "/sys/")):
-                    continue
-                found[real] = _file_state(real) if os.path.isfile(real) else ""
-                if os.path.isdir(real):
-                    folders.append(real)
-    except (OSError, ValueError):
+        return ""
+    named = _named(str(inp.get("command") or ""), cwd)
+    if named is None:
         return None
-    return found
+    states = [(p, "" if os.path.exists(p) and not os.path.isfile(p) else _file_state(p, n < MAX_HASHED_FILES))
+              for n, p in enumerate(named)]
+    return hashlib.sha256(json.dumps(states).encode()).hexdigest()
+
+
+def _too_many(tool, inp, cwd):
+    return tool == "Bash" and _named(str(inp.get("command") or ""), cwd) is None
 
 
 def _compare(tool, inp, cwd):
@@ -266,17 +329,38 @@ def _create(cfg, ctx, fp, category, rule, **extra):
                         files=_files(tool, inp, cwd), fingerprint=fp, category=category, rule=rule, **extra)
 
 
+def _open_item(cfg, ctx, fp, category):
+    """The open floor or auto item for this very call. If a file it names changed since, then the item says so and takes
+    the files as they are now, and an answer to what it was before is refused (queue.revise)."""
+    sid, entry, cwd, tool, inp, project = ctx
+    compare = _compare(tool, inp, cwd)
+    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), category, compare)
+    if item and compare(item) == "changed":
+        files = _files(tool, inp, cwd)
+        if files is not None and not queue.revise(cfg, item["id"], "a file it names has changed since", files=files):
+            return None  # decided meanwhile
+    return item and queue.get(cfg, item["id"])
+
+
 def _review_item(cfg, ctx, fp, extra):
-    """The open item for a run of changed code that was flagged. If the master wasn't asked about this code yet, then the
-    user's earlier approvals of the call were for other code: they no longer count."""
+    """The open item for a run of changed code that was flagged. If the user wasn't asked about this code yet, then an open
+    item of theirs for the call says so now, and their earlier approvals were for other code: they no longer count."""
     sid, entry, cwd, tool, inp, project = ctx
     item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), "judge")
     if item and item.get("reviewHashes") == extra["reviewHashes"]:
         return item
     ids = sessions.lineage(entry) | {sid}
-    for it in queue.list(cfg, "decided"):
-        if it.get("fingerprint") == fp and it.get("sessionId") in ids and it.get("category") in queue.USER_ONLY and \
-                not it.get("consumed") and not _denied(it):
+    hashes = extra["reviewHashes"]
+    for it in queue.list(cfg):
+        if it.get("fingerprint") != fp or it.get("sessionId") not in ids or it.get("category") not in queue.USER_ONLY or \
+                it.get("codeHashes") == hashes:
+            continue
+        if it.get("status") in queue.OPEN and _compare(tool, inp, cwd)(it) and \
+                queue.revise(cfg, it["id"], f"code it runs has changed since, and the check flagged it: "
+                             f"{store.cut(extra['reviewSummary'], 300)}", codeHashes=hashes, files=_files(tool, inp, cwd)):
+            continue
+        it = queue.get(cfg, it["id"]) or it
+        if it.get("status") == "decided" and not it.get("consumed") and not _denied(it):
             queue._update(cfg, it["id"], lambda i: i.update(codeChanged=True))
     if item and queue.update_open(cfg, item["id"], extra):  # the code changed since it was queued
         return item
@@ -307,7 +391,7 @@ def _users_again(cfg, ctx, fp):
     was denied, or approved as something else than it is now. Else None. Otherwise a session could try until the
     classifier, or the master in another mode, lets it through."""
     sid, entry, cwd, tool, inp, project = ctx
-    item = _held_for_user(cfg, sid, entry, fp)
+    item = _open_item(cfg, ctx, fp, "auto") or _held_for_user(cfg, sid, entry, fp)
     if item:
         return item
     ids, compare = sessions.lineage(entry), _compare(tool, inp, cwd)
@@ -346,8 +430,8 @@ def _file_stopped(cfg, ctx, fp, why):
     lineage = sessions.lineage(entry) - {sid}
     same = _same_call(tool, inp, cwd)
     with store.locked(cfg.state_dir / "locks" / "auto-blocked", None, write=False):  # parallel calls
-        item = queue.find_open(cfg, sid, fp, lineage, "auto", same)
-        if item or queue.find_decision(cfg, sid, fp, lineage, _past_classifier(same)):
+        item = _open_item(cfg, ctx, fp, "auto")
+        if item or queue.find_decision(cfg, sid, fp, lineage, _past_classifier(same)) or _too_many(tool, inp, cwd):
             return item
         return _create(cfg, ctx, fp, "auto", "auto:blocked", status="escalated",
                        escalation={"why": why, "by": "gate", "at": store.now()})
@@ -443,6 +527,8 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
     branch, v = check()
     if v.category == "deny":
         return _pr_out("deny", f"orchAgent policy never allows this ({v.rule}). Find another way.")
+    if (auto or v.category == "floor") and _too_many(tool, inp, cwd):
+        return _pr_out("deny", TOO_MANY)
     extra = {}
     if review.runs_code(v) and \
             not review.just_checked(cfg, sid, fp, event.get("tool_use_id")):
@@ -452,7 +538,7 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
             v = policy.Verdict("judge", review.RULE)
     if auto and v.category != "floor" and not extra:  # Claude Code wants a yes: from the user, also for routine calls
         # but for the session's own reports: the user would hear of nothing while auto mode is paused
-        if v.category != "allow" or not {v.rule, *v.allows} <= OWN_REPORT or _held_for_user(cfg, sid, entry, fp) or \
+        if v.category != "allow" or not {v.rule, *v.allows} <= OWN_REPORT or _writes_file(inp.get("command")) or _held_for_user(cfg, sid, entry, fp) or \
                 _denied(queue.newest(cfg, sid, fp, sessions.lineage(entry), "auto") or {}):
             v = policy.Verdict("auto", ASKED_RULE)
     if held and v.category != "floor" and not _user_present(cfg, sid):
@@ -471,8 +557,8 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
 
     # 4. queue it (one open item per fingerprint)
     item = _review_item(cfg, ctx, fp, extra) if extra else \
-        queue.find_open(cfg, sid, fp, sessions.lineage(entry), v.category,
-                        same if v.category in queue.USER_ONLY else None) or \
+        (_open_item(cfg, ctx, fp, v.category) if v.category in queue.USER_ONLY else
+         queue.find_open(cfg, sid, fp, sessions.lineage(entry), v.category)) or \
         _create(cfg, ctx, fp, v.category, v.rule)
 
     if v.category == "floor":  # needs the user: never held
@@ -656,6 +742,13 @@ INBOX_RO = ("orchAgent: the inbox agent is read-only and this {what}. If the req
             "and end with STATUS: needs_approval.")
 
 
+def _writes_file(command):
+    """Does a redirection in it write a file?"""
+    command = str(command or "")
+    return any(t not in ("/dev/null", "/dev/stdout", "/dev/stderr") for seg in policy.segments(command) or [command]
+               for t in policy._redirect_targets(str(seg)))
+
+
 def _inbox_read_only(cfg, tool, inp, cwd):
     """Why the read-only inbox agent may not make this call, or None. Its allowed-tools list is by prefix
     (`Bash(git log:*)` also allows `git log --output=…`), so the gate checks what it actually runs."""
@@ -668,11 +761,10 @@ def _inbox_read_only(cfg, tool, inp, cwd):
         if v.category != "allow" or not ({v.rule} | set(v.allows)) <= INBOX_READ_RULES:
             return f"isn't a read-only command ({v.rule})"
         # it runs in the state folder, which the policy counts as its "repo": no file output at all
+        if _writes_file(cmd):
+            return "writes a file (a redirection)"
         for seg in policy.segments(cmd) or [cmd]:
-            text = seg if isinstance(seg, str) else str(seg)
-            if any(t not in ("/dev/null", "/dev/stdout", "/dev/stderr") for t in policy._redirect_targets(text)):
-                return "writes a file (a redirection)"
-            words = policy._words(text) or []
+            words = policy._words(str(seg)) or []
             if words and os.path.basename(words[0]) in ("tee", "sponge", "dd", "cp", "mv", "install", "ln",
                                                         "touch", "mkdir", "rm", "truncate"):
                 return f"writes files ({words[0]})"
@@ -817,6 +909,8 @@ def _checked(cfg, event, ctx):
         if is_interactive(entry):
             return v, _ptu_out("ask", f"orchAgent couldn't check this call ({v.rule})")
         return v, _ptu_out("deny", UNCHECKED_BG.format(why=v.rule))
+    if (v.category == "floor" or _auto(event)) and _too_many(tool, inp, cwd):  # auto: before the classifier blocks it
+        return v, _ptu_out("deny", TOO_MANY)
     if review.runs_code(v):
         rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch or None)
         if not rv:
@@ -856,7 +950,7 @@ def _checked(cfg, event, ctx):
                        accept=lambda h: h.get("category") == "floor" and (_denied(h) or same(h)))
     if hit:
         return v, _ptu_decision(hit)
-    item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), "floor", same) or \
+    item = _open_item(cfg, ctx, fp, "floor") or \
         _create(cfg, ctx, fp, "floor", v.rule)
     if item.get("status") != "escalated":
         item = queue.escalate(cfg, item["id"], f"floor: {v.rule}")
@@ -876,20 +970,25 @@ def permission_denied(cfg, event):
     if not ctx:
         return None
     reason = str(event.get("reason") or "no reason given")
-    if NO_VERDICT.fullmatch(reason):
-        return _no_verdict(cfg, ctx[0])
+    if NO_VERDICT.fullmatch(reason) or TOO_LONG.fullmatch(reason):
+        return _no_verdict(cfg, ctx[0], bool(TOO_LONG.fullmatch(reason)))
     return _file_stopped(cfg, ctx, queue.fingerprint(ctx[3], ctx[4]), f"auto mode blocked it: {store.cut(reason, 500)}")
 
 
-def _no_verdict(cfg, sid):
+def _no_verdict(cfg, sid, too_long):
     """Note it in the live state. After several in a short time, `checkDown` tells the watcher, which tells the master and
-    the user."""
+    the user (see automode.down). At once if the conversation is `too_long` for the check: waiting doesn't help."""
     now = time.time()
     with store.locked(cfg.state_dir / "live" / f"{sid}.json", {}) as d:
         recent = [t for t in d.get("noVerdict") or [] if 0 <= now - t < NO_VERDICT_SECONDS] + [now]
         d["noVerdict"] = recent[-NO_VERDICTS:]
-        if len(recent) >= NO_VERDICTS and now - (store.parse_ts(d.get("checkDown")) or 0) > NO_VERDICT_AGAIN:
-            d["checkDown"] = store.now()
+        tell = (too_long or len(recent) >= NO_VERDICTS) and (
+            bool(d.get("checkTooLong")) != too_long or now - (store.parse_ts(d.get("checkDown")) or 0) > NO_VERDICT_AGAIN)
+        if tell:
+            d.update(checkDown=store.now(), checkTooLong=too_long)
+    if tell and too_long:
+        from . import cli
+        cli.notify_child(cfg, sid, TOO_LONG_CHILD.format(user=cfg.user_name))
 
 
 def ran(cfg, event):

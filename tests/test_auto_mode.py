@@ -232,6 +232,20 @@ class BlockedTest(AutoBase):
             self.block(self.event(f"touch {n}"), reason=reason)
             self.assertEqual(len(self.items()), n)
 
+    def test_a_conversation_too_long_for_the_check(self):
+        text = ("Auto mode classifier transcript exceeded context window, so this action was not reviewed and did not run. "
+                "Nobody can approve it here. Shorten the conversation or start a new session to continue.")
+        for _ in range(3):
+            self.block(reason=text)
+        self.assertEqual(self.items(), [])
+        note, = self.notices  # at the first one, once
+        self.assertIn("/compact", note)
+        self.assertIn("alice", note)
+        self.assertIn("/compact", automode.down(sessions.live_get(self.cfg, "s1")))
+        self.block(reason="Classifier unavailable")
+        self.block(reason=text + " Also: it deletes files")
+        self.assertEqual(len(self.items()), 1)
+
     def test_denied_by_the_user_stays_the_users_in_another_mode(self):
         for run in (self.pre, self.pr):
             with self.subTest(run.__name__):
@@ -573,7 +587,11 @@ class ReviewTest(AutoBase):
         self.block(self.call)
         self.flagged = True
         self.pre(self.call)
-        self.decide(by="user", which=0)
+        with self.assertRaisesRegex(queue.Changed, "read it again"):
+            self.decide(by="user", which=0)
+        why = self.items()[0]["escalation"]["why"]
+        self.assertTrue("code it runs has changed" in why and REASON in why, why)
+        self.decide(by="user", which=0, rev=1)
         self.assertEqual(self.verdict(self.pre(self.call))[0], "deny")  # the master hasn't reviewed it yet
         self.decide(which=1)
         self.assertEqual(self.verdict(self.pre(self.call))[0], "allow")
@@ -593,7 +611,7 @@ class ReviewTest(AutoBase):
                 self.assertEqual(self.pr_verdict(self.pr(ev))[0], "deny")
                 self.flagged = True
         self.flagged = False
-        self.decide(by="user", which=0)
+        self.decide(by="user", which=0, rev=1)
         self.assertEqual(self.pr_verdict(self.pr({**self.call, "permission_mode": "acceptEdits"}))[0], "allow")
 
     def test_the_users_approval_of_changed_code_in_another_folder(self):
@@ -657,7 +675,9 @@ class AskedTest(AutoBase):
             with self.subTest(cmd):
                 self.assertEqual(self.pr_verdict(self.pr(self.event(cmd)))[0], "allow")
         self.assertEqual(self.items(), [])
-        for cmd in ("orch status x && ls", "orch decide p1 allow"):
+        self.assertEqual(self.pr_verdict(self.pr(self.event("orch status 'a > b' 2>&1 >/dev/null")))[0], "allow")
+        for cmd in ("orch status x && ls", "orch decide p1 allow", "orch status x > notes", "{ orch status x; } >> notes",
+                    "orch status x 2> notes"):
             with self.subTest(cmd):
                 self.assertEqual(self.pr_verdict(self.pr(self.event(cmd)))[0], "deny")
         ev = self.event("orch done x")
@@ -893,13 +913,101 @@ class SameCallTest(AutoBase):
     def test_a_script_that_was_not_there(self):
         self.changed(self.event("bash new.sh"), lambda: (self.repo / "new.sh").write_text("x"))
 
-    def test_too_many_files_never_match(self):
-        for i in range(gate.MAX_FILES + 1):
+    def many(self, n):
+        for i in range(n):
             (self.repo / f"f{i}").write_text("x")
-        ev = self.event("touch " + " ".join(f"f{i}" for i in range(gate.MAX_FILES + 1)))
-        self.block(ev)
-        self.decide(by="user")
-        self.assertEqual(self.verdict(self.pre(ev))[0], "deny")
+        return " ".join(f"f{i}" for i in range(n))
+
+    def test_many_files(self):
+        names = self.many(gate.MAX_HASHED_FILES + 6)
+        for cmd in (f"touch {names}", f"sudo touch {names}"):
+            with self.subTest(cmd[:9]):
+                ev = self.event(cmd)
+                self.changed(ev, lambda: (self.repo / "f69").write_text("y"))  # one that isn't read
+                n = len(self.items())
+                self.pre(ev) or self.block(ev)
+                self.pre(ev)
+                self.assertEqual(len(self.items()), n + 1)
+                self.decide(by="user")
+                self.assertEqual(self.verdict(self.pre(ev))[0], "allow")
+
+    def test_many_words_and_folders(self):
+        for d in ("src", "tests", "lib", "a", "is", "the", "of", "to", "in", "for", "and"):
+            (self.repo / d).mkdir()
+        body = " ".join(f"word{i}" for i in range(4500)) + " src tests lib a is the of to in for and"
+        self.assertTrue(gate._files("Bash", {"command": f"cat > notes.txt <<'E'\n{body}\nE"}, str(self.repo)))
+
+    def test_too_many_files_are_refused_at_once(self):
+        cmd = self.many(80)
+        with mock.patch.object(gate, "MAX_NAMED", 70):
+            for ev in (self.event(f"touch {cmd}"), self.event(f"sudo touch {cmd}"),
+                       self.event(f"sudo touch {cmd}", mode="acceptEdits")):
+                for out in (self.verdict(self.pre(ev)), self.pr_verdict(self.pr(ev))):
+                    self.assertEqual(out[0], "deny")
+                    self.assertIn("too many files to approve", out[1])
+                self.block(ev)
+            self.assertEqual(self.items(), [])
+
+    def test_a_file_that_vanishes_during_the_check(self):
+        f = self.repo / "job"
+        f.write_text("1")
+        with mock.patch.object(gate.os, "stat", side_effect=FileNotFoundError):
+            self.assertEqual(gate._file_state(str(f)), "gone")
+
+    def test_changed_while_the_item_is_open(self):
+        f = self.repo / "job.py"
+        for cmd in ("python3 job.py", "sudo ./job.py"):
+            for mode in ("auto", "acceptEdits"):
+                with self.subTest(cmd, mode=mode):
+                    f.write_text("1")
+                    n, ev = len(self.items()), self.event(cmd, mode=mode)
+                    if "sudo" in cmd:
+                        self.pre(ev)
+                    else:
+                        self.block(ev)
+                    old = self.items()[-1]
+                    f.write_text("2")
+                    self.assertEqual(self.verdict(self.pre(ev))[0], "deny")
+                    self.pre(ev)
+                    self.block(ev) if "sudo" not in cmd else None
+                    self.assertEqual(len(self.items()), n + 1)
+                    item = self.items()[-1]
+                    self.assertEqual((item["id"], item["rev"]), (old["id"], 1))
+                    self.assertEqual(item["escalation"]["why"].count("has changed since"), 1)
+                    self.assertIn(old["escalation"]["why"], item["escalation"]["why"])
+                    for answer in ({"shown": old}, {}, {"rev": 0}):
+                        with self.assertRaisesRegex(queue.Changed, "read it again"):
+                            queue.decide(self.cfg, old["id"], "allow", "once", "user", "yes", **answer)
+                    queue.decide(self.cfg, old["id"], "allow", "once", "user", "yes", rev=1)
+                    self.assertEqual(self.verdict(self.pre(ev))[0], "allow")
+
+    def test_the_cli_answers_the_version_that_was_read(self):
+        f = self.repo / "job.py"
+        f.write_text("1")
+        self.block(self.event("python3 job.py"))
+        f.write_text("2")
+        self.pre(self.event("python3 job.py"))
+        self.assertIn("version 1", run_cli("pending", sid=None)[1])
+        code, out, err = run_cli("decide", "p1", "allow", "--by", "user", "yes", sid=None)
+        self.assertNotEqual(code, 0)
+        self.assertIn("read it again", err)
+        self.assertEqual(run_cli("decide", "p1", "allow", "--by", "user", "--version", "1", "yes", sid=None)[0], 0)
+
+    def test_modules_folders_and_variables(self):
+        home = self.t.root / "h"
+        home.mkdir()
+        for n, (cmd, file) in enumerate((
+                ("python3 -m job", "job.py"), ("python -Im pkg.sub", "pkg/sub.py"), ("python3 -m pkg", "pkg/__init__.py"),
+                ("python3 -m pkg", "pkg/__main__.py"), ("python3 -m pkg.sub", "pkg/__init__.py"), ("python3 app", "app/__main__.py"),
+                ("cd app && python3 .", "app/__main__.py"), ("node app", "app/index.js"), ("node app", "app/package.json"),
+                ("node ./run", "run.js"), ("node run", "run.cjs"), ("bash $HOME/x.sh", home / "x.sh"),
+                ('bash "${HOME}/x.sh"', home / "x.sh"), ('bash "$PWD/y.sh"', "y.sh"), ("bash ${PWD}/y.sh", "y.sh"),
+                ("sudo bash $PWD/y.sh", "y.sh"))):
+            with self.subTest(cmd, file=str(file)), mock.patch.dict(os.environ, {"HOME": str(home)}):
+                f = self.repo / file
+                f.parent.mkdir(exist_ok=True)
+                cmd += " " + " " * n + f"x{n}"
+                self.changed(self.event(cmd), lambda: f.write_text("2"), lambda: f.write_text("1"))
 
     def test_a_large_or_unreadable_file(self):
         f = self.repo / "big"
@@ -1062,6 +1170,21 @@ class AttentionTest(test_attention.Base):
         self.assertIn("check", self.sent[0][1])
         self.assertEqual(queue.list(self.cfg), [])
 
+    def test_the_conversation_is_too_long(self):
+        event = {"session_id": "sid-k1", "cwd": str(self.t.root), "tool_name": "Bash", "tool_input": {"command": "x"},
+                 "permission_mode": "auto", "reason": "Auto mode classifier transcript exceeded context window, so this "
+                 "action was not reviewed and did not run. Nobody can approve it here."}
+        w = events.Watcher(self.cfg, resume=True)
+        w.poll()
+        with mock.patch.object(cli, "notify_child") as told:
+            for n in range(3):
+                gate.permission_denied(self.cfg, event)
+                self.step(n)
+        self.assertEqual((len(self.sent), told.call_count), (1, 1))
+        self.assertIn("/compact", self.sent[0][1])
+        line, = [l for l in w.poll() if l.startswith("AUTO_OFF")]
+        self.assertIn("/compact", line)
+
 
 class MasterLinesTest(AutoBase):
     def test_one_informational_line(self):
@@ -1139,7 +1262,7 @@ class SettingsTest(unittest.TestCase):
         text = " ".join(rules[1:]).lower()
         for word in ("push", "default branch", "secrets", "publish", "deploy", "configuration", "approv", "orchagent"):
             self.assertIn(word, text)
-        for word in (".env.example", "not source files", "python -c"):
+        for word in (".env.example", "python -c", ".claude", ".mcp.json", ".git/hooks", "isn't loaded from there"):
             self.assertIn(word, text)
         self.assertEqual(automode.args("acceptEdits"), [])
 
