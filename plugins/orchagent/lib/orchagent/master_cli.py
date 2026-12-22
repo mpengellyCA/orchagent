@@ -45,6 +45,9 @@ def main(argv=None):
         return _passthrough(argv)
     split = argv.index("--") if "--" in argv else len(argv)
     flags, extra = argv[:split], argv[split + 1:]
+    if "--help" in flags or "-h" in flags:
+        print(HELP)
+        return 0
     unknown = [a for a in flags if a not in ("--continue", "--force")]
     if unknown:
         return _usage(unknown[0])
@@ -82,10 +85,6 @@ def _config():
 
 def start(cfg, resume, force, extra):
     """Become the master's Claude, in its own folder. Returns only when it can't."""
-    blocked = None if force else _other_master(cfg)
-    if blocked:
-        print(blocked, file=sys.stderr)
-        return 1
     claude = shutil.which(launcher._claude(cfg))
     if not claude:
         print(f"orchagent: can't find `{launcher._claude(cfg)}`. Install Claude Code, or set claude_bin in "
@@ -93,8 +92,19 @@ def start(cfg, resume, force, extra):
         return 2
     folder = Path(cfg.state_dir) / "master"
     try:
+        # relative paths, before the folder changes under them
+        if not os.path.isabs(claude):
+            claude = os.path.abspath(claude)
+        if os.environ.get("ORCH_CONFIG"):
+            os.environ["ORCH_CONFIG"] = os.path.abspath(os.path.expanduser(os.environ["ORCH_CONFIG"]))
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         folder.chmod(0o700)
+        folder = folder.resolve()
+        record = folder.parent / "master-start.json"
+        blocked = _claim(cfg, record, force)
+        if blocked:
+            print(blocked, file=sys.stderr)
+            return 1
         os.chdir(folder)
     except OSError as e:
         print(f"orchagent: can't use {folder}: {e.strerror}", file=sys.stderr)
@@ -113,8 +123,51 @@ def start(cfg, resume, force, extra):
     try:
         os.execv(claude, [claude, *args])
     except OSError as e:
+        record.unlink(missing_ok=True)
         print(f"orchagent: can't run {claude}: {e.strerror}", file=sys.stderr)
         return 2
+
+
+def _claim(cfg, record, force):
+    """Record this process as the master being started, unless there is one: why not, else None. The new master
+    writes master.json only when its `orch watch` runs (after the trust question, say). exec keeps the pid and
+    start time recorded here. The lock is gone before the exec."""
+    with store.locked(record, {}, write=False) as other:
+        if not force:
+            blocked = _other_master(cfg)
+            if blocked:
+                return blocked
+            other = other if isinstance(other, dict) else {}
+            pid, started = other.get("pid"), other.get("started")
+            if type(pid) is int and type(started) is int and _alive(pid, started):
+                return _running_message(pid)
+        store.write(record, {"pid": os.getpid(), "started": sessions.process_started(os.getpid())})
+    dead = _dead_master_with_follower(cfg)
+    if dead:
+        print(dead, file=sys.stderr)
+
+
+def _alive(pid, started) -> bool:
+    return sessions.is_running(pid, started) and queue.pid_alive(pid)
+
+
+def _running_message(pid) -> str:
+    return (f"orchagent: a master is already running: {_where(pid)}. Use it there, or close it first "
+            "(`orchagent --force` starts another anyway).")
+
+
+def _master_record(cfg) -> dict:
+    d = store.read(cfg.state_dir / "master.json", {})
+    return d if isinstance(d, dict) else {}
+
+
+def _dead_master_with_follower(cfg):
+    """A warning when the recorded master's Claude is gone but an `orch watch` still holds the event stream."""
+    d = _master_record(cfg)
+    pid, started = d.get("claudePid"), d.get("claudeStarted")
+    if type(pid) is int and type(started) is int and not _alive(pid, started) and events.check(cfg):
+        return (f"orchagent: warning: an earlier master's `orch watch` (process {d.get('pid')}) still runs; the new "
+                "master gets no events until it is stopped.")
 
 
 def _has_conversation(folder) -> bool:
@@ -125,16 +178,12 @@ def _has_conversation(folder) -> bool:
 
 
 def _other_master(cfg):
-    """Why no master should be started here, or None. The recorded master's Claude process decides, not the
+    """Why the recorded master stops another from starting, or None. Its Claude process decides, not the
     heartbeat: its follower may have died a moment ago, or be between two runs."""
-    d = store.read(cfg.state_dir / "master.json", {})
-    d = d if isinstance(d, dict) else {}
+    d = _master_record(cfg)
     pid, started = d.get("claudePid"), d.get("claudeStarted")
-    if pid and started and os.path.isdir("/proc/self"):
-        if not (sessions.is_running(pid, started) and queue.pid_alive(pid)):
-            return None
-        return (f"orchagent: a master is already running: {_where(pid)}. Use it there, or close it first "
-                "(`orchagent --force` starts another anyway).")
+    if type(pid) is int and type(started) is int and os.path.isdir("/proc/self"):
+        return _running_message(pid) if _alive(pid, started) else None
     if events.check(cfg):
         found = "an event follower (`orch watch`) is running"
     elif sessions.master_alive(cfg):

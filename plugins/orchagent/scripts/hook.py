@@ -150,6 +150,13 @@ def main():
         managed = sessions.follow_switch(cfg, managed, sid)
     _state["managed"] = bool(managed)
     _state["background"] = bool(managed) and sessions.unattended(managed)
+    if event == "SessionStart":
+        # before the workspace check: the master's own folder is outside it
+        try:
+            from orchagent import service
+            service.heal_current(cfg, PLUGIN)
+        except Exception:
+            pass
     if event == "UserPromptSubmit" and not managed:
         remind_master(cfg, sessions, sid, data.get("prompt") or "")  # the master may run outside the workspace
     if not managed and not cfg.in_workspace(cwd):
@@ -171,11 +178,6 @@ def main():
             if mail:
                 ctx += "\n\nPending messages:\n\n" + mailbox.format(cfg, mail)
             out({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}})
-        try:
-            from orchagent import service
-            service.heal_current(cfg, PLUGIN)
-        except Exception:
-            pass
 
     elif event == "UserPromptSubmit":
         prompt = data.get("prompt") or ""

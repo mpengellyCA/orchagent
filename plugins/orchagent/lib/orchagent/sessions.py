@@ -285,14 +285,53 @@ def _live_claude_pids(cfg_dir=None):
     return out
 
 
+# where Claude Code's program or script lives when its file isn't called `claude`: the native install's versions,
+# the desktop app's remote copy, and the npm packages run by node
+_CLAUDE_PATHS = re.compile(r"/claude/versions/[^/]+$|/\.claude/remote/ccd-cli/[^/]+$|/claude-(code|agent-sdk)/cli\.js$")
+
+
+def _claude_file(path) -> bool:
+    path = path.removesuffix(" (deleted)")  # /proc's mark on a program that was updated while running
+    return os.path.basename(path) in ("claude", "claude.exe", ".claude-wrapped") or bool(_CLAUDE_PATHS.search(path))
+
+
+def is_claude_process(argv, exe="") -> bool:
+    """Is this command line (and program file) Claude Code? Not anything that only has "claude" in its name."""
+    if not argv:
+        return False
+    # "claude bg-spare": Claude Code renames some of its processes
+    if argv[0].startswith("claude ") or _claude_file(argv[0]) or _claude_file(exe):
+        return True
+    name = os.path.basename(argv[0])
+    if name in ("node", "nodejs", "bun"):
+        inline = r"-e|-p|--eval|--print"
+        if any(_CLAUDE_PATHS.search(a) for a in argv[1:]):  # an option's value may come before the script
+            return True
+    elif re.fullmatch(r"python[\d.]*", name):
+        inline = r"-m|-[A-Za-z]*c"
+    elif name in ("sh", "bash", "dash", "zsh"):
+        inline = r"-[A-Za-z]*c"
+    else:
+        return False
+    for a in argv[1:]:
+        if not a.startswith("-"):
+            return _claude_file(a)
+        if re.fullmatch(inline, a):  # code or a module follows, not a script
+            return False
+    return False
+
+
 def claude_ancestor_pid(max_depth=6):
     """The nearest ancestor process that is Claude Code (a hook runs under it, possibly through a shell)."""
     pid = os.getppid()
     for _ in range(max_depth):
         try:
             argv = [a for a in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="ignore").split("\0") if a]
-            if argv and ("claude" in os.path.basename(argv[0]) or any("claude" in os.path.basename(a)
-                                                                         for a in argv[1:2])):
+            try:
+                exe = os.readlink(f"/proc/{pid}/exe")
+            except OSError:  # another user's process
+                exe = ""
+            if is_claude_process(argv, exe):
                 return pid
             with open(f"/proc/{pid}/stat") as fh:
                 pid = int(fh.read().rsplit(")", 1)[1].split()[1])
@@ -465,11 +504,14 @@ def is_master(cfg, session_id) -> bool:
 
 def master_heartbeat(cfg, session=None):
     """`session`: master_session(). Written each time, as the master may write its title over the file."""
-    with store.locked(cfg.state_dir / "master.json", {}) as d:
+    path = cfg.state_dir / "master.json"
+    with store.locked(path, {}, write=False) as d:
+        d = d if isinstance(d, dict) else {}  # a damaged file is written over
         d.update(session or {})
         d["heartbeat"] = store.now()
         d["heartbeatEpoch"] = time.time()
         d["pid"] = os.getpid()
+        store.write(path, d)
 
 
 def master_alive(cfg, now: float | None = None) -> bool:
@@ -479,10 +521,14 @@ def master_alive(cfg, now: float | None = None) -> bool:
 def master_alive_until(cfg) -> float:
     """When the master counts, or began to count, as offline; 0 if there never was one."""
     d = store.read(cfg.state_dir / "master.json", {})
-    t = d.get("heartbeatEpoch") or store.parse_ts(d.get("heartbeat"))
+    if not isinstance(d, dict):
+        return 0
+    t = d.get("heartbeatEpoch")
+    if type(t) not in (int, float) or not 0 < t < 1e12:  # not a time: text, NaN, infinity
+        t = store.parse_ts(d.get("heartbeat"))
     if not t:
         return 0
-    if d.get("pid"):
+    if type(d.get("pid")) is int and d["pid"]:
         from .queue import pid_alive
         if not pid_alive(d["pid"]):
             # the follower that wrote the heartbeat is gone: a desktop master re-arms it within seconds when its

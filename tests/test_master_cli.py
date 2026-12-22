@@ -1,23 +1,28 @@
 """The `orchagent` command: start the master from any folder. A fake `claude` on PATH, a temp HOME, never a real one."""
+import fcntl
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
 from tests.helpers import TempConfig
-from orchagent import events, sessions, store
+from orchagent import config, events, sessions, store
 
 PLUGIN = Path(__file__).resolve().parent.parent / "plugins" / "orchagent"
 ORCHAGENT = PLUGIN / "bin" / "orchagent"
 FAKE_CLAUDE = """#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 with open(os.environ["FAKE_CLAUDE_LOG"], "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "pid": os.getpid(),
-                         "kitty": os.environ.get("KITTY_LISTEN_ON")}) + "\\n")
+                         "kitty": os.environ.get("KITTY_LISTEN_ON"), "config": os.environ.get("ORCH_CONFIG")}) + "\\n")
+time.sleep(float(os.environ.get("FAKE_CLAUDE_SLEEP", 0)))
+sys.exit(int(os.environ.get("FAKE_CLAUDE_EXIT", 0)))
 """
 # The tests may themselves run under Claude. This forks and lets the parent exit, so the command's ancestors are
 # this helper and init (or systemd), as from the user's own terminal.
@@ -172,6 +177,45 @@ class StartTest(Base):
         self.assertIn("can't find `claude`", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
 
+    def test_continue_with_help_shows_it(self):
+        for args in (("--continue", "--help"), ("--force", "-h")):
+            r = self.run_cmd(*args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("usage: orchagent", r.stdout)
+        self.assertEqual(self.calls(), [])
+        self.run_cmd("--", "--help")  # claude's own
+        self.assertEqual(self.calls()[0]["argv"], ["/orchagent:master", "--help"])
+
+    def test_claude_exit_code_passes_through(self):
+        self.assertEqual(self.run_cmd(env={"FAKE_CLAUDE_EXIT": "7"}).returncode, 7)
+
+    def test_arguments_reach_claude_unchanged(self):
+        args = ["--append-system-prompt", "two  words\nand a second line", "", "--x=a 'b' \"c\"", "--"]
+        r = self.run_cmd("--", *args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls()[0]["argv"], ["/orchagent:master", *args])
+
+    def in_removed_folder(self):
+        gone = self.root / "gone"
+        return ["/bin/sh", "-c", 'mkdir "$0" && cd "$0" && rmdir "$0" && exec "$@"', gone]
+
+    def test_from_a_removed_folder(self):
+        r = self.run_cmd(under=self.in_removed_folder())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls()[0]["cwd"], os.path.realpath(self.folder))
+
+    def test_relative_paths_are_resolved_before_the_folder_changes(self):
+        rel = self.root / "relbin"
+        shutil.copytree(self.root / "fakebin", rel)
+        config.write_default(self.t.path, state_dir="state", workspace_roots=[str(self.root / "Projects")])
+        r = self.run_cmd(env={"PATH": os.pathsep.join(["relbin", os.environ["PATH"]]), "ORCH_CONFIG": "config.toml"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls()[0]["cwd"], os.path.realpath(self.folder))
+        self.assertEqual(self.calls()[0]["config"], str(self.t.path.resolve()))
+        self.conversation()
+        self.run_cmd("--continue", env={"ORCH_CONFIG": "config.toml"})
+        self.assertEqual(self.calls()[1]["argv"][0], "--continue")
+
     def test_help(self):
         r = self.run_cmd("--help")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -248,11 +292,195 @@ class LiveMasterTest(Base):
         sessions.master_heartbeat(self.cfg, {"claudePid": None, "claudeStarted": None})
         self.assert_blocked(self.run_cmd(), "can't tell", "orchagent --force")
 
+    def test_a_follower_left_by_a_dead_master_is_warned_about(self):
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        sessions.master_heartbeat(self.cfg, {"claudePid": gone.pid, "claudeStarted": 1})
+        lock = events._lock(self.cfg, ".watch.lock")
+        self.addCleanup(lock.close)
+        r = self.run_cmd()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+        self.assertIn("warning", r.stderr)
+        self.assertIn(f"process {os.getpid()}", r.stderr)  # the follower, as master.json names it
+        self.assertEqual(len(self.calls()), 1)
+
     def test_a_follower_without_a_process_is_reported(self):
         self.record_master(title="Master")
         lock = events._lock(self.cfg, ".watch.lock")
         self.addCleanup(lock.close)
         self.assert_blocked(self.run_cmd(), "can't tell", "follower", "orchagent --force")
+
+
+class TwoStartsTest(Base):
+    """A new master writes master.json only once its `orch watch` runs: until then the start itself is recorded."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["FAKE_CLAUDE_SLEEP"] = "4"
+        self.record = self.cfg.state_dir / "master-start.json"
+
+    def in_background(self, results, *args):
+        t = threading.Thread(target=lambda: results.append(self.run_cmd(*args)))
+        t.start()
+        return t
+
+    def wait_for_claude(self):
+        for _ in range(400):
+            if self.calls():
+                return
+            time.sleep(0.02)
+        self.fail("claude didn't start")
+
+    def test_a_second_start_a_moment_later(self):
+        first = []
+        t = self.in_background(first)
+        self.wait_for_claude()
+        time.sleep(1)
+        r = self.run_cmd(env={"FAKE_CLAUDE_SLEEP": "0"})
+        t.join()
+        self.assertEqual(first[0].returncode, 0, first[0].stderr)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"already running: Claude process {self.calls()[0]['pid']}", r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_two_starts_at_the_same_instant(self):
+        self.env["FAKE_CLAUDE_SLEEP"] = "2"
+        for _ in range(3):
+            results = []
+            for t in [self.in_background(results), self.in_background(results)]:
+                t.join()
+            self.assertEqual(sorted(r.returncode for r in results), [0, 1], [r.stderr for r in results])
+            self.assertEqual(len(self.calls()), 1)
+            self.log.unlink()
+
+    def test_the_record_does_not_keep_the_lock(self):
+        first = []
+        t = self.in_background(first)
+        self.wait_for_claude()
+        with open(self.cfg.state_dir / ".master-start.json.lock") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises while the exec'd claude holds it
+        r = self.run_cmd("--force", env={"FAKE_CLAUDE_SLEEP": "0"})
+        t.join()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.record.read_text())["pid"], self.calls()[1]["pid"])  # --force records too
+
+    def test_a_stale_record_is_ignored(self):
+        pid, started = self.process()
+        for record in ({"pid": pid, "started": started - 1}, {"pid": 999999999, "started": 1}, [], None, "s",
+                       {"pid": [2], "started": "soon"}):
+            store.write(self.record, record)
+            r = self.run_cmd(env={"FAKE_CLAUDE_SLEEP": "0"})
+            self.assertEqual(r.returncode, 0, (record, r.stderr))
+
+    def test_a_failed_exec_removes_the_record(self):
+        broken = self.root / "broken" / "claude"
+        broken.parent.mkdir()
+        broken.write_text("#!/nonexistent/interpreter\n")
+        broken.chmod(0o755)
+        r = self.run_cmd(env={"PATH": str(broken.parent)}, under=[sys.executable])
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("can't run", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertFalse(self.record.exists())
+
+
+class DamagedMasterFileTest(Base):
+    DAMAGED = ("[]", "null", '"s"', "7", "{", '{"heartbeatEpoch":"soon"}', '{"heartbeatEpoch":NaN}',
+               '{"heartbeatEpoch":Infinity}', '{"heartbeatEpoch":1,"pid":[2]}', '{"heartbeatEpoch":1,"pid":"x"}',
+               '{"heartbeatEpoch":[1],"heartbeat":{"a":1}}', '{"claudePid":[2],"claudeStarted":"x"}',
+               '{"claudePid":1e999,"claudeStarted":1e999}')
+
+    def write(self, text):
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.state_dir / "master.json").write_text(text)
+
+    def test_reading_it(self):
+        for text in self.DAMAGED:
+            self.write(text)
+            self.assertFalse(sessions.master_alive(self.cfg), text)
+            self.assertFalse(sessions.is_master(self.cfg, "s1"), text)
+        self.write('{"heartbeatEpoch": %f, "pid": [2]}' % time.time())  # a fresh heartbeat still counts
+        self.assertTrue(sessions.master_alive(self.cfg))
+
+    def test_starting_over_it(self):
+        for text in self.DAMAGED:
+            self.write(text)
+            r = self.run_cmd()
+            self.assertEqual(r.returncode, 0, (text, r.stderr))
+
+    def test_the_follower_writes_over_it(self):
+        for text in ("[]", "null", '"s"'):
+            self.write(text)
+            sessions.master_heartbeat(self.cfg, {"claudePid": 5})
+            self.assertEqual(store.read(self.cfg.state_dir / "master.json", {})["claudePid"], 5)
+
+
+class ClaudeProcessTest(unittest.TestCase):
+    CLAUDE = (
+        ["claude"], ["claude", "--resume", "x"], ["claude bg-spare", "--bg-spare", "/tmp/x.sock"],
+        ["claude bg-pty-host", "--bg-pty-host"], ["/home/u/.local/bin/claude", "daemon", "run"],
+        ["/home/u/.local/share/claude/versions/2.1.356", "--resume", "/x.jsonl"],  # a background session's process
+        ["/home/u/.config/Claude/claude-code/2.1.345/6a14abf06806/claude", "--output-format", "stream-json"],
+        ["/home/u/.claude/remote/ccd-cli/2.1.354-1fe26167134f", "--verbose"],  # the desktop app, remote
+        ["/usr/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"],
+        ["/nix/store/abc/bin/.claude-wrapped"],
+        ["node", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"],
+        ["/usr/bin/node", "--max-old-space-size=8192", "/x/@anthropic-ai/claude-code/cli.js", "-p"],
+        ["node", "--require", "/x/hook.js", "/x/@anthropic-ai/claude-code/cli.js"],
+        ["node", "/x/@anthropic-ai/claude-agent-sdk/cli.js"], ["bun", "/home/u/.bun/bin/claude"],
+        ["node", "/usr/local/bin/claude"], ["/usr/bin/python3.14", "/tmp/standin/claude", "x"],
+        ["/bin/bash", "-e", "/opt/wrappers/claude"], ["/bin/sh", "/opt/wrappers/claude", "-c"],
+    )
+    OTHER = (
+        [], ["bash"], ["/usr/bin/bash", "/home/u/bin/claude-tools"], ["sh", "/home/u/claude-tools/run.sh"],
+        ["/usr/bin/vim", "/home/u/Dev/claude"], ["code", "claude"], ["claude-tools"], ["/x/claude-start.sh"],
+        ["bash", "-c", "cd /home/u/claude"], ["bash", "-lc", "cd /home/u/claude"], ["python3", "-m", "claude"],
+        ["node", "-e", "require('/x/claude')"], ["node", "/x/claude-tools/cli.js"],
+        ["/home/u/.local/bin/claude-desktop"], ["/opt/claude-desktop/electron", "/opt/claude-desktop/app.asar"],
+        ["/home/u/.claude/remote/srv/b1ed/server", "--serve"], ["tmux", "-L", "claude"],
+        ["kitty", "--directory", "/home/u/claude"],
+    )
+
+    def test_every_real_form_and_no_other(self):
+        for argv in self.CLAUDE:
+            self.assertTrue(sessions.is_claude_process(argv), argv)
+        for argv in self.OTHER:
+            self.assertFalse(sessions.is_claude_process(argv), argv)
+
+    def test_the_program_file_counts_too(self):  # a link or a rewritten name in the arguments
+        self.assertTrue(sessions.is_claude_process(["cc"], "/home/u/.local/share/claude/versions/2.1.356"))
+        self.assertTrue(sessions.is_claude_process(["cc"], "/home/u/.local/share/claude/versions/2.1.356 (deleted)"))
+        self.assertFalse(sessions.is_claude_process(["cc"], "/usr/bin/bash"))
+
+    def test_the_walk_finds_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "share" / "claude" / "versions" / "9.9.9"
+            fake.parent.mkdir(parents=True)
+            fake.symlink_to(shutil.which("sh"))
+            code = ("import sys; sys.path.insert(0, sys.argv[1]); from orchagent import sessions; "
+                    "print(sessions.claude_ancestor_pid(max_depth=1))")
+            p = subprocess.run([str(fake), "-c", 'echo $$; "$@"; exit $?', "sh", sys.executable, "-c", code,
+                                str(PLUGIN / "lib")], capture_output=True, text=True, timeout=30)
+            own, found = p.stdout.split()
+            self.assertEqual(found, own, p.stderr)
+
+
+class HealTest(Base):
+    def test_a_session_in_the_master_folder_repairs_current(self):
+        home_cache = self.home / ".claude" / "plugins" / "cache" / "m" / "orchagent" / "2"
+        for d in ("lib", "scripts", "templates", "skills"):
+            shutil.copytree(PLUGIN / d, home_cache / d, ignore=shutil.ignore_patterns("__pycache__"))
+        current = self.cfg.state_dir / "current"
+        current.parent.mkdir(parents=True, exist_ok=True)
+        current.symlink_to(self.root / "deleted-version")
+        self.folder.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run([sys.executable, str(home_cache / "scripts" / "hook.py"), "SessionStart"],
+                           input=json.dumps({"session_id": "s1", "cwd": str(self.folder)}), capture_output=True,
+                           text=True, env=self.env, timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertEqual(current.resolve(), home_cache.resolve())
+        self.assertEqual(sessions.live_get(self.cfg, "s1"), {})  # still not a session it reports on
 
 
 class LinkTest(Base):
