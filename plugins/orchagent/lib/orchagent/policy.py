@@ -154,6 +154,9 @@ def _join_lines(command):
     return "".join(out)
 
 
+_NO_COMMENT = (("${", "}"), ("((", "))"), ("[", "]"), ("=(", ")"))  # inside these a # may be text
+
+
 def _lex(command):
     """Drop comments (`#` starting a word, to the end of the line) and say whether the command is something
     this parser fully understands: no ANSI-C or locale quoting ($'…', $"…"), every quote and group closed, no
@@ -188,15 +191,33 @@ def _lex(command):
             ok = False
         elif c in "'\"":
             q = c
+        elif c == "#" and command[i - 1:i] == ")" and i != esc:
+            ok = False  # a comment after `( … )`, text after `$( … )`
         elif c == "#" and _starts_word(command, i, esc):
-            j = command.find("\n", i)
-            i = n if j < 0 else j
-            continue
+            if any(command.rfind(a, 0, i) > command.rfind(b, 0, i) for a, b in _NO_COMMENT):
+                ok = False  # `${x:-a #}`, `(( 1 #))`: text, and what follows on the line runs
+            else:
+                j = command.find("\n", i)
+                i = n if j < 0 else j
+                continue
         out.append(c)
         i += 1
     if q:
         ok = False
     return "".join(out), ok
+
+
+_FUNSUB = re.compile(r"\$\{[\s|]")  # ${ cmd; } and ${|cmd; } (bash 5.3): cmd runs in this shell
+
+
+def _brace_end(s, i):
+    """Where the `}` is that closes a group whose text starts at i; len(s) if there is none."""
+    depth = 1
+    for m in re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|[{}]""", re.S).finditer(s, i):
+        depth += {"{": 1, "}": -1}.get(m.group(0), 0)
+        if not depth:
+            return m.start()
+    return len(s)
 
 
 def _substitutions(command):
@@ -211,6 +232,11 @@ def _substitutions(command):
                 q = None
         elif c == "\\":
             i += 2
+            continue
+        elif _FUNSUB.match(command, i):
+            end = _brace_end(command, i + 3)
+            out.append(command[i + 3:end])
+            i = end
             continue
         elif _opens_group(command, i, q == '"'):
             end = _group_end(command, i)
@@ -230,10 +256,10 @@ def _substitutions(command):
     return out
 
 
-def _split(command):
+def _split(command, seps=None):
     """Split on unquoted && || ; | & and newlines. Command groups stay whole, and the & in a redirection
-    (2>&1, >&2, &>file) isn't a separator."""
-    out, cur, i, q = [], [], 0, None
+    (2>&1, >&2, &>file) isn't a separator. `seps` collects the separator before each part."""
+    out, cur, i, q, before = [], [], 0, None, [""]
     s = command
     while i < len(s):
         c = s[i]
@@ -260,12 +286,16 @@ def _split(command):
         elif c in ";|&\n":
             out.append("".join(cur))
             cur = []
-            if i + 1 < len(s) and s[i + 1] == c and c in "|&":
-                i += 1
+            two = i + 1 < len(s) and s[i + 1] == c and c in "|&"
+            # after an empty part (`a |` or `a &` and a newline) the operator before it counts
+            before.append(c * (1 + two) if out[-1].strip() or len(out) == 1 else before[-1])
+            i += two
         else:
             cur.append(c)
         i += 1
     out.append("".join(cur))
+    if seps is not None:
+        seps += [b for b, p in zip(before, out) if p.strip()]
     return [p.strip() for p in out if p.strip()]
 
 
@@ -518,12 +548,35 @@ def _head(seg):
     return chain[-1].split()[0].rsplit("/", 1)[-1] if chain else ""
 
 
+# simple ${…} and arithmetic, which hold no heredoc; and what may hold a `<<`, quote or `)` this scanner would misread:
+# arithmetic, other ${…}, backticks; outside double quotes also $'…', case, functions, a=( … ), @( … ), a[…], [[ … ]]
+# the ${…} this parser reads as a value. Not: ${ cmd; } and ${|cmd; } (they run it), ${x:=v} (sets x), ${!x}, ${x@P}
+_PARAM = re.compile(r"\$\{#?(?:[A-Za-z_]\w*|\d+|[@*#?$!-])(?:\[(?:[@*]|\$?\w+)\])?(?:\}|:?[-+?]|[#%/^,])")
+# …; $\ or <\ and a newline (bash joins them to `${` or `<<` later); whitespace and control characters that bash takes
+# for part of a word
+_ODD = re.compile(r"\$\{[\s|]|[$<]\\\n|[^\S \t\n]|[\x00-\x08\x0e-\x1b\x7f-\x9f]")
+_WORDS = re.compile(r"\(\((?![\s\d+*/%<>=!&|()-]*\)\))|[?*+@!]\(|(?<![^\s;&|()<>=:])~[-+\d]")  # (( x )), @( … ), ~- (a folder cd left)
+_COPROC = re.compile(r"(?:[({!\s]|(?:then|do|else|if|elif|while|until|time)\s)*coproc\s")
+_PLAIN = re.compile(r"\$\{#?\w+(?:\[[\w@*$]+\])?(?::?[-+?][\w./:@%+, -]*|[%#/^,]{1,2}[\w./*-]*)?\}"
+                    r"|\$?\(\([^()<>'\"`\\#\[{]*\)\)")
+_UNSURE_DQ = re.compile(r"\$\{|\$\[|\$\(\(|`")
+_UNSURE = re.compile(_UNSURE_DQ.pattern + r"|\(\(|\$'|(?<![^\s;&|(])(?:case|function)\s|(?<=[^\s;&|(<>])\(|\(\)|\)#"
+                     r"|\w\[(?![^\s\]<]*\])|(?<![^\s;&|(])\[\[\s(?![^\n<]*\s\]\])")
+
+
 def _drop_text_heredocs(command, programs):
     """Remove heredoc bodies that a text-reading command consumes, so the words in a report or a commit message
     aren't matched as commands. A body stays when it goes to anything else (bash, ssh, python, sudo tee …) or
     when the line pipes onward (`cat <<EOF | bash`). Quoting is tracked the way bash does it: a `<<` inside
     quotes is text (and the lines after it are commands), but one inside `"$( … )"` is a real heredoc.
-    The bodies an interpreter reads are added to `programs`."""
+    The bodies an interpreter reads are added to `programs`.
+
+    Returns (text, sure). Not sure (or a ${…} that isn't a _PARAM): the text is as given, every body in it,
+    and the caller must not allow it."""
+    here = re.search(r"(?<!<)<<(?!<).*\n", command) is not None
+    # bash joins backslash-newline in an unquoted body (and in the terminator search) but not in a quoted
+    # one; rather than model that, keep every body as commands
+    sure = not here or "\\\n" not in command
     out, last, i, n = [], 0, 0, len(command)
     stack = ["n"]  # n: normal, s: '…', d: "…", c: $( … ) or <( … ), p: ( … )
     start, outer = 0, []  # where the simple command at i starts, and those around it
@@ -544,6 +597,15 @@ def _drop_text_heredocs(command, programs):
             i += 2
             esc = i
             continue
+        if top != "d" and _WORDS.match(command, i):
+            sure = False
+        m = _PLAIN.match(command, i)
+        if m:
+            i = m.end()
+            continue
+        if here and (_UNSURE_DQ if top == "d" else _UNSURE).match(command, i) or \
+                command.startswith("${", i) and not _PARAM.match(command, i):
+            sure = False
         if command.startswith("$(", i) or (top != "d" and command.startswith(("<(", ">("), i)):
             stack.append("c")
             outer.append(start)
@@ -574,40 +636,46 @@ def _drop_text_heredocs(command, programs):
         elif command.startswith("<<<", i):  # a here-string, not a heredoc
             i += 3
             continue
-        elif command.startswith("<<", i) and skip_at is None:
+        elif here and command.startswith("<<", i) and skip_at is None:
             m = _HEREDOC.match(command, i)
-            if m and _words(m.group(4)) is None:
-                m = None  # the opener's line opens a quote: the body starts later; leave it all as commands
-            if m:
+            # a delimiter that goes on (<<E'F'), a second heredoc, a group that ends, or a quote that opens on the line
+            if not m or not re.match(r"[ \t;|&<>]|$", m.group(4)) or re.search(r"[()`\r]|<<", m.group(4)) or \
+                    _words(m.group(4)) is None:
+                sure = False
+            else:
                 dash, word, rest = m.group(1), m.group(3), m.group(4)
-                end = re.compile(r"^" + (r"\t*" if dash else "") + re.escape(word) + r"[ \t]*$", re.M) \
+                end = re.compile(r"^" + (r"\t*" if dash else "") + re.escape(word) + r"$", re.M) \
                     .search(command, m.end())
                 reader, piped = command[start:i], "|" in rest.replace("||", "")
                 heads = [_head(reader)] + [_head(x) for x in _split("x" + rest)[1:] if piped]
                 programs += [h + " <<\n" + command[m.end():end.start() if end else n]
                              for h in heads if re.fullmatch(_INTERP, h)][:1]
                 if not end:
+                    sure = False
                     break  # unterminated: leave it, and everything after, as is
+                body = command[m.end():end.start()]
                 # only a plain reader: behind a kept assignment it may be any program (PATH=…), >( … ) may run the body,
                 # and a case's `)` and backticks aren't tracked
                 if heads[0] in _TEXT_SINKS and not piped and len(_behind(reader)) == 1 and \
                         not re.search(r"\bcase\s|[&|`(]", reader) and ">(" not in rest:
-                    out.append(command[last:m.end()])
-                    body = command[m.end():end.start()]
+                    out.append(command[last:i] + rest + "\n")
+                    if not m.group(2) and any(not _PARAM.match(body, x.start()) for x in re.finditer(r"\$\{", body)):
+                        sure = False
                     if not m.group(2) and re.search(r"\$\(|`|\$\[", body):
                         # unquoted delimiter: bash runs the body's $( ) and ` ` (quotes in it are just text).
                         # Keep each line as `: line`, quotes and # blanked, so the substitutions are checked
-                        out.append("".join(": " + ln.translate(_BLANK_BODY) + "\n"
-                                           for ln in body.split("\n") if ln.strip()))
+                        lines = [": " + ln.translate(_BLANK_BODY) + "\n" for ln in body.split("\n") if ln.strip()]
+                        out.extend(lines)
+                        sure = sure and all(_lex(ln)[1] for ln in lines)  # a `$(` that ends on a later line
                     last = end.end()  # the body and its terminator line are text, not commands
+                elif not _lex(body)[1]:
+                    sure = False  # a quote it opens would swallow the commands after it
                 skip_at, skip_to = m.end(), end.end()
             i += 2
             continue
         i += 1
     out.append(command[last:])
-    # bash joins backslash-newline in an unquoted body (and in the terminator search) but not in a quoted
-    # one; rather than model that, keep every body as commands: the floors see all of it, nothing is allowed
-    return command if "\\\n" in command else "".join(out)
+    return "".join(out) if sure else command, sure
 
 
 _ORCH_REPORT = re.compile(r"^orch\s+(status|waiting|blocked|done|report|ask)\b")
@@ -668,7 +736,7 @@ def _flat(command):
 
 
 _UNQUOTE = str.maketrans("", "", "'\"\\")
-_MOVES = re.compile(r"\b(cd|pushd|popd|switch|checkout)\b")  # may change the folder or the branch
+_MOVES = re.compile(r"\b(cd|pushd|popd|switch|checkout|stash|rebase|branch|symbolic-ref)\b")  # may change the folder or the branch
 # what runs a command given as arguments or a string, at a place only its own option parsing tells
 _RUNNER = re.compile(r"(?:^|[\s/])(?:(?:ba|z|da|k)?sh|eval|flock|watch|xargs|sudo|doas|run0)\s")
 
@@ -705,6 +773,30 @@ def _commands(segs):
     return out
 
 
+class _Cd(str):
+    """A cd as the parser saw it. `holds`: this shell moves, if the folder exists; `sure`: what follows runs only then."""
+    holds = sure = False
+
+
+_LOST = _Cd("cd -")  # from here on the folder isn't known
+
+
+def _moved(segs):
+    """`segs` of a text run by eval, sudo, xargs …: a cd in it may or may not move this shell."""
+    return segs + [_LOST] if any(isinstance(x, _Cd) for x in segs) else segs
+
+
+class _Xargs(str):
+    """An xargs command. `source`: the commands piped into it, or None if its input may be anything else."""
+
+
+def _pipe_source(fed, seg):
+    """The pipeline `fed` as text; None without one, when it is the end of a group (`(a; b) | xargs`: only b is known
+    here), or when the input of one of them or of the xargs `seg` is redirected."""
+    plain = all(_strip_trailers(p) == p and not _SYNTAX.match(p) for p in fed)
+    return " | ".join(fed) if fed and plain and "<" not in "".join(fed) + seg else None
+
+
 def segments(command: str) -> list:
     """Every simple command in `command`, looking through bash -c, eval, sudo, env, timeout, xargs, watch,
     nice and time wrappers, shell keywords, and command and process substitutions."""
@@ -735,25 +827,51 @@ def _segments(command, depth, notes):
 def _parse(command, depth, notes):
     out, programs, moved = [], [], False
     # heredocs first, on the text as written: a body is dropped only when no line continuation is anywhere
-    command, ok = _lex(_join_lines(_drop_text_heredocs(command or "", programs)))
+    command, sure = _drop_text_heredocs(command or "", programs)
+    command, ok = _lex(_join_lines(command))
     out.extend(map(_Aside, programs))
     if re.search(r"(^|[\s;&|(`])case\s", command):
         # a case pattern's `)` isn't modelled where groups are matched: no allow, and floors see the flat split
         ok = False
-    if not ok:
+    if not (ok and sure) or _ODD.search(command):
         notes["ok"] = False  # no allow; and so floors still see every command word, add the flat split too
-        if not notes.get("flat"):
-            notes["flat"] = True
+        if not any(command in done for done in notes.setdefault("flat", [])):
+            notes["flat"].append(command)
             out.extend(_flat(command))
     for inner in _substitutions(command):
         out += [_ENTER, *_segments(inner, depth + 1, notes), _LEAVE]
-    for seg in _split(command):
+    if _FUNSUB.search(command) and _MOVES.search(command):
+        out.append(_LOST)
+    seps, pipe = [], []  # `pipe`: the commands whose output reaches this one
+    parts = _split(command, seps)
+    last_cd = max((k for k, x in enumerate(parts) if re.search(r"\b(cd|pushd|popd)\b", x)), default=-1)
+    went = doubt = False  # this and-or list has a cd; one that may be skipped (`a && cd x`)
+    for k, (seg, sep) in enumerate(zip(parts, seps)):
+        fed = pipe if sep == "|" else []
+        pipe = fed + [seg]
+        # after `cd x && a &` this shell never moved, after `a && cd x;` perhaps not; a loop's later rounds start
+        # where its cd went
+        if went and sep == "&" or doubt and sep not in ("&&", "|") or re.match(r"do(\s|$)", seg) and k < last_cd:
+            out.append(_LOST)
+            doubt = False
+        went = went and sep in ("&&", "||", "|")
+        raw = seg
+        if _COPROC.match(seg):
+            notes["ok"] = False
         for inner in _substitutions(seg) if moved else ():  # it runs in the new folder or on the new branch
             out += [_AGAIN, _ENTER, *_segments(inner, depth + 1, notes), _LEAVE, _LEAVE]
         moved = moved or bool(_MOVES.search(seg.translate(_UNQUOTE)))
         seg = _strip(seg, notes)
         if not seg:
             continue
+        if re.match(r"(cd|pushd|popd)(\s|$)", seg):
+            # only a plain cd in this shell moves it: not `env cd`, `cd x |`, `( cd x )`, `if …; then cd x`
+            seg = _Cd(seg)
+            seg.holds = sep not in ("|", "||") and seps[k + 1:k + 2] != ["|"] and re.match(r"(cd|pushd)\s", raw) \
+                and not re.search("[<>]", re.sub(r"\d*>>?\s*(/dev/null(?=\s|$)|&\d)|&>\s*/dev/null(?=\s|$)", "", raw))
+            # its folder may not exist (yet), unless all that follows needs it to
+            seg.sure = all(x == "&&" for x in seps[k + 1:])
+            went, doubt = True, doubt or sep == "&&"
         behind = _behind(seg)[1:]
         if behind:
             # `HOME=x git push`: the segment stays as written (never allowed; rules on the assignment see it),
@@ -780,7 +898,7 @@ def _parse(command, depth, notes):
                 rest = " ".join(shlex.split(rest))
             except ValueError:
                 pass
-            out.extend(_segments(rest, depth + 1, notes))
+            out.extend(_moved(_segments(rest, depth + 1, notes)))
             continue
         m = _XARGS.match(seg) or _WATCH.match(seg)
         if m:
@@ -790,8 +908,11 @@ def _parse(command, depth, notes):
             if seg.startswith("watch"):
                 w = _words(inner)
                 inner = " ".join(w) if w else inner
+            else:
+                seg = _Xargs(seg)
+                seg.source = _pipe_source(fed, seg)
             out.append(seg)
-            out.extend(_segments(inner, depth + 1, notes))
+            out.extend(_moved(_segments(inner, depth + 1, notes)))
             continue
         if re.match(r"flock(\s|$)", seg):
             # flock with options this parser doesn't know: show the floors every tail of its words, so the
@@ -806,14 +927,14 @@ def _parse(command, depth, notes):
                 script = x[2:] if x.startswith("-c") and len(x) > 2 else x.split("=", 1)[1] \
                     if x.startswith("--com") and "=" in x else None
                 if script:
-                    out.extend(_segments(script, depth + 1, notes))
+                    out.extend(_moved(_segments(script, depth + 1, notes)))
             continue
         if _ORCH_REPORT.match(seg):
             seg = _blank_quoted(seg)  # a status message is prose; its substitutions were checked above
         out.append(seg)
         m = _SUDO.match(seg)
         if m:
-            out.extend(_segments(seg[m.end():], depth + 1, notes))
+            out.extend(_moved(_segments(seg[m.end():], depth + 1, notes)))
     return out
 
 
@@ -1716,6 +1837,9 @@ _LISTERS = {"find", "git", "grep", "egrep", "fgrep", "rg", "ls", "head", "tail",
             "basename", "dirname", "wc", "seq", "jq", "realpath"}
 
 
+_FORMAT = re.compile(r"--(format|pretty)=(t?format:)?((%[a-zA-Z]{1,2}|[\s,:|])*|\w+)")
+
+
 def _repo_lister(text, vs=None):
     """A substitution whose output is file names or text from the repo: listing and reading tools only, with no
     absolute, home or parent path and nothing expanded. Unlike printf, echo, sed or tr, these can't spell out a
@@ -1728,6 +1852,9 @@ def _repo_lister(text, vs=None):
         w = _words(seg)
         if not w or w[0] not in _LISTERS:
             return False
+        if any('"' in x if w[0] == "jq" else re.match(r"--?(format|pretty|printf)", x) and not _FORMAT.fullmatch(x)
+               for x in w):
+            return False  # a jq string or a format spells out anything ("\\u002e", %x2e)
         for x in w[1:]:
             if x.startswith(("/", "~")) or ".." in x.split("/") or "`" in x:
                 return False
@@ -1803,6 +1930,12 @@ def var_sources(segs):
                                   "declare", "typeset", "printf", "unset"):
                     names += [(re.match(r"-?\w?([A-Za-z_]\w*)", x).group(1), ("other", None)) for x in w[1:]
                               if re.fullmatch(r"(-[av])?[A-Za-z_]\w*(=.*)?", x)]
+        for name, val in re.findall(r"\$\{([A-Za-z_]\w*):?=([^}]*)\}", seg):  # sets it, if it isn't set
+            val = _unquote(val)
+            kind = ("lit" if _SAFE_VALUE.fullmatch(val) else "text", val) if val and not re.search(r"[$`\\]", val) else \
+                ("other", None)
+            if src.get(name) != kind:
+                names.append((name, kind))
         for name, kind in names:
             seen[name] = seen.get(name, 0) + 1
             src[name] = kind if seen[name] == 1 else ("other", None)
@@ -2068,6 +2201,57 @@ _REDIR_WORD = re.compile(r"^\d*(>>?|<|&>>?|>\|)")
 _SWITCH_DEFAULT = re.compile(GIT + r"(switch|checkout)\s+(?:-\S+\s+)*(main|master)\b")
 
 
+# git subcommands that leave the current branch what it is
+_STAYS = set("""add am annotate apply archive blame bundle cat-file check-attr check-ignore cherry cherry-pick clean clone
+    commit commit-graph commit-tree config count-objects describe diff diff-files diff-index diff-tree difftool fetch
+    for-each-ref format-patch fsck gc grep hash-object help init lfs log ls-files ls-remote ls-tree maintenance merge
+    merge-base merge-file merge-tree mergetool mv name-rev notes prune pull push range-diff reflog remote repack replace
+    reset restore rev-list rev-parse revert rm shortlog show show-branch show-ref sparse-checkout status submodule tag
+    update-index update-ref var verify-commit verify-tag version whatchanged worktree write-tree""".split())
+_SWITCH_OPTS = {"-b", "-B", "-c", "-C", "-q", "-f", "-t", "-m", "-d", "--quiet", "--force", "--create", "--force-create",
+                "--track", "--no-track", "--detach", "--merge", "--guess", "--no-guess", "--progress", "--no-progress"}
+
+
+def _may_switch(seg, vs):
+    """May this git command leave the repo on main, or on a branch it doesn't name? `git switch -`, `git stash branch x`,
+    an alias …: only what is understood doesn't."""
+    w = _words(seg)
+    if w is None:
+        return bool(re.match(r"git\s", seg))
+    w = _subst_all(w, vs)
+    if _SWITCH_DEFAULT.search(seg) or _SWITCH_DEFAULT.search(" ".join(w)):
+        return True  # (also `git checkout main -- file`, as ever)
+    if not w or w[0] != "git":
+        return False
+    i = 1
+    while i < len(w) and w[i].startswith("-"):
+        i += 2 if w[i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env") else 1
+    sub, args = "".join(w[i:i + 1]), w[i + 1:]
+    names = [x for x in args if not x.startswith("-")]
+    if sub in ("switch", "checkout"):
+        end = args.index("--") if "--" in args else len(args)
+        if sub == "checkout" and args[end + 1:]:
+            return False  # `git checkout [<tree>] -- <path>…`: files
+        args = args[:end]
+        names = [x for x in args if not x.startswith("-") or x == "-"]
+        to = names[0] if names else ""
+        if {"-t", "--track"} & set(args) and not {"-b", "-B", "-c", "-C", "--create", "--force-create"} & set(args):
+            to = to.rsplit("/", 1)[-1]  # `git switch -t origin/main` makes and enters main
+        return any(x.startswith("-") and x != "-" and x not in _SWITCH_OPTS for x in args) or \
+            bool(names) and (to in DEFAULT_BRANCHES or not re.fullmatch(r"\w[\w./+-]*|\.[\w./-]*|HEAD[~^\d]*", to))
+    if sub == "stash":
+        return names[:1] == ["branch"]
+    if sub == "rebase":
+        return len(names) > 1  # `git rebase main other` ends on other
+    if sub == "branch":
+        return any(re.match(r"-[a-zA-Z]*[mMcCf]|--(move|copy|force)", x) for x in args)
+    return bool(sub) and sub not in _STAYS
+
+
+def _subst_all(words, vs):
+    return [_subst_vars(x, vs) for x in words]
+
+
 def _git_dir(seg, cur_dir):
     """(does git run somewhere else?, where: None when unknown). Every -C applies in order, each relative to
     the last; --git-dir / --work-tree make it unknown."""
@@ -2152,7 +2336,7 @@ def _cd_target(seg, cur_dir):
     if first not in _CD_WORDS:
         # cd inside something else (CDPATH=… cd x, a function, a quoted script): where it lands is unknown
         return (True, None) if re.search(r"(^|[\s;&|(])(cd|pushd|popd)(\s|$)", seg) else (False, cur_dir)
-    if words is None or first == "popd":
+    if words is None or first == "popd" or isinstance(seg, _Cd) and not seg.holds:
         return True, None
     args = [w for w in words[1:] if not _REDIR_WORD.match(w)]
     while args and args[0] in ("-P", "-L"):
@@ -2169,6 +2353,8 @@ def _cd_target(seg, cur_dir):
         return True, None
     new = os.path.normpath(os.path.join(cur_dir or "/", target))
     # resolve symlinks only where they can exist (cur_dir is already resolved): keeps a long cd chain linear
+    if isinstance(seg, _Cd) and not seg.sure and not (os.path.isdir(new) and os.access(new, os.X_OK)):
+        return True, None  # it fails: what follows runs where it was
     return True, os.path.realpath(new) if os.path.lexists(new) else new
 
 
@@ -2274,15 +2460,14 @@ def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
                 seg_dir = gd
                 seg_branch = branch_of(seg_dir) if seg_dir else None
             items.append((seg, seg_dir, None if switched else seg_branch))
-            switched = switched or bool(_SWITCH_DEFAULT.search(seg) or _SWITCH_DEFAULT.search(
-                " ".join(_subst_vars(w, vs) for w in _words(seg) or ())))
+            switched = switched or _may_switch(seg, vs)
     else:
         items = [(s, cwd, branch) for s in _file_subjects(tool, tool_input, cwd)]
         vs = {}
-    prev = None
     allow_rules = set()
+    # commands that write a file, which a later cat may feed to xargs
+    writers = [s for s, _, _ in items if tool == "Bash" and any(t not in _SCRATCH for t in _redirect_targets(s))]
     for subj, d, br in _in_time(items, command, notes, cwd, branch):
-        producer, prev = prev, None if isinstance(subj, _Aside) else subj
         if isinstance(subj, _Aside) and not subj:
             continue  # a mark
         if time.monotonic() > _budget["deadline"]:
@@ -2291,8 +2476,9 @@ def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
             break
         v = _classify(rs, tool, subj, d if tool == "Bash" else (d or cwd), br, top, parsed, vs)
         if v.category == "allow" and tool == "Bash" and re.match(r"xargs(\s|$)", subj) and \
-                not (producer and _repo_lister(producer, vs)):
-            # its arguments come from the command before it: printf/echo could spell out a secret's path
+                not (getattr(subj, "source", None) and _repo_lister(subj.source, vs)
+                     and all(subj.endswith(s) for s in writers)):
+            # its arguments come from its input: printf/echo, or a file just written, could spell out a secret's path
             v = Verdict("judge", "judge:xargs-input")
         if v.category == "floor":
             # a delegation applies to the repo the command acts on, not to where the session sits
