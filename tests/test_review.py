@@ -462,14 +462,23 @@ class ReviewTest(unittest.TestCase):
             self.assertIn("tests/test_a.py", queue.list(self.cfg, "open")[-1]["reviewSummary"])
             self.assertNotIn("reviewLost", sessions.entries(self.cfg)[0])
 
+    def test_the_users_approval_of_a_blocked_call_is_for_one_lost_baseline(self):
+        self.commit("a.txt", "1\n")
+        self.lose_the_baseline()
+        event = {**self.event("pytest", "PermissionDenied"), "permission_mode": "auto", "reason": "no"}
+        item = gate.permission_denied(self.cfg, event)
+        retry = lambda: gate.pre_tool_use(self.cfg, {**event, "hook_event_name": "PreToolUse"})["hookSpecificOutput"]  # noqa: E731
+        self.assertEqual(retry()["permissionDecision"], "deny")
+        item = queue.get(self.cfg, item["id"])
+        self.assertEqual((item["rev"], item["codeHashes"], len(item["codeBaselines"])), (1, {}, 1))
+        queue.decide(self.cfg, item["id"], "allow", "once", "user", "", rev=1)
+        self.commit("a.txt", "2\n")  # HEAD moves: another starting point than the one that was approved
+        self.assertEqual(retry()["permissionDecision"], "deny")
+        self.assertTrue(queue.get(self.cfg, item["id"])["codeChanged"])
+
     def test_a_rebuilt_registry_without_a_baseline_adopts_no_head(self):
         self.commit("tests/test_a.py", "import subprocess\n")
-        live = self.cfg.state_dir / "live" / "s1.json"
-        d = json.loads(live.read_text())
-        for key in ("managedEntry", "reviewBases", "reviewTops"):  # as an earlier version left it
-            d.pop(key, None)
-        live.write_text(json.dumps(d))
-        (self.cfg.state_dir / "managed.json").write_text("[")
+        self.lose_the_baseline()
         self.assertIsNone(self.ptu("ls"))
         self.assertEqual(self.ptu("pytest"), "held")
         item = queue.list(self.cfg, "open")[-1]
@@ -483,6 +492,14 @@ class ReviewTest(unittest.TestCase):
         self.assertIsNone(self.ptu("pytest"))  # what was approved is the baseline now
         self.write("tests/test_c.py", "import socket\n")
         self.assertEqual(self.ptu("pytest"), "held")
+
+    def lose_the_baseline(self):
+        live = self.cfg.state_dir / "live" / "s1.json"
+        d = json.loads(live.read_text())
+        for key in ("managedEntry", "reviewBases", "reviewTops"):  # as an earlier version left it
+            d.pop(key, None)
+        live.write_text(json.dumps(d))
+        (self.cfg.state_dir / "managed.json").write_text("[")
 
     def test_a_file_name_sets_no_baseline(self):
         name = "@lost:/x/.git/a.py"

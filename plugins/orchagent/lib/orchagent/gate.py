@@ -383,14 +383,14 @@ def _review_item(cfg, ctx, fp, extra):
     if item and _same_code(item, extra):
         return item
     ids = sessions.lineage(entry) | {sid}
-    hashes = extra["reviewHashes"]
+    code = {"codeHashes": extra["reviewHashes"], "codeBaselines": extra["reviewBaselines"]}
     for it in queue.list(cfg):
         if it.get("fingerprint") != fp or it.get("sessionId") not in ids or it.get("category") not in queue.USER_ONLY or \
-                it.get("codeHashes") == hashes:
+                all((it.get(k) or {}) == v for k, v in code.items()) and "codeHashes" in it:
             continue
         if it.get("status") in queue.OPEN and _compare(tool, inp, cwd)(it) and \
                 queue.revise(cfg, it["id"], f"code it runs has changed since, and the check flagged it: "
-                             f"{store.cut(extra['reviewSummary'], 300)}", codeHashes=hashes, files=_files(tool, inp, cwd)):
+                             f"{store.cut(extra['reviewSummary'], 300)}", **code, files=_files(tool, inp, cwd)):
             continue
         it = queue.get(cfg, it["id"]) or it
         if it.get("status") == "decided" and not it.get("consumed") and not _denied(it):
