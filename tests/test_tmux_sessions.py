@@ -34,6 +34,7 @@ class FakeTmux:
         self.alive = self.ready = True
         self.client = self.busy = self.unsent = False
         self.focus, self.input_at = True, 0.0  # of the attached client
+        self.popup, self.known = False, True
         self.submits = True   # what type_line returns
         self.start_error = None
         self.text = ""
@@ -60,7 +61,8 @@ class FakeTmux:
         return self.client
 
     def presence(self, name):
-        return tmuxctl.Presence(self.client, self.client and self.focus, self.input_at if self.client else 0)
+        return tmuxctl.Presence(self.client or not self.known, self.client and self.focus, self.input_at if self.client else 0, self.popup,
+                                self.known)
 
     def ready_for_input(self, name):
         return self.ready
@@ -744,8 +746,8 @@ class FlushTest(SessionBase):
         tmux_sessions.flush(self.cfg)
         self.assertEqual((self.tmux.did("type"), self.tmux.status), ([], "1 message waiting"))
         self.clock.now += 2
-        for unmet in ("ready", "focus", "busy"):
-            with mock.patch.object(self.tmux, unmet, unmet != "ready"):
+        for unmet in ("ready", "focus", "busy", "popup", "known"):
+            with mock.patch.object(self.tmux, unmet, unmet not in ("ready", "known")):
                 tmux_sessions.flush(self.cfg)
             self.assertEqual(self.tmux.did("type"), [], unmet)
         tmux_sessions.flush(self.cfg)
@@ -840,13 +842,14 @@ class LifeCycleTest(SessionBase):
         def mail(): self.post()
         def item(): queue.create(self.cfg, "question", SID, "demo-app", question="?")
         def attached(): self.tmux.client = True
+        def unknown(): self.tmux.known = False
         def recent(): self.finished(age=7190)
         def not_done(): self.finished(kind="status")
         def busy(): self.live(age=7201, state="busy")
         def no_report(): self.live(age=7201, reports=[])
-        for unmet in (recent, not_done, busy, no_report, attached, mail, item):  # the last two stay
+        for unmet in (recent, not_done, busy, no_report, attached, unknown, mail, item):  # the last two stay
             with self.subTest(unmet.__name__):
-                self.tmux.client = False
+                self.tmux.client, self.tmux.known = False, True
                 self.finished()
                 unmet()
                 self.assertEqual((self.close(), self.tmux.did("kill")), ([], []))

@@ -12,7 +12,7 @@ import time
 import unicodedata
 from contextlib import contextmanager
 
-from . import cli, queue, sessions, tmux_sessions
+from . import cli, queue, sessions, tmux_sessions, tmuxctl
 
 GUARD_SECONDS = 1.0    # keys this soon after something new is drawn were meant for what was there before
 SETTLE_SECONDS = 0.05  # a key counts once nothing has followed it for this long,
@@ -194,6 +194,7 @@ class Term:
     def __init__(self, fd_in, fd_out):
         self.fd_in, self.fd_out = fd_in, fd_out
         self.began = self.last = 0.0  # when the latest burst of input began, and when input last arrived
+        self.on_input = None          # called once, at the first input
 
     def read_key(self) -> str:
         """The next key pressed by itself. "" for anything else: a held key, pasted text, an escape sequence
@@ -212,6 +213,9 @@ class Term:
                 if not part:
                     raise EOFError
                 self.last = self.clock()
+                if self.on_input:
+                    call, self.on_input = self.on_input, None
+                    call()
                 if not data:
                     self.began = self.last
                 data += part
@@ -305,6 +309,22 @@ def terminal(fd_in=0, fd_out=1):
             pass  # the terminal is gone
         for s, handler in handlers.items():
             signal.signal(s, handler)
+
+
+@contextmanager
+def over(session, client, term):
+    """While this screen is a popup over a tmux session: the watcher types nothing under it, and a key pressed in it
+    shows that the user is at that client."""
+    if not session:
+        yield
+        return
+    if client:
+        term.on_input = lambda: tmuxctl.looked(client)
+    tmuxctl.request_screen_opened(session)
+    try:
+        yield
+    finally:
+        tmuxctl.request_screen_closed(session)
 
 
 @contextmanager

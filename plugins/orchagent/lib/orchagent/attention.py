@@ -28,12 +28,21 @@ NOBODY = tmuxctl.Presence(False, False, 0)
 SHOWN, READ = 100, 300     # characters of a session's text in a notification, and how many are looked at for secrets
 KEYWORD = r"(?i:passw(?:or)?d|passphrase|secret|token|bearer|credentials?|api[ _-]?key)"
 VALUE = r"""(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|\S+)"""
+NAMED = rf"{KEYWORD}[\w-]*[\"']?"
 SECRET = re.compile(rf"://[^\s/@]+@"                                                  # user:password@host
-                    rf"|{KEYWORD}[\w-]*\s*(?:[=:]|[=:]?\s+(?!{KEYWORD})(?:is\s+)?){VALUE}"
-                    r"|\b(?:gh[opsu]|github_pat|glpat|sk|xox[a-z])[_-][\w-]{8,}")
-LONG = re.compile(r"[\w+/=.-]{20,}")
-# letters and digits in turns: a key or a hash. Words, dates and numbers in a path are each of one kind
-MIXED = re.compile(r"[A-Za-z]\d+[A-Za-z]|\d[A-Za-z]+\d")
+                    # after "=" or ":" whatever follows; without one, the next word unless that is a keyword itself
+                    rf"|{NAMED}(?:\s*[=:]\s*(?:{NAMED}[\s=:]+(?:is\s+)?)*|\s+(?!{KEYWORD})(?:is\s+)?){VALUE}"
+                    r"|\b(?:gh[opsu]|github_pat|glpat|sk|xox[a-z])[_-][\w-]{8,}|\b(?:AKIA|ASIA)[A-Z0-9]{12,}"
+                    r"|(?<![\w+/=.-])(?=\S*\d)(?=\S*[a-z])(?=\S*[A-Z])[A-Za-z0-9+/]{40}(?![\w+/.-])")  # an AWS secret key
+LONG = re.compile(r"[\w+/=.-]{12,}")
+PART = re.compile(r"[\w+=-]{12,}")  # of a path or a file name
+SWITCH = re.compile(r"(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])")
+
+
+def _random(word):
+    """Does it hold a key or a hash: letters and digits that take turns, in one part of a path? Unlike V2Controller,
+    e2e or 1920x1080."""
+    return any(len(SWITCH.findall(part)) > 2 for part in PART.findall(word))
 
 
 class Need(NamedTuple):
@@ -58,7 +67,7 @@ def _masked(text):
         whole = re.sub(r"\S*$", "", text)  # half a word could be a secret that no longer looks like one,
         text = whole if len(whole) >= SHOWN else text  # but the end of such a long word isn't shown anyway
     text = SECRET.sub("***", text)
-    text = LONG.sub(lambda m: "***" if MIXED.search(m.group()) else m.group(), text)
+    text = LONG.sub(lambda m: "***" if _random(m.group()) else m.group(), text)
     return shortened(text + ("…" if cut else ""), SHOWN, prose=True)
 
 
@@ -104,8 +113,8 @@ def _needs(cfg, now):
         if e.get("kind") == "tmux":
             count, oldest = tmux_sessions.stuck_mail(cfg, e, now)
             if count:
-                out.append(Need(f"mail:{e['key']}:{oldest}", e, f"{tmux_sessions.waiting_text(count)}: a dialog or an "
-                                "unsent draft is in the way", oldest + tmux_sessions.STUCK_SECONDS))
+                out.append(Need(f"mail:{e['key']}:{oldest}", e, f"{tmux_sessions.waiting_text(count)}: a dialog, a "
+                                "request screen or an unsent draft is in the way", oldest + tmux_sessions.STUCK_SECONDS))
     return out
 
 
@@ -212,6 +221,8 @@ def _bring(cfg, now, fresh, before, there, state):
             for n in group:
                 tries = before["failed"].get(n.key, (0, 0))[0]
                 del state["announced"][n.key]
+                if n.key in before["seen"]:
+                    state["seen"][n.key] = before["seen"][n.key]  # so that the next try opens no tab either
                 state["failed"][n.key] = (tries + 1, now + RETRY_SECONDS[min(tries, len(RETRY_SECONDS) - 1)])
             changed = True
     if changed:

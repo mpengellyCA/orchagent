@@ -437,7 +437,7 @@ def cmd_request(cfg, a):
     name = tmuxctl.current_session()
     e = next((x for x in sessions.active_entries(cfg) if name and x.get("tmux") == name), None)
     try:
-        with request_screen.terminal() as term:
+        with request_screen.terminal() as term, request_screen.over(name, a.client, term):
             if e:
                 return request_screen.run(cfg, e, term)
             request_screen.notice(term, "This isn't a session that orchAgent manages: press F8 inside one.")
@@ -611,7 +611,8 @@ def parser():
     s = sub.add_parser("attach", help="you: open a managed session in this terminal")
     s.add_argument("key", help="registry key, project or session name")
     s.add_argument("--request", action="store_true", help="with what it needs from you on top")
-    sub.add_parser("request", help="you: answer what this session needs (F8 inside it)")
+    s = sub.add_parser("request", help="you: answer what this session needs (F8 inside it)")
+    s.add_argument("--client", help="the tmux client it opens in")
     sub.add_parser("snapshot", help="master: compact JSON state of every managed session")
     s = sub.add_parser("service", help="install, remove or check the dashboard's systemd user units")
     s.add_argument("action", choices=("install", "uninstall", "status"))

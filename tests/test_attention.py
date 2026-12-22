@@ -28,7 +28,8 @@ class Base(unittest.TestCase):
         self.tmux = FakeTmux()
         self.tmux.clients = set()  # names of the attached sessions
         self.tmux.focused = set()  # and of those the user looks at
-        self.tmux.presence = lambda name: tmuxctl.Presence(name in self.tmux.clients, name in self.tmux.focused, 0)
+        self.tmux.presence = lambda name: tmuxctl.Presence(name in self.tmux.clients, name in self.tmux.focused, 0,
+                                                              self.tmux.popup, self.tmux.known)
         self.statuses = []
         self.tmux.set_status = lambda name, text: self.statuses.append((name, text))
         self.clock = FakeTime()
@@ -210,10 +211,12 @@ class MailTest(Base):
         self.assertIn("1 message waiting", self.sent[0][1])
 
     def test_not_when_it_can_be_delivered_or_is_being_read(self):
-        for change in ({"ready": True}, {"busy": True}, {"alive": False},
+        for change in ({"known": False}, {"ready": True}, {"busy": True}, {"alive": False},
                        {"clients": {"orch-k1"}, "focused": {"orch-k1"}}):
             with self.subTest(change), mock.patch.multiple(self.tmux, **change):
                 self.assertEqual(self.due(400), [])
+        with mock.patch.multiple(self.tmux, ready=True, popup=True):  # a request screen left open is in the way too
+            self.assertEqual(len(self.due(400)), 1)
         self.change(wokenAt=self.now + 390)  # the line was typed a moment ago
         self.assertEqual(self.due(400), [])
         self.assertEqual(len(self.due(460)), 1)
@@ -280,6 +283,28 @@ class BringTest(Base):
         self.step(70)
         self.assertEqual(self.statuses, [("orch-k1", f"{p} needs you: F8")])
         self.assertEqual((self.tabs, len(self.sent)), ([], 1))
+
+    def test_unknown_presence_still_notifies(self):
+        self.tmux.clients.add("orch-k1")
+        self.tmux.known = False
+        self.escalate(self.item())
+        self.step()
+        self.step(20)
+        self.assertEqual((self.tabs, len(self.sent)), ([], 1))
+
+    def test_a_failed_notification_for_something_seen_opens_no_tab_later(self):
+        self.notify_works = False
+        self.look("orch-k1")
+        self.escalate(self.item())
+        self.step()
+        self.look()
+        self.tmux.clients.clear()
+        for t in (2, 62, 92, 212):
+            self.step(t)
+        self.assertEqual((self.tabs, len(self.sent)), ([], 3))
+        self.notify_works = True
+        self.step(812)
+        self.assertEqual((self.saved()["seen"], self.saved()["failed"], self.tabs), ({}, {}, []))
 
     def test_seen_but_left_open(self):
         for stays_attached in (True, False):
@@ -534,7 +559,10 @@ class TextTest(Base):
     def test_secrets_in_a_question_are_masked(self):
         for secret in ("ghp_a1B2c3D4e5F6g7H8i9J0k1L2", "password=hunter2", "API key: hunter2", "token is hunter2",
                        "https://bob:hunter2@host/x", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "Bearer hunter2",
-                       "AKIAIOSFODNN7EXAMPLE", "DB_PASSWORD='hunter2 x'"):
+                       "AKIAIOSFODNN7EXAMPLE", "DB_PASSWORD='hunter2 x'", "password: Secret-hunter2", "password = Password:hunter2",
+                       "token: token-hunter2", "password: token hunter2", "secret: token: hunter2", '"password": "hunter2"',
+                       "password: bearer hunter2", "3f786850e387550fdab836ed7e6dc881de23001b",
+                       "550e8400-e29b-41d4-a716-446655440000", "aB3-xY9_kL2-pQ7rT", "x/aB3xY9kL2pQ7/y"):
             with self.subTest(secret):
                 self.ask(f"Use {secret} for it?")
                 self.master(False)
@@ -544,7 +572,8 @@ class TextTest(Base):
                 self.assertIn("***", text)
 
     def test_a_huge_text_costs_nothing(self):
-        for text in ("token" * 8_000, "password" * 5_000, "secret-" * 6_000, "a" * 300_000, "a1" * 150_000, "token " * 50_000, "://" * 100_000, "- " * 150_000):
+        for text in ("token" * 8_000, "password" * 5_000, "secret-" * 6_000, "token: " * 6_000, "token=token " * 4_000,
+                     "a" * 300_000, "a1" * 150_000, "token " * 50_000, "://" * 100_000, "- " * 150_000):
             began = time.monotonic()
             attention._said(text)
             self.assertLess(time.monotonic() - began, 0.2, text[:10])
@@ -560,6 +589,8 @@ class TextTest(Base):
 
     def test_ordinary_words_are_not_masked(self):
         for text in ("src/checkout/components/PaymentButton2.tsx", "database/migrations/2026_12_22_101500_create_x.php",
+                     "tests/e2e/checkout.spec.ts", "resources/js/i18n/en.json", "public/images/hero-1920x1080.png",
+                     "app/Http/Controllers/Api/V2Controller.php", "kubernetes/v1beta1/deployment.yaml",
                      "feature/2026-fix-checkout-flow", "docs/specs/2026-12-22-tmux-kitty-sessions-design.md"):
             self.assertEqual(attention._said(f"Delete {text}?"), f"Delete {text}?")
 
@@ -567,6 +598,11 @@ class TextTest(Base):
         self.escalate(self.ask("Use \u201cmain\u201d \u2014 or a branch? <b>"))
         self.step()
         self.assertTrue(self.body().endswith("Use \u201cmain\u201d \u2014 or a branch? <b>"))
+
+    def test_a_value_that_begins_with_a_keyword_is_masked(self):
+        for text in ("password: Secret123!", "password = Password123!", "token: token-abc1", "secret=token123",
+                     "password: token abc123", "token: secret: abc123"):
+            self.assertEqual(attention._said(text), "***")
 
     def test_session_text_is_cleaned_and_cut(self):
         self.escalate(self.ask("a\x1b[31m\nb\u202e " + "c" * 500))

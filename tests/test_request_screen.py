@@ -491,8 +491,9 @@ class CommandTest(Base):
             self.permission()
             self.assertNotIn("display-popup", self.attach(KEY)[2])
             argv = self.attach(KEY, "--request")[2]
-        self.assertEqual(argv[7:9], [";", "display-popup"])
-        self.assertTrue(argv[-1].endswith("/bin/orch request"), argv)
+        self.assertEqual(argv[7:10], [";", "run-shell", "-C"])
+        self.assertIn("display-popup", argv[-1])
+        self.assertIn("/bin/orch request --client", argv[-1])
 
     def test_attach_when_it_cant_be_reopened(self):
         with mock.patch.object(tmux_sessions, "reopen", return_value=False):
@@ -982,6 +983,94 @@ os.rename({str(out) + "~"!r}, {str(out)!r})
         self.addCleanup(popup.kill)
         self.wait(lambda: "approve once" in clients["a"][1]())
         self.assertIn("push-from-a", clients["a"][1]())
+
+    # ------------------------------------------------ is the user looking?
+
+    def seen(self, n="a"):
+        """(attached, looking, popup open)"""
+        p = tmuxctl.presence(self.key(n))
+        return p.attached, p.focused, p.popup
+
+    def expect(self, *seen):
+        self.wait(lambda: self.seen() == seen)
+
+    def popup(self):
+        """An open request that orchAgent's own tab shows, and that nobody has touched."""
+        self.tmux_session("a", "push-from-a")
+        fd, shown = self.client("a", "--request")
+        self.wait(lambda: "approve once" in shown())
+        self.expect(True, False, True)
+        return fd, shown
+
+    @concurrently
+    def test_untouched_popup_in_a_background_tab(self):
+        self.popup()
+        time.sleep(1.2)
+        self.assertEqual(self.seen(), (True, False, True))
+
+    @concurrently
+    def test_focus_reaches_the_session_through_the_popup(self):
+        fd, _ = self.popup()
+        os.write(fd, b"\x1b[I")
+        self.expect(True, True, True)
+        os.write(fd, b"\x1b[O")  # to another tab, with the popup left open
+        self.expect(True, False, True)
+        os.write(fd, b"\x1b[I")
+        self.expect(True, True, True)
+        time.sleep(1.2)  # keys count from then on
+        os.write(fd, b"q")
+        self.expect(True, True, False)  # and no key was pressed since
+
+    @concurrently
+    def test_typing_in_the_popup_is_looking(self):
+        """Attached by hand: the terminal had the focus all along, so no focus event comes."""
+        fd, shown = self.popup()
+        time.sleep(1.1)
+        os.write(fd, b"d")
+        self.wait(lambda: "Reason" in shown())
+        self.expect(True, True, True)
+        os.write(fd, b"\x03")  # back at the item
+        time.sleep(1.5)
+        os.write(fd, b"q")
+        self.expect(True, True, False)
+
+    @concurrently
+    def test_f8_over_a_session_in_use(self):
+        self.tmux_session("a", "push-from-a")
+        fd, shown = self.client("a")
+        other, _ = self.client("a")
+        time.sleep(1.1)
+        os.write(fd, b"x")
+        self.expect(True, True, False)
+        os.write(fd, b"\x1b[19~")
+        self.wait(lambda: "approve once" in shown())
+        self.expect(True, True, True)
+        os.write(fd, b"\x1b[O")
+        self.expect(True, False, True)  # the other client was never looked at
+        os.write(other, b"\x1b[I")
+        self.expect(True, True, True)
+
+    @concurrently
+    def test_a_new_client_does_not_inherit_the_focus(self):
+        self.tmux_session("a")
+        fd, _ = self.client("a")
+        os.write(fd, b"\x1b[I")
+        self.expect(True, True, False)
+        name = tmuxctl.tmux("list-clients", "-t", f"={self.key('a')}", "-F", "#{client_name}")[1].strip()
+        self.assertIn(f"@looked-{name} ", tmuxctl.tmux("show-options", "-s")[1])
+        tmuxctl.tmux("detach-client", "-t", name)
+        self.wait(lambda: f"@looked-{name} " not in tmuxctl.tmux("show-options", "-s")[1])  # names are used again
+
+    @concurrently
+    def test_a_killed_request_screen_is_no_popup(self):
+        self.tmux_session("a")
+        dead = subprocess.Popen(["true"])
+        started = sessions.process_started(dead.pid)
+        dead.wait()
+        for pid, start, popup in ((dead.pid, started or 1, False), (os.getpid(), 1, False),
+                                  (os.getpid(), sessions.process_started(os.getpid()), True)):
+            tmuxctl.tmux("set-option", "-t", f"={self.key('a')}:", f"@request-{pid}", str(start))
+            self.assertEqual(self.seen(), (False, False, popup))
 
     def test_current_session_needs_this_server(self):
         for value in ("", "/tmp/tmux-0/default,1,0"):  # none, and another server's session 0

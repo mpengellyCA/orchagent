@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
+from . import sessions
+
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent.parent
 LINE = "[orchAgent] You have a message."
 START_TIMEOUT = 30
@@ -88,7 +90,8 @@ def new_session(name: str, cwd: str, argv: list[str], env: dict[str, str], orch_
     for key, value in env.items():
         args += ["-e", _arg(f"{key}={value}")]
     cmd = _command([*args, "--", *map(_arg, argv)])
-    server_env = dict(os.environ)
+    # not those that mark what runs inside a Claude session: the user's own windows on this server would have them too
+    server_env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
     server_env["ORCH_BIN"] = orch_bin or server_env.get("ORCH_BIN") or str(PLUGIN_ROOT / "bin" / "orch")
     if tmux("list-sessions")[0] != 0:  # this call starts the server
         # in its own scope it survives a restart of the service that started it
@@ -107,7 +110,10 @@ def attach_command(name: str, popup: list[str] | None = None) -> list[str]:
     """The command line that attaches this terminal to a session, with `popup` running on top as F8 would."""
     argv = _command(["attach-session", "-t", _session(name)])
     if popup:
-        argv += [";", "display-popup", "-t", _pane(name), "-E", "-w", "90%", "-h", "70%", shlex.join(popup)]
+        # run-shell -C fills in the client's name, as in tmux.conf
+        command = shlex.join(popup).replace("#", "##") + " --client '#{client_name}'"
+        argv += [";", "run-shell", "-C",
+                 f"display-popup -t {shlex.quote(_pane(name))} -E -w 90% -h 70% {shlex.quote(command)}"]
     return argv
 
 
@@ -124,27 +130,61 @@ def exists(name: str) -> bool:
     return tmux("has-session", "-t", _session(name))[0] == 0
 
 
-def attached(name: str) -> bool:
-    code, out = tmux("list-clients", "-t", _session(name))
-    return code == 0 and bool(out.strip())
-
-
 class Presence(NamedTuple):
     attached: bool
-    focused: bool    # the user looks at it
-    input_at: float  # the latest input of any attached client: a key, the mouse, or the focus coming or going
+    focused: bool        # the user looks at it
+    input_at: float      # the latest input of any attached client: a key, the mouse, or the focus coming or going
+    popup: bool = False  # a request screen is open over it
+    known: bool = True   # False: tmux didn't say, so somebody may be there
 
 
 def presence(name: str) -> Presence:
     """Who is at a session. tmux flags every client as focused from the moment it attaches (seen in 3.8), a tab opened
     in the background too. The flag counts once the client has had input, which the focus coming in is as well; the
-    terminal's own answers to tmux aren't. Both times are in whole seconds."""
+    terminal's own answers to tmux aren't. While a popup is open tmux notes no input: then @looked-<client> says so,
+    set by the focus hooks in tmux.conf and by the request screen. Times are in whole seconds."""
     code, out = tmux("list-clients", "-t", _session(name), "-F",
-                     "#{client_created} #{client_activity} #{client_flags}")
-    clients = [line.split(" ", 2) for line in out.splitlines()] if code == 0 else []
-    return Presence(bool(clients), any("focused" in flags.split(",") and int(activity) > int(created)
-                                       for created, activity, flags in clients),
-                    max((int(activity) for _, activity, _ in clients), default=0))
+                     "client #{client_created} #{client_activity} #{client_flags} #{client_name}", ";",
+                     "show-options", "-t", _pane(name), ";", "show-options", "-s")
+    if code == 1 and re.match(r"can't find session|no server running|error connecting", out):
+        return Presence(False, False, 0)
+    clients, looked, popup = [], set(), False
+    try:
+        if code != 0 or not re.search("^focus-events ", out, re.M):  # one of the server's options: the last part is there
+            raise ValueError(out)
+        for line in out.splitlines():
+            first, _, rest = line.partition(" ")
+            if first == "client":
+                created, activity, flags, client = rest.split(" ", 3)
+                clients.append((int(created), int(activity), "focused" in flags.split(","), client))
+            elif first.startswith("@looked-"):
+                looked.add(first.removeprefix("@looked-"))
+            elif first.startswith("@request-"):
+                popup |= sessions.is_running(int(first.removeprefix("@request-")), int(rest))
+    except ValueError:
+        return Presence(True, False, 0, known=False)
+    return Presence(bool(clients), any(flag and (activity > created or client in looked)
+                                       for created, activity, flag, client in clients),
+                    max((activity for _, activity, _, _ in clients), default=0), popup)
+
+
+def attached(name: str) -> bool:
+    """Is a terminal attached? True also when tmux doesn't say."""
+    return presence(name).attached
+
+
+def request_screen_opened(name: str) -> None:
+    """Note that this process is a popup over the session. If it is killed, its start time tells."""
+    tmux("set-option", "-t", _pane(name), f"@request-{os.getpid()}", str(sessions.process_started(os.getpid())))
+
+
+def request_screen_closed(name: str) -> None:
+    tmux("set-option", "-u", "-t", _pane(name), f"@request-{os.getpid()}")
+
+
+def looked(client: str) -> None:
+    """Note that the user is at this client (its name). tmux.conf takes the note away when the client goes."""
+    tmux("set-option", "-s", f"@looked-{client}", "1")
 
 
 def pane_text(name: str) -> str:

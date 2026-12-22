@@ -394,7 +394,7 @@ class TmuxTest(unittest.TestCase):
         """tmux 3.8 flags a client as focused when it attaches, before any focus event. A tab opened in the background
         must not pass for one the user looks at."""
         self.start(["cat"])
-        self.assertEqual(tmuxctl.presence("orch-t"), (False, False, 0))
+        self.assertEqual(tmuxctl.presence("orch-t"), (False, False, 0, False, True))
         fds = []
 
         def client():
@@ -441,6 +441,24 @@ class TmuxTest(unittest.TestCase):
         wait_for(focused)
         os.write(b, b"\x1b[O")
         wait_for(lambda: not focused())
+
+    def test_presence_unknown(self):
+        self.start(["cat"])
+        self.assertEqual(tmuxctl.presence("no-such"), (False, False, 0, False, True))
+        self.kill_server()
+        self.assertEqual(tmuxctl.presence("orch-t"), (False, False, 0, False, True))
+        for failure in ((tmuxctl.TIMED_OUT, "timed out"), (1, "lost server"), (0, "nonsense")):
+            with mock.patch.object(tmuxctl, "tmux", return_value=failure):
+                p = tmuxctl.presence("orch-t")
+                self.assertEqual((p.known, p.attached, p.focused), (False, True, False))
+
+    def test_the_server_does_not_inherit_a_claude_session(self):
+        with mock.patch.dict(os.environ, {"CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli", "ORCH_KEEP": "yes"}):
+            got = self.dump([])["env"]
+        self.assertEqual([k for k in got if k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")], [])
+        self.assertEqual(got["ORCH_KEEP"], "yes")
+        names = [line.split("=")[0] for line in tmuxctl.tmux("show-environment", "-g")[1].splitlines()]
+        self.assertEqual([k for k in names if k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")], [])
 
     def test_attached(self):
         self.start(["sleep", "60"])

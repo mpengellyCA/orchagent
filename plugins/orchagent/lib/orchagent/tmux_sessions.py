@@ -213,16 +213,16 @@ def _type_or_hold(cfg, e, interrupt, answered):
         return _interrupt(cfg, e, live)
     if on_screen or _in_turn(live, time.time()):
         return "queued; delivered when its current turn ends"
-    if not (interrupt or answered) and _user_there(name, time.time()):
-        return "the user is at this session; it goes out with their next prompt, or when they leave it"
+    p = tmuxctl.presence(name)
+    if not (interrupt or answered) and (p.popup or _user_there(p, time.time())):
+        return "the user may be at this session; it goes out with their next prompt, or when they leave it"
     return "" if _type(cfg, e) else "its prompt isn't empty, or a dialog is open"
 
 
-def _user_there(name, now):
+def _user_there(p, now):
     """Is the user looking at the session, or using it until a moment ago? A tab left open in the background isn't
-    in the way."""
-    p = tmuxctl.presence(name)
-    return p.focused or p.attached and now - p.input_at < AWAY_SECONDS
+    in the way. When tmux doesn't say, they may be."""
+    return not p.known or p.focused or p.attached and now - p.input_at < AWAY_SECONDS
 
 
 def _in_turn(live, now):
@@ -296,14 +296,18 @@ def _status_bar(cfg, e):
 
 def stuck_mail(cfg, e, now: float) -> tuple[int, float]:
     """(how many messages wait, since when) if the oldest has waited five minutes for a session that is idle and that
-    the user isn't at, but can't be typed into: a dialog is open, or a draft is in its prompt. Else (0, 0)."""
+    the user isn't at, but can't be typed into: a dialog or a request screen is open, or a draft is in its prompt.
+    Else (0, 0)."""
     mail = [m for i in sessions.lineage(e) for m in mailbox.pending(cfg, i)]
     oldest = min((store.parse_ts(m.get("ts")) or now for m in mail), default=now)
     name = e["tmux"]
     # a line typed a moment ago is about to start a turn that reads the mail
     if now - oldest < STUCK_SECONDS or now - (e.get("wokenAt") or 0) < QUIET_SECONDS or \
             _in_turn(sessions.live_get(cfg, e["sessionId"]), now) or not tmuxctl.exists(name) or \
-            _user_there(name, now) or tmuxctl.busy_on_screen(name) or tmuxctl.ready_for_input(name):
+            tmuxctl.busy_on_screen(name):
+        return 0, 0
+    p = tmuxctl.presence(name)
+    if _user_there(p, now) or not p.popup and tmuxctl.ready_for_input(name):
         return 0, 0
     return len(mail), oldest
 
@@ -353,7 +357,7 @@ def close_idle(cfg, now: float) -> list[str]:
             continue
         try:
             e = launcher.find(cfg, e["key"])  # it may have been stopped, reopened or switched meanwhile
-            if e.get("status") == "active" and _finished(cfg, e, now) and tmuxctl.exists(e["tmux"]) and not tmuxctl.attached(e["tmux"]):
+            if e.get("status") == "active" and _finished(cfg, e, now) and tmuxctl.exists(e["tmux"]) and not tmuxctl.presence(e["tmux"]).attached:
                 tmuxctl.kill(e["tmux"])
                 _update(cfg, e["key"], "closed (done and idle)")
                 closed.append(e["key"])
