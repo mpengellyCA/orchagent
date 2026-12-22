@@ -60,6 +60,26 @@ class PolicyTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.bash(cmd).rule, rule)
 
+    def test_terminal_control_is_floor(self):
+        # a managed session that can type into orchAgent's tmux server, or drive Kitty, can answer its own request
+        for cmd in ("tmux -L orchagent send-keys -t x a Enter", "tmux -Lorchagent ls",
+                    "tmux -S /tmp/tmux-1000/orchagent ls", "tmux -S/tmp/other ls", "tmux -uL orchagent ls",
+                    "env tmux -L orchagent ls", "timeout 5 tmux -L orchagent ls", "tmux -f x -L orchagent ls",
+                    "/usr/bin/tmux -L orchagent ls", 'tmux -L "orchagent" ls', 'bash -c "tmux -L orchagent ls"',
+                    "HOME=/tmp tmux -L orchagent ls",
+                    "kitty @ ls", "kitty @ --to unix:@k send-text a", "kitty @send-text a", "kitten @ ls",
+                    "kitty +kitten @ ls", "echo $(kitty @ ls)", "PATH=/usr/bin kitten @ ls",
+                    "orch attach x", "orch request", "orch _exec x", "ORCH_TMUX_SOCKET=x orch attach y",
+                    "env ORCH_CONFIG='a b' orch attach y"):
+            with self.subTest(cmd=cmd):
+                v = self.bash(cmd)
+                self.assertEqual((v.category, v.rule), ("floor", "floor:orch-control"))
+        for cmd in ("tmux -V", "tmux -L other ls", "tmux -L orchagent-test ls", "tmux capture-pane -p -S -100",
+                    'grep -r "kitty @" docs', "kitty --version", "kitten icat a@b.png",
+                    "ORCH_CONFIG=x orch status working", 'echo "tmux -L orchagent ls"'):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(self.bash(cmd).rule, "floor:orch-control")
+
     def test_no_false_floor_from_message_text(self):
         self.assertEqual(self.bash('git commit -m "fix push bug"').rule, "allow:git-local")
 

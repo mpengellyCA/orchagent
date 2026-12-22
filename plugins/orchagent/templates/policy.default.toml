@@ -128,6 +128,14 @@ pattern = '''^orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pe
 name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
+# whatever can type into orchAgent's tmux server (-L orchagent; -S: any socket) or drive Kitty could answer the
+# session's own request. Also these and orch after a kept assignment (`HOME=x tmux`, `ORCH_…=x orch attach`)
+pattern = '''^(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)*(?:tmux\s+(?:(?:-[2CDlNuUv]+|-[2CDlNuUv]*[cfT]\s*(?:"[^"]*"|'[^']*'|[^\s"']+)|-[2CDlNuUv]*L\s*(?!orchagent(?![\w.-]))[^\s"']+)\s+)*-[2CDlNuUv]*(?:S|L\s*["']?orchagent(?![\w.-]))|(?:kitty|kitten)\s+(?:\+\s*(?:kitten\s+)?)?@|orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b)[\w-])'''
+
+[[rule]]
+name = "floor:orch-control"
+category = "floor"
+tool = "Bash"
 # an interpreter one-liner or script naming orchAgent's files (`python3 -c "open('…/delegations.json','w')"`)
 pattern = '''^(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua)\b.*({state_dir}|{policy_dir}|{config_path})'''
 
