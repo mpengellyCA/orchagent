@@ -15,10 +15,10 @@ from . import cli, config, confirm, events, launcher, policy, queue, service, se
 PROMPT = "/orchagent:master"
 # In its own folder the master has none of a project's allow rules, and at a prompt nobody answers it decides nothing.
 # These are the commands it works with; none of them records the user's word by mistake (cli._by, cmd_launch). Not `delegate`,
-# `service` and `setup`; and what it records in the user's name is theirs to confirm, in auto mode too.
+# `service` and `setup`. Nor the verbs that record the user's word: the hook asks about those (confirm.py). An ask rule
+# for them would hide its text, which says what the request is: the dialog then only names the rule.
 PERMISSIONS = {"allow": ["Bash(orch snapshot)", "Bash(orch pending)", "Bash(orch watch --check)"] +
-               [f"Bash(orch {verb} *)" for verb in ("send", "decide", "answer", "launch", "expect", "retire", "relay")],
-               "ask": ["Bash(orch user-decide *)", "Bash(orch user-answer *)"]}
+               [f"Bash(orch {verb} *)" for verb in ("send", "decide", "answer", "launch", "expect", "retire", "relay")]}
 # what a managed session does with `orch`: these pass through from inside one too
 SESSION_COMMANDS = ("status", "waiting", "blocked", "done", "report", "ask", "whoami", "join", "pending", "snapshot")
 NOT_SET_UP = "orchAgent isn't set up on this machine: run `orchagent setup`"

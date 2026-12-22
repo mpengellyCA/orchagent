@@ -109,17 +109,16 @@ class StartTest(Base):
             self.assertEqual(list(self.calls()[-1]["settings"]), ["permissions"])
             rules = self.calls()[-1]["settings"]["permissions"]
 
-            def says(command):  # as Claude Code does: ask goes before allow
-                for kind in ("ask", "allow"):
-                    if any(fnmatch.fnmatchcase(f"Bash({command})", r) for r in rules[kind]):
-                        return kind
+            self.assertEqual(list(rules), ["allow"])  # an ask rule would hide the hook's text for the user's verbs
+
+            def allowed(command):
+                return any(fnmatch.fnmatchcase(f"Bash({command})", r) for r in rules["allow"])
             for command in ("snapshot", "pending", "watch --check", "send s1 hi", "decide p1 allow ok", "answer q1 yes",
                             "launch app task", "expect s1 20 tests", "retire s1 done", "relay show m1"):
-                self.assertEqual(says("orch " + command), "allow", command)
-            for command in ("user-decide p1 allow yes", "user-answer q1 yes"):
-                self.assertEqual(says("orch " + command), "ask", command)
-            for command in ("orch delegate app x", "orch service install", "orch setup", "orchagent setup", "git push"):
-                self.assertIsNone(says(command), command)
+                self.assertTrue(allowed("orch " + command), command)
+            for command in ("orch user-decide p1 allow yes", "orch user-answer q1 yes", "orch delegate app x",
+                            "orch service install", "orch setup", "orchagent setup", "git push"):
+                self.assertFalse(allowed(command), command)
 
     def test_says_which_disabled_rules_stay_on(self):
         self.cfg.policy_dir.mkdir(parents=True, exist_ok=True)
