@@ -426,7 +426,10 @@ _SHELL_C = re.compile(r"^(?:(?:ba|z|da|k)?sh\s+(?:(?:[-+]\w*o\s+\w+|[-+]O\s+\w+|
 # env -C DIR: a cd in a child shell, around the command
 _ENV_CD = re.compile(r"^(env(?:\s+(?:-u\s*\S+|-[iS0v]+|--(?!c)[\w-]+(?:=\S+)?))*)\s+(?:-[i0v]*C\s*|--c\w*(?:=|\s+))"
                      r"""((?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])+)\s+(?=\S)""")
-_SUDO = re.compile(r"^setsid(?:\s+-\S+)*\s+(?=[^-\s])|^(sudo|doas|run0)(\s+-\S+(\s+\S+)?)*?\s+(?=[^-\s])")
+# trap 'script' EXIT, bash <<< 'script'
+_SCRIPT = re.compile(r"""(?:trap\s+(?:--\s+)?|(?:ba|z|da|k)?sh\b[^<]*<<<\s*)((?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s"'\\])+)""", re.S)
+_SUDO = re.compile(r"""^(?:"?\$(?:\w+|\{[^{}\s]*\})"?\s+)++(?=[^-\s])|"""  # $SUDO git push
+                   r"^setsid(?:\s+-\S+)*\s+(?=[^-\s])|^(sudo|doas|run0)(\s+-\S+(\s+\S+)?)*?\s+(?=[^-\s])")
 # shell syntax that runs nothing by itself: a loop or case header (its words are data), a block's closing word
 # with only redirections after it
 _REDIR = r"\d*(?:>>?|<|&>>?|>\|)\s*(?:&[\d-]|[^\s;|&<>]+)"
@@ -456,7 +459,7 @@ def _first_word(seg, notes=None):
     if "/" in word and not word.endswith("/"):
         base = word.rsplit("/", 1)[1] or word
         if notes is not None and not _SYS_BIN.match(word) and base not in _REPO_RUNNERS:
-            notes["ok"] = False
+            notes["held"] = True
         word = base
     if word == "orchagent" and re.match(r"\s+" + _SESSION_VERB, seg[m.end():]):
         word = "orch"  # which it hands these to
@@ -491,7 +494,7 @@ def _strip(seg, notes=None):
             f = _FUNC.match(new)
             if f and not _assignments_only(new):
                 if notes is not None:
-                    notes["ok"] = False
+                    notes["held"] = True
                 new = new[f.end():]
             for w in _WRAPPERS:
                 if notes is not None and re.match(r"flock(\s|$)", new):
@@ -811,7 +814,8 @@ def segments(command: str) -> list:
 
 
 def _segments(command, depth, notes):
-    """The segments of `command` and the _Asides between them. Each text is parsed once per depth. Past a limit,
+    """The segments of `command` and the _Asides between them. Each text is parsed once per depth. In `notes`, "ok" False:
+    it may be misparsed (no allow, and the floors also see _readings); "held": parsed, but no allow. Past a limit,
     notes["slow"] is set and the outermost call returns _every_command."""
     if "memo" not in notes:
         notes.update(memo={}, work=0)
@@ -896,7 +900,9 @@ def _parse(command, depth, notes):
             rest = m.group(1)[_word_end(m.group(1), 0):]
             if rest.strip():
                 # $0/$1… arguments or an outer redirection: the floors see them (as `: …`), no allow
-                notes["ok"] = False
+                notes["held"] = True
+                if re.search(r"\$\{?!?[\d@*]", inner):
+                    notes["ok"] = False  # `sh -c '"$@"' x git push`
                 out.append(": " + rest.strip())
             continue
         if re.fullmatch(r"(ba|z|da|k)?sh(\s+-\S*)*", seg) and fed:
@@ -907,7 +913,7 @@ def _parse(command, depth, notes):
         if re.match(r"^eval(\s|$)", seg):
             rest = seg[4:].strip()
             if "$" in rest or "`" in rest:
-                notes["ok"] = False  # eval re-reads what its variables expand to: can't be known here
+                notes["held"] = True  # eval re-reads what its variables expand to: can't be known here
             try:
                 rest = " ".join(shlex.split(rest))
             except ValueError:
@@ -952,6 +958,15 @@ def _parse(command, depth, notes):
             cd.holds = cd.sure = cd.top = True
             out += [_ENTER, cd, *_segments(f"{m[1]} {seg[m.end():]}", depth + 1, notes), _LEAVE]
             continue
+        m = _SCRIPT.match(seg)
+        if m:
+            script = _segments((_words(m.group(1)) or [""])[0], depth + 1, notes)
+            # (`trap 'rm -rf "$T"' EXIT` is everyone's clean-up)
+            out += [_ENTER, *(x for x in script if not (seg[0] == "t" and re.match(r"rm\b.*\$", x))), _LEAVE]
+        for m in re.finditer(r"\s-(?:exec|ok)(?:dir)?\s+", seg) if seg.startswith("find ") else ():
+            m = _SHELL_C.match(seg[m.end():])  # find -exec sh -c '…'
+            if m:
+                out += [_ENTER, *_segments((_words(m.group(1)) or [m.group(1)])[0], depth + 1, notes), _LEAVE]
         m = _SUDO.match(seg)
         if m:
             out.extend(_moved(_segments(seg[m.end():], depth + 1, notes)))
@@ -983,9 +998,9 @@ def _placeholders(cfg):
         name = re.escape(cfg.path.name)
         config_path = rf"(?:{esc(cfg.path)}|{esc(cfg.path.parent)}/(?:{name}|\.{name}\.state))"
     files = [esc(cfg.state_dir), esc(cfg.policy_dir), config_path]
-    for p in (cfg.state_dir, cfg.policy_dir):  # as a program spells them: '~/.config/x', Path.home() / '.config' / 'x'
+    for p in (cfg.state_dir, cfg.policy_dir):  # as a program spells them: '~/.config/x', home / '.config' / 'x', join(home, '.config/x')
         if Path(p).is_relative_to(home):
-            files.append(r"""(?:~/|\bhome\(\)\s*/\s*["'])""" + r"""(?:/|["']\s*/\s*["'])""".join(
+            files.append(r"""(?:~/|[\w)\]"']\s*[/+,]\s*f?["']/?|\}/)""" + r"""(?:/|["']\s*[/,]\s*["'])""".join(
                 map(re.escape, Path(p).relative_to(home).parts)))
     return {"{orch}": _ORCH_CONTROL, "{runs_orch}": _RUNS_ORCH, "{drives}": _DRIVES, "{above}": f"(?:{'|'.join(sorted(above))})",
             "{orch_files}": f"(?:{'|'.join(files)})", "{home}": re.escape(home), "{git}": GIT, "{git_ro}": GIT_RO, "{state_dir}": esc(cfg.state_dir),
@@ -1911,7 +1926,7 @@ def _repo_lister(text, vs=None):
     path the floors never saw."""
     notes = {"ok": True}
     segs = _commands(_segments(text, MAX_DEPTH - 2, notes))
-    if not notes["ok"] or not segs:
+    if not notes["ok"] or notes.get("held") or not segs:
         return False
     for seg in segs:
         w = _words(seg)
@@ -2497,7 +2512,7 @@ def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
             return Verdict("judge", "judge:too-long")
         segs = _segments(command, 0, notes)
         segs = segs if any(segs) else [""]  # (only marks: comments)
-        parsed = notes["ok"]
+        parsed = notes["ok"] and not notes.get("held")
         if notes.get("slow"):
             segs = []  # (_in_time looks at every command)
         readings = [] if notes["ok"] or notes.get("slow") else list(_readings(command))

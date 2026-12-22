@@ -876,6 +876,61 @@ class PolicyTest(unittest.TestCase):
         self.assertTrue(seen)
         self.assertEqual([x for x in seen if "$X" not in x], [])
 
+    def test_text_beside_a_program_run_by_its_path_is_text(self):
+        """Not allowed isn't misread: the plain readings are only for what the parser may have got wrong."""
+        msg = "git commit -m \"$(cat <<'EOF'\nfix: x\n\n%s\nEOF\n)\""
+        for first in ("vendor/bin/pint --dirty && ", "./gradlew test && ", "node_modules/.bin/eslint . && ", ".venv/bin/python -m pytest && ",
+                      "bash -c 'ls' x; ", "bash -c 'npm test' 2>&1; ", 'eval "$(ssh-agent -s)"; '):
+            for line in ("- drop the .env fallback", "git push no longer runs twice", "- run sudo only once", "terraform apply is manual"):
+                with self.subTest(first=first, line=line):
+                    self.assertEqual(self.bash(first + msg % line).category, "judge")
+            self.assertNotEqual(self.bash('log() { echo "$1"; }; ' + first + 'git commit -m "fix; git push works"').category, "floor")
+            self.assert_rules((first + "git push", "floor:push"), (first + "bash -c 'git push'", "floor:push"))
+        self.assert_rules(("f() { git push; }; f", "floor:push"), ("f() { cat .env; }", "floor:secrets"), ("bash -c '\"$@\"' _ git push", "floor:push"),
+                          ("X='git push'; eval \"$X\"", "floor:push"), ("eval \"git push $X\"", "floor:push"), ("eval \"$X; git push\"", "floor:push"),
+                          ("./x/git push", "floor:push"), ("f() ( git push )", "floor:push"), ("./x; trap 'git push' EXIT", "floor:push"), ("./x; bash <<< 'git push'", "floor:push"))
+        self.assertEqual(self.bash("T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT").category, "judge")
+
+    def test_more_natural_spellings(self):
+        self.assert_rules(*((cmd, "floor:deploy") for cmd in (
+            "yarn workspaces foreach -A npm publish", "yarn workspaces foreach --all --no-private npm publish --tolerate-republish",
+            "npx lerna publish", "npx changeset publish", "pnpm changeset publish", "uv run twine upload dist/*", "gem push a.gem", "podman push a",
+            "docker --context x push a", "docker -c x buildx build --push .", "netlify deploy --prod", "npx netlify deploy --dir=a --prod",
+            "flyctl deploy", "gcloud run deploy a --image b", "pnpm -w publish", "pnpm --filter publish publish",
+            "gh api -X POST repos/o/r/git/refs -f ref=a", "gh api --method PATCH repos/o/r/git/refs/heads/main -f sha=a",
+            "gh api -X DELETE repos/o/r/git/refs/heads/a", "gh api -X PUT repos/o/r/contents/a.md --input b", "gh api repos/o/r/merges -f base=main",
+            "find . -name package.json -execdir sh -c 'npm run build && npm publish' \\;", "find . -exec bash -c 'cd \"$1\"; npm publish' _ {} \\;",
+            "vercel --prod", "firebase deploy")))
+        self.assert_rules(*((cmd, "floor:push") for cmd in ("$SUDO git push", "${SUDO} git push", '"$RUN" git push', "$A $B git push", "${DRY:-} git push", '"${RUN[@]}" git push')))
+        self.assert_rules(("cat <.env", "floor:secrets"), ("$SUDO rm -rf ~", "deny:rm-root"), ("claude plugin install a", "floor:global-config"),
+                          ("claude plugin marketplace add a/b", "floor:global-config"))
+        for call in ("subprocess.run(['git', 'push', 'origin'])", 'subprocess.run(["git", "push"], check=True)', "subprocess.run(['git', '-C', d, 'push'])",
+                     "os.system('git push')", "c = ['git','push']\nsubprocess.run(c)"):
+            self.assert_rules((f"python3 - <<'E'\nimport subprocess\n{call}\nE", "floor:hidden"))
+        for path in ("home = Path.home()\np = home / '.claude' / 'settings.json'", "p = Path(os.path.join(os.path.expanduser('~'), '.claude', 'settings.json'))",
+                     "home = str(Path.home())\np = Path(home + '/.claude/settings.json')", "home = Path.home()\np = Path(f'{home}/.claude/settings.json')",
+                     "home = Path.home()\np = home / 'CLAUDE.md'"):
+            self.assert_rules((f"python3 - <<'E'\n{path}\np.write_text('')\nE", "floor:global-config"))
+            self.assertNotEqual(self.bash(f"python3 - <<'E'\n{path}\nd = json.loads(p.read_text())\nprint(d['a'], d.copy(), \"don't write\")\nE").category, "floor")
+        self.assert_rules(("cp /a/plugins/orchagent/bin/* ~/.local/bin/", "floor:orch-control"), ("cp plugins/orchagent/bin/* ~/.local/bin/", "floor:orch-control"),
+                          ("cp -r plugins/orchagent/bin/. ~/.local/bin/", "floor:orch-control"), ("cp ~/CLAUDE.md ~/CLAUDE.local.md", "floor:orch-control"))
+        for cmd in ("vercel logs --prod", "firebase deploy --help", "pnpm --filter publish build", "cp ~/CLAUDE.md docs/", "cp build/bin/* ~/.local/bin/",
+                    "gh api -X GET repos/o/r/contents/a -f ref=main", "gh api repos/o/r/contents/a", "gh api repos/o/r/git/refs", "cat <.env.example",
+                    "$EDITOR a", "claude plugin list", "netlify deploy", "docker --context x ps", "yarn workspaces foreach -A run build",
+                    "find . -exec sh -c 'echo \"$1\"' _ {} \\;", "python3 - <<'E'\nprint(['git push', 'npm publish'])\nE",
+                    "cat > a.py <<'E'\nsubprocess.run(['git', 'push'])\nE"):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(self.bash(cmd).category, "floor")
+
+    def test_orchagents_files_as_a_program_spells_them(self):
+        cfg = mock.Mock(wraps=self.cfg, state_dir=Path.home() / ".local/share/orchagent", policy_dir=Path.home() / ".config/orchagent",
+                        path=Path.home() / ".config/orchagent/config.toml", port=self.cfg.port)
+        files = re.compile(policy._placeholders(cfg)["{orch_files}"])
+        for text in ("home / '.config' / 'orchagent'", "join(expanduser('~'), '.config', 'orchagent', 'a')", "home + '/.config/orchagent/a'",
+                     "f'{home}/.local/share/orchagent'", "'~/.config/orchagent'", "Path.home() / '.config/orchagent'"):
+            self.assertRegex(text, files)
+        self.assertNotRegex("print('.config', 'other')", files)
+
     def test_a_new_branch_is_not_the_default_one(self):
         for cmd in ("git checkout -qb new", 'git checkout -b "$BR"', "git switch -c x/$f", "git branch -m new", 'git branch -m "$N"',
                     "git checkout --ours a.py", "git checkout --theirs a.py", "git checkout -p a.py", "git switch -C new"):

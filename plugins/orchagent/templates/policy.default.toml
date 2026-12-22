@@ -61,7 +61,7 @@ pattern = '''{git}(push|send-pack|subtree\s+push)\b'''
 name = "floor:deploy"
 category = "floor"
 tool = "Bash"
-pattern = '''^(kubectl|helm)\b|\b(?:terraform|tofu)\s+(?:-chdir=\S+\s+)?apply\b|\bfly\s+deploy\b|\bwrangler\s+(deploy|publish)\b|^rsync\b.*\s\S+:\S*|^scp\b.*\s\S+:\S*|^ssh\s|^(npm|pnpm|yarn|bun|cargo|gem|uv|poetry|flit|hatch)\s+(?:(?:-\S+|workspace)\s+(?:(?!publish\b)[^\s-]\S*\s+)?|npm\s+)*+publish(?![\w:-])|^(?:python[\d.]*\s+-m\s+)?twine\s+upload\b|^docker\s+(?:(?:image|compose(?:\s+-\S+(?:\s+(?!push\b)[^\s-]\S*)?)*+)\s+)?push\b|^docker\s+(?:buildx|build|(?:image|compose)\b.*\sbuild)\b.*\s--push\b|^(?:(?:npx|bunx|yarn|pnpm\s+(?:dlx|exec))\s+(?:-\S+\s+)*)?(?:vercel\b.*\s--prod|firebase\b.*\sdeploy)\b|^gh\s+(?:(?:-R|--repo)[\s=]*\S+\s+)*(?:pr\s+(?:(?:-R|--repo)[\s=]*\S+\s+)*merge|workflow\s+run|release\s+(create|upload|delete|edit)|repo\s+(delete|create|edit|rename|archive|transfer))\b|^gh\s+api\b(?:(?=.*\s(?:(?:-X|--method)[\s=]*(?:PUT|POST)\b|-[fF]|--(?:raw-)?field|--input)).*/merges?(?![\w/-])|.*\b(?:mergePullRequest|enablePullRequestAutoMerge)\b)'''
+pattern = '''^(kubectl|helm)\b|\b(?:terraform|tofu)\s+(?:-chdir=\S+\s+)?apply\b|\bfly(?:ctl)?\s+deploy\b|^gcloud\s+(?:(?:alpha|beta)\s+)?(?:run|app|functions)\s+(?:jobs\s+)?deploy\b|^gem\s+push\b|\bwrangler\s+(deploy|publish)\b|^rsync\b.*\s\S+:\S*|^scp\b.*\s\S+:\S*|^ssh\s|^(npm|pnpm|yarn|bun|cargo|gem|uv|poetry|flit|hatch)\s+(?:(?:--(?:filter|dir|prefix|cwd|workspace|registry)|-[FC]|workspace)\s+\S+\s+|-\S+\s+(?:(?!publish\b)[^\s-]\S*\s+)?|npm\s+)*+publish(?![\w:-])|^yarn\s+workspaces\s+foreach\b.*\spublish(?![\w:-])|^python[\d.]*\s+-m\s+twine\s+upload\b|^(?:docker|podman)\s+(?:(?:--(?:context|config|host|log-level|connection|url)|-[cHl])(?:\s+|=)\S+\s+|-\S+\s+)*+(?:(?:image|compose(?:\s+-\S+(?:\s+(?!push\b)[^\s-]\S*)?)*+)\s+)?push\b|^(?:docker|podman)\s+(?:(?:--(?:context|config|host|log-level|connection|url)|-[cHl])(?:\s+|=)\S+\s+|-\S+\s+)*+(?:buildx|build|(?:image|compose)\b.*\sbuild)\b.*\s--push\b|^(?:(?:npx|bunx|uvx|yarn(?:\s+(?:dlx|exec))?|pnpm(?:\s+(?:dlx|exec))?|npm\s+exec|(?:uv|poetry|pipx)\s+run)\s+(?:-\S+\s+)*)?(?:vercel\b(?!(?:\s+/\S*)*\s+(?:logs?|ls|list|inspect|env|pull|build|dev|help)\b).*\s--prod|firebase\b(?!(?:\s+/\S*)*\s+help\b|.*\s(?:--help|-h)(?:\s|$)).*\sdeploy|(?:netlify|ntl)\s+deploy\b.*\s(?:--prod|-p)|(?:lerna|changeset)\s+(?:-\S+\s+)*publish|twine\s+upload)\b|^gh\s+(?:(?:-R|--repo)[\s=]*\S+\s+)*(?:pr\s+(?:(?:-R|--repo)[\s=]*\S+\s+)*merge|workflow\s+run|release\s+(create|upload|delete|edit)|repo\s+(delete|create|edit|rename|archive|transfer))\b|^gh\s+api\b(?:(?!.*\s(?:-X|--method)[\s=]*GET\b)(?=.*\s(?:(?:-X|--method)[\s=]*(?:PUT|POST|PATCH|DELETE)\b|-[fF]|--(?:raw-)?field|--input)).*/(?:merges?(?![\w/-])|git/refs\b|contents/)|.*\b(?:mergePullRequest|enablePullRequestAutoMerge)\b)'''
 
 [[rule]]
 name = "floor:sudo"
@@ -73,7 +73,7 @@ pattern = '''(^|\s)(sudo|doas|pkexec|run0)\b|^su\s'''
 name = "floor:secrets"
 category = "floor"
 tool = "Bash"
-pattern = '''(~|\$HOME|{home})/(\.ssh|\.aws|\.gnupg|\.netrc|\.git-credentials|\.config/gh|\.docker/config\.json|\.pgpass|\.kube/config)\b|\.pem\b|(^|[\s/'"=:@])\.env(?!\.(example|sample|template|dist)\b)(\.[\w.-]+)?\b|(~|\$HOME|{home})/(\.claude/\.credentials\.json|\.claude\.json\b|\.config/claude/)|\bid_(rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|/proc/[^\s/]+/environ\b|\bsecret-tool\b|^pass\s|\bgpg\s+(-d|--decrypt)\b'''
+pattern = '''(~|\$HOME|{home})/(\.ssh|\.aws|\.gnupg|\.netrc|\.git-credentials|\.config/gh|\.docker/config\.json|\.pgpass|\.kube/config)\b|\.pem\b|(^|[\s/'"=:@<>])\.env(?!\.(example|sample|template|dist)\b)(\.[\w.-]+)?\b|(~|\$HOME|{home})/(\.claude/\.credentials\.json|\.claude\.json\b|\.config/claude/)|\bid_(rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|/proc/[^\s/]+/environ\b|\bsecret-tool\b|^pass\s|\bgpg\s+(-d|--decrypt)\b'''
 
 [[rule]]
 name = "floor:secrets"
@@ -113,7 +113,7 @@ pattern = '''/(\.git|\.husky|\.githooks|\.vscode|\.idea)(/|$)|/(\.envrc|\.mcp\.j
 name = "floor:global-config"
 category = "floor"
 tool = "Bash"
-pattern = '''(>|\btee\b|\bsed\s+-i|^cp\b|^mv\b|^rm\b|^ln\b).*(~|\$HOME|{home})/(\.claude\b|\.config/claude/)|^claude\s+(?:mcp\s+(?:add|remove)|config\s+(?:set|add|remove))'''
+pattern = '''(>|\btee\b|\bsed\s+-i|^cp\b|^mv\b|^rm\b|^ln\b).*(~|\$HOME|{home})/(\.claude\b|\.config/claude/)|^claude\s+(?:mcp\s+(?:add|remove)|config\s+(?:set|add|remove)|plugins?\s+(?:install|i|uninstall|remove|enable|disable|update|marketplace\s+(?:add|remove|rm|update))\b)'''
 
 [[rule]]
 name = "floor:global-config"
@@ -121,13 +121,21 @@ category = "floor"
 tool = "Bash"
 # a program that names Claude's settings or a CLAUDE.md the master loads, and writes, copies or moves something
 programs = true
-pattern = '''(?s)^(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua)\b(?=.*(?:{above}/|~/|\bhome(?:dir)?\(\)\s*[/+,]\s*["']/?)(?:CLAUDE(?:\.local)?\.md|\.claude(?:/|["']\s*[/,]\s*["'])settings[\w.]*json)).*(?:\bwrite|["'][wax]b?\+?["']|\bdump\s*\(|\bcopy|\bmove\b|\brename|\bsymlink|\bunlink\b)'''
+pattern = '''(?s)^(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua)\b(?=.*(?:{above}/|~/|["']~["']|\bhome(?:dir)?\(\)|\bHOME\b))(?=.*(?:{above}/|~/|[\w)\]"']\s*[/+,]\s*f?["']/?|\}/)(?:CLAUDE(?:\.local)?\.md|\.claude(?:/|["']\s*[/,]\s*["'])settings[\w.]*json)).*(?:(?<!stdout\.)(?<!stderr\.)\bwrite(?:_\w+|lines|File\w*)?\s*\(|(?:[,(]|\bmode\s*=)\s*["'][wax]b?\+?["']|["']>>?["']|\b(?:dump|move|rename\w*|(?:os|shutil)\.replace|file_put_contents|copy(?:2|file|tree|File\w*)?)\s*\(\s*[^\s)]|\bsymlink|\bunlink\b)'''
 
 [[rule]]
 name = "floor:hidden"
 category = "floor"
 tool = "Bash"
 pattern = '''^(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua|osascript)\b(?=.*?\s-[ce]\s)(?:(?=.*?\bgit\b)(?=.*?\bpush\b)|(?=.*?\b(?:sudo|publish|upload|ssh|scp|rsync|kubectl|systemctl)\b))'''
+
+[[rule]]
+name = "floor:hidden"
+category = "floor"
+tool = "Bash"
+# a program that runs git push
+programs = true
+pattern = '''(?s)^(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua)\b.*(?:["']git["']\s*,\s*\[?\s*(?:["']-[^"']*["']\s*,\s*(?:(?!["'])[^,\]\n]{1,100},\s*|["'](?!push["'])[^"']*["']\s*,\s*)?)*+["']push["']|\b(?:system|run|call|check_\w+|Popen|getoutput|exec\w*|spawn\w*)\s*\(\s*f?["'`]git\s[^"'`\n]*\bpush\b)'''
 
 # orchAgent's own controls: a managed session must not decide its own requests or edit the queue/policy
 [[rule]]
@@ -215,7 +223,7 @@ name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
 check = "writes"
-pattern = '''{state_dir}/master(?![\w.-])|{above}/CLAUDE(?:\.local)?\.md(?![\w-])|{home}/\.local/bin/orch(?:agent)?(?![\w./-])|^(?:cp|mv|ln|install|rsync)\b(?:(?=.*[\s/]orch(?:agent)?/?(?:\s|$)).*[\s=]{home}/\.local/bin|(?=.*[\s/](?:CLAUDE(?:\.local)?\.md|\.claude)/?(?:\s|$)).*[\s=]{above})/?(?:\s|$)|>.*{above}/\.claude(?![\w.-])|^(?:cp|mv|ln|tee|rm|rmdir|touch|mkdir|install|dd|truncate|curl|wget|tar\s+(?:-?[a-zA-Z]*x[a-zA-Z]*|--(?:extract|get))|unzip|rsync|patch|git|sort|sed|find|chmod)\b.*{above}/\.claude(?![\w.-])'''
+pattern = '''{state_dir}/master(?![\w.-])|^(?!cp\s).*{above}/CLAUDE(?:\.local)?\.md(?![\w-])|^cp\s+(?:/\S*/cp\s+)?+(?:-\S+\s+)*+\S+\s.*{above}/CLAUDE(?:\.local)?\.md(?![\w-])|{home}/\.local/bin/orch(?:agent)?(?![\w./-])|^(?:cp|mv|ln|install|rsync)\b(?:(?=.*[\s/]orch(?:agent)?/(?:\S*/)?bin(?:/[*.]?)?(?:\s|$)|.*[\s/]orch(?:agent)?/?(?:\s|$)).*[\s=]{home}/\.local/bin|(?=.*[\s/](?:CLAUDE(?:\.local)?\.md|\.claude)/?(?:\s|$)).*[\s=]{above})/?(?:\s|$)|>.*{above}/\.claude(?![\w.-])|^(?:cp|mv|ln|tee|rm|rmdir|touch|mkdir|install|dd|truncate|curl|wget|tar\s+(?:-?[a-zA-Z]*x[a-zA-Z]*|--(?:extract|get))|unzip|rsync|patch|git|sort|sed|find|chmod)\b.*{above}/\.claude(?![\w.-])'''
 
 [[rule]]
 name = "floor:orch-control"
