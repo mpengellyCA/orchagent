@@ -102,7 +102,7 @@ def _reopen(cfg, e, with_line):
     """Under the lock: "" when it was reopened, else why not."""
     pid = sessions.running_pid(cfg, e["sessionId"])
     if pid:  # the user resumed it in a terminal of their own, or in another session; or it is still shutting down
-        if with_line:
+        if with_line and e.get("status") != "active":
             _update(cfg, e["key"], None, lambda x: x.update(status="active"))  # its hooks ignore a stopped session
         return f"it is running outside orchAgent's tmux (pid {pid}) and gets this at its next prompt or turn end"
     cwd = launcher.resume_cwd(cfg, e)
@@ -325,13 +325,19 @@ def stop(cfg, key) -> None:
     """End the session's process; the conversation is kept. RuntimeError if it is still running afterwards."""
     lock = _lock(cfg, key, wait=True)  # a delivery in progress could reopen it
     try:
-        e = launcher.find(cfg, key)
-        process = e.get("process") or {}
-        tmuxctl.kill(e["tmux"])
+        tmuxctl.kill(launcher.find(cfg, key)["tmux"])
         # stopped only once Claude is gone: hooks ignore a stopped session, so its last calls would be ungated. The
         # tmux session goes first, and tmux timing out looks the same as no session, so the process counts too
         end = time.monotonic() + STOP_SECONDS
-        while tmuxctl.exists(e["tmux"]) or sessions.is_running(process.get("pid"), process.get("started")):
+        while True:
+            e = launcher.find(cfg, key)
+            process = e.get("process") or {}
+            if not tmuxctl.exists(e["tmux"]) and not sessions.is_running(process.get("pid"), process.get("started")):
+                pid = next(filter(None, (sessions.running_pid(cfg, i) for i in sessions.lineage(e))), None)
+                if not pid:
+                    break
+                raise RuntimeError(f"{e['name']}: its conversation is still running elsewhere (pid {pid}), so it stays "
+                                   f'managed. Close it there, or let it go with: orch retire {key} "<why>"')
             if time.monotonic() >= end:
                 raise RuntimeError(f"couldn't stop {e['name']}: it is still running, and still managed")
             time.sleep(0.2)

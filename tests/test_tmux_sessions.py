@@ -16,7 +16,7 @@ from unittest import mock
 
 from tests.helpers import TempConfig
 from tests.test_cli import ORCH, run_cli
-from orchagent import cli, launcher, mailbox, queue, relay, sessions, store, tmux_sessions, tmuxctl
+from orchagent import cli, gate, launcher, mailbox, queue, relay, sessions, store, tmux_sessions, tmuxctl
 
 LINE = tmuxctl.LINE
 KEY = "k123456789"
@@ -353,6 +353,15 @@ class SessionBase(Base):
         self.live(state="busy", turnStartedAt=self.iso(0))
 
 
+    def running_elsewhere(self, **state):
+        """The user runs the same conversation in a terminal of their own."""
+        p = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.live(**{"state": "idle", "claudePid": p.pid, "claudeStarted": sessions.process_started(p.pid), **state})
+        return p
+
+
 class DeliverTest(SessionBase):
     def test_busy_queues(self):
         self.live(state="busy")
@@ -635,14 +644,6 @@ class ReopenTest(SessionBase):
         self.assertEqual((e["sessionId"], e["cwd"], e["launchCwd"]), (SID, str(moved), str(self.proj)))
         self.assertEqual(self.tmux.did("type"), [])
 
-    def running_elsewhere(self, **state):
-        """The user runs the same conversation in a terminal of their own."""
-        p = subprocess.Popen(["sleep", "60"])
-        self.addCleanup(p.wait)
-        self.addCleanup(p.kill)
-        self.live(**{"state": "idle", "claudePid": p.pid, "claudeStarted": sessions.process_started(p.pid), **state})
-        return p
-
     def test_conversation_running_elsewhere_is_not_started_twice(self):
         for state in ("idle", "busy"):
             with self.subTest(state):
@@ -650,6 +651,8 @@ class ReopenTest(SessionBase):
                 out = launcher.message(self.cfg, KEY, state)["delivery"]
                 self.assertIn("left in its mailbox", out)
                 self.assertIn(f"running outside orchAgent's tmux (pid {p.pid})", out)
+                with mock.patch.object(tmux_sessions, "_update", side_effect=AssertionError("registry written")):
+                    self.deliver()
                 tmux_sessions.flush(self.cfg)
                 self.assertFalse(tmux_sessions.reopen(self.cfg, KEY, with_line=False))
                 self.assertEqual(self.tmux.actions, [])
@@ -861,9 +864,11 @@ class LifeCycleTest(SessionBase):
         p = subprocess.Popen(["sleep", "60"])
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
+        process = {"pid": p.pid, "started": sessions.process_started(p.pid)}
         with sessions.registry(self.cfg) as reg:
-            reg[0]["process"] = {"pid": p.pid, "started": sessions.process_started(p.pid)}
-        with self.assertRaisesRegex(RuntimeError, "still running"):
+            reg[0]["process"] = process
+        self.live(claudePid=process["pid"], claudeStarted=process["started"])  # the hooks report the same one
+        with self.assertRaisesRegex(RuntimeError, "still running, and"):
             launcher.stop(self.cfg, KEY)
         self.assertEqual(self.entry()["status"], "active")
         real = self.clock.sleep
@@ -874,6 +879,26 @@ class LifeCycleTest(SessionBase):
             p.wait()
         with mock.patch.object(self.clock, "sleep", sleep):
             launcher.stop(self.cfg, KEY)
+        self.assertEqual(self.entry()["status"], "stopped")
+
+    def test_stop_keeps_a_conversation_running_elsewhere_managed(self):
+        p = self.running_elsewhere()
+        for case in ("current id", "earlier id"):
+            with self.subTest(case):
+                if case == "earlier id":
+                    with sessions.registry(self.cfg) as reg:
+                        reg[0].update(sessionId="s-new", previousIds=[SID])
+                start = self.clock.now
+                with self.assertRaisesRegex(RuntimeError, rf"elsewhere \(pid {p.pid}\).*orch retire {KEY}"):
+                    launcher.stop(self.cfg, KEY)
+                self.assertEqual(self.clock.now, start)  # nothing to wait for
+                self.assertEqual(self.entry()["status"], "active")
+                self.assertIsNotNone(gate.pre_tool_use(self.cfg, {
+                    "session_id": SID, "cwd": str(self.proj), "tool_name": "Bash",
+                    "tool_input": {"command": "git push --force origin main"}}))
+        p.kill()
+        p.wait()
+        launcher.stop(self.cfg, KEY)
         self.assertEqual(self.entry()["status"], "stopped")
 
     def test_stop_kills_tmux_session(self):
