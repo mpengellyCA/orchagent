@@ -397,7 +397,7 @@ _CASE_PAT = re.compile(r"^" + _CASE_WORD + r"(?:\s*\|\s*" + _CASE_WORD + r")*\s*
 # defines a function is never allowed (a later `cat` could be that function)
 _FUNC = re.compile(r"^(?:function\s+[^\s(){};|&]+(?:\s*\(\s*\))?|[^\s(){};|&=\"']+\s*\(\s*\))\s*")
 _WRAPPERS = [
-    re.compile(r"^env(\s+(-[uC]\s*\S+|--chdir[\s=]\S+|-[iS0v]+|--[\w-]+(=\S+)?))*\s+"),
+    re.compile(r"^env(\s+(-u\s*\S+|-[iS0v]+|--(?!c)[\w-]+(=\S+)?))*+\s+(?!-\w*C|--c)"),
     re.compile(r"^nice(\s+(-n\s*-?\d+|-\d+|--adjustment=\S+))*\s+"),
     re.compile(r"^ionice(\s+(-[cnp]\s*\S+|-t))*\s+"),
     re.compile(r"^timeout(\s+(-[sk]\s*\S+|--[\w-]+(=\S+)?|-v))*\s+\S+\s+"),
@@ -423,11 +423,15 @@ def _strip_trailers(seg):
         seg = seg[:m.start()].rstrip()
 _SHELL_C = re.compile(r"^(?:(?:ba|z|da|k)?sh\s+(?:(?:[-+]\w*o\s+\w+|[-+]O\s+\w+|--[\w-]+|[-+]\w+)\s+)*-\w*c\w*"
                       r"|flock(?:\s+-[sxeunoFv]*[wE](?:\s+|=)?\S+|\s+--(?:wait|timeout|conflict-exit-code)(?:\s+|=)\S+|\s+-[sxeunoFv]+|\s+--(?:shared|exclusive|unlock|nonblock|nb|close|no-fork|verbose))*+\s+(?!-)\S+\s+(?:-c|--command))\s+(?:--\s+)?(.+)$", re.S)
+# env -C DIR: a cd in a child shell, around the command
+_ENV_CD = re.compile(r"^(env(?:\s+(?:-u\s*\S+|-[iS0v]+|--(?!c)[\w-]+(?:=\S+)?))*)\s+(?:-[i0v]*C\s*|--c\w*(?:=|\s+))"
+                     r"""((?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])+)\s+(?=\S)""")
 _SUDO = re.compile(r"^setsid(?:\s+-\S+)*\s+(?=[^-\s])|^(sudo|doas|run0)(\s+-\S+(\s+\S+)?)*?\s+(?=[^-\s])")
 # shell syntax that runs nothing by itself: a loop or case header (its words are data), a block's closing word
 # with only redirections after it
 _REDIR = r"\d*(?:>>?|<|&>>?|>\|)\s*(?:&[\d-]|[^\s;|&<>]+)"
-_LEADING = re.compile(r"(?:" + _REDIR + r"\s+)+(?!\d*[<>&])(?=\S)")
+# a redirection before the command, or `>|` (where _split ends a part)
+_ODD_REDIR = re.compile(r"^\d*&?[<>]++[&|]?\s*\S+\s+\S|(?<!\\)>$")
 _SYNTAX = re.compile(r"^(?:(?:for|select)\s+[A-Za-z_]\w*(?:\s+in(?:\s.*)?)?|case\s+" + _CASE_WORD + r"\s+in|(?:done|fi|esac|\}|\))"
                      r"(?:\s*" + _REDIR + r")*)\s*$", re.S)
 
@@ -478,8 +482,9 @@ def _strip(seg, notes=None):
         if i:
             new = seg[i:]
         else:
-            m = _LEADING.match(seg)
-            new = _first_word(f"{seg[m.end():]} {m.group().strip()}" if m else seg, notes)  # `2>/dev/null git push`
+            if notes is not None and _ODD_REDIR.search(seg):
+                notes["ok"] = False  # `>"a b" git push`: the floors see _readings
+            new = _first_word(seg, notes)
             new = _KEYWORDS.sub("", new, count=1)
             new = _CASE_HEAD.sub("", new, count=1)  # case WORD in PATTERN) cmd: the command is what runs
             new = _CASE_PAT.sub("", new, count=1)
@@ -723,17 +728,11 @@ class _TooMuch(Exception):
     """Past a limit above."""
 
 
-def _flat(command):
-    """Last resort for a command this can't parse: split on every operator and group opener, so floor rules
-    still see each command word."""
-    parts = re.sub(r"(\{[^\s{},;&|()`]*,[^\s{};&|()`]*\})|[;&|\n()`{}]+|\$\(|[<>]\(", lambda m: m[1] or "\n", command).split("\n")
-    return [c for chain in map(_behind, parts) for c in dict.fromkeys(chain[-1:] + chain[:1])]
-
-
 _UNQUOTE = str.maketrans("", "", "'\"\\")
 _MOVES = re.compile(r"\b(cd|pushd|popd|switch|checkout|stash|rebase|branch|symbolic-ref)\b")  # may change the folder or the branch
 # what runs a command given as arguments or a string, at a place only its own option parsing tells
-_RUNNER = re.compile(r"(?:^|[\s/])(?:(?:ba|z|da|k)?sh|eval|flock|watch|xargs|sudo|doas|run0|timeout|env|setsid|nohup)\s")
+_RUNNER = re.compile(r"(?:^|[\s/])(?:(?:ba|z|da|k)?sh|eval|flock|watch|xargs|sudo|doas|run0|timeout|env|setsid|nohup)\s"
+                     r"|^\s*(?:(?:\w+=\S*|then|do|else|if|while|until|!|time)\s+)*+\d*[<>]")  # or a redirection before it
 
 
 def _readings(command):
@@ -746,8 +745,10 @@ def _readings(command):
         whole = re.sub(r"\$\([^()]*\)|`[^`]*`", "x", whole)
     for text in dict.fromkeys(texts + [whole]):
         out = []
-        for part in _flat(text):
-            out.append(part)
+        text = re.sub(r"&>|[<>]&|>\|", ">", re.sub(r"((?<!\S)\d+)?[<>]&[\d-]+", " ", text))
+        for part in re.sub(r"(\{[^\s{},;&|()`]*,[^\s{};&|()`]*\})|[;&|\n()`{}]+|\$\(|[<>]\(", lambda m: m[1] or "\n", text).split("\n"):
+            chain = _behind(part)
+            out += dict.fromkeys(chain[-1:] + chain[:1])
             w = part.split() if _RUNNER.search(part) else ()
             for k in range(1, len(w)):
                 tail = re.sub(r"^(-c|--com\w*=)(?=\S)", "", " ".join(w[k:k + 16]))  # flock -c'script'
@@ -945,6 +946,12 @@ def _parse(command, depth, notes):
         if _ORCH_REPORT.match(seg):
             seg = _blank_quoted(seg)  # a status message is prose; its substitutions were checked above
         out.append(seg)
+        m = _ENV_CD.match(seg)
+        if m:
+            cd = _Cd("cd -- " + m[2])
+            cd.holds = cd.sure = cd.top = True
+            out += [_ENTER, cd, *_segments(f"{m[1]} {seg[m.end():]}", depth + 1, notes), _LEAVE]
+            continue
         m = _SUDO.match(seg)
         if m:
             out.extend(_moved(_segments(seg[m.end():], depth + 1, notes)))
@@ -2230,7 +2237,7 @@ def _classify(rs, tool, subject, cwd, branch, top=None, parsed=True, vs=None):
                 # an allow check reads the segment as written (it parses quoting itself); a floor check also
                 # looks at the unquoted and the expanded words
                 own = cat == "allow" or r["check"] == "writes"
-                seen = [_subst_vars(subject, plain)] if own else [subject] + subjects[1:3]
+                seen = [subject if cat == "allow" else _subst_vars(subject, plain)] if own else [subject] + subjects[1:3]
                 # `cd $X; touch CLAUDE.md` is a project's, as far as anyone can tell: not home's
                 names = subjects[:3] if r["check"] == "writes" and cwd is None else subjects
                 if bash and any(CHECKS[r["check"]](x, cwd, top) for x in seen) and \

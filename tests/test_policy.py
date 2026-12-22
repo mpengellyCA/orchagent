@@ -824,6 +824,37 @@ class PolicyTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertNotEqual(self.bash(cmd).category, "floor")
 
+    def test_env_runs_its_command_in_the_folder_it_names(self):
+        for opt in ("-C ", "-C", "--chdir=", "--chdir ", "-i -C ", "-u A -C ", "-iC "):
+            self.assert_rules((f"env {opt}~/.ssh cat config", "floor:secrets"), (f"env {opt}/x git push", "floor:push"),
+                              (f"env {opt}'/a b' git push", "floor:push"), (f"env {opt}/x A=1 git push", "floor:push"),
+                              (f"env {opt}$D git commit -m x", "floor:default-branch"), (f"nohup env {opt}/ rm -rf ~", "deny:rm-root"),
+                              (f"env {opt}~ touch CLAUDE.md", "floor:orch-control"), (f"ls | env {opt}~/.claude touch a", "floor:orch-control"))
+            for cmd in (f"env {opt}~ cat .ssh/config", f"env {opt}../other git commit -m x", f"env {opt}.. cat a"):
+                with self.subTest(cmd=cmd):
+                    self.assertNotEqual(self.bash(cmd).category, "allow")
+        self.assertEqual(self.bash("env -C ~/.claude ls; touch CLAUDE.md").category, self.bash("touch CLAUDE.md").category)
+
+    def test_a_redirection_before_the_command_hides_it_from_no_floor(self):
+        self.assert_rules(*((cmd, "floor:push") for cmd in (
+            '>"a ls "x git push', '>"a b" git push', ">'a b' git push", "> $F git push", '2>"$LOG" git push', '>>"$LOG" 2>&1 git push',
+            '&>"a b" git push', '>&"$F" git push', '>|"$F" git push', "> a\\ b git push", '>"$(ls a)" git push', 'A=1 >"a b" git push',
+            'if true; then >"a b" git push; fi', '<"a b" git push', '>a 2>"$F" git push', ">~/a git push", '>"a b" bash -c \'git push\'')))
+        self.assert_rules(('>"$F" rm -rf ~', "deny:rm-root"), ('>"a b" sudo ls', "floor:sudo"))
+        for cmd in ('>"a ls "x tee b', '> "$F"', '>"$F" ls'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.bash(cmd).category, "judge")
+
+    def test_an_allow_check_reads_the_text_as_written(self):
+        seen, check = [], policy.CHECKS["sed_read_only"]
+        with mock.patch.dict(policy.CHECKS, sed_read_only=lambda seg, *a: seen.append(seg) or check(seg, *a)):
+            for var in ("X=p", "X=1", "X=.a"):
+                for cmd in ("sed '$X' a", "sed -n '$X' a", "awk '$X' a", "awk '{print $X}' a", "jq '$X' a", "jq '.a | $X' a"):
+                    with self.subTest(cmd=cmd, var=var):
+                        self.assertEqual(self.bash(f"{var}; {cmd}").category, self.bash(cmd).category)
+        self.assertTrue(seen)
+        self.assertEqual([x for x in seen if "$X" not in x], [])
+
     def test_a_new_branch_is_not_the_default_one(self):
         for cmd in ("git checkout -qb new", 'git checkout -b "$BR"', "git switch -c x/$f", "git branch -m new", 'git branch -m "$N"',
                     "git checkout --ours a.py", "git checkout --theirs a.py", "git checkout -p a.py", "git switch -C new"):
