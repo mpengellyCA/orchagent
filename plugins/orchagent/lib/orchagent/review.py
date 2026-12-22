@@ -44,6 +44,7 @@ def runner_only(v):
 RULE = "judge:unreviewed-code"
 BUDGET = 3.0            # seconds for one check; past it the run goes to the master
 MAX_LINE = 2000         # characters kept of a flagged line
+MAX_REPORT = 64 * 1024  # bytes of flagged lines kept for one run
 MAX_TEXT = 2_000_000    # bytes of added code to scan
 MAX_COMMANDS = 40       # changed command lines to evaluate
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -622,7 +623,7 @@ def check_run(cfg, entry, cwd, command, project=None, branch=None):
     for seg in unknown:
         extra.append(_flagged(".", None, "a run in a folder that can't be known (cd $X)", seg))
     if not extra:
-        return rv
+        return rv and _capped(rv)
     r0 = _repo(cwd) if cwd and os.path.isdir(cwd) else None
     rv = rv or {"report": [], "leftOut": {}, "flagged": 0, "files": [], "hashes": {},
                 "common": r0[0] if r0 else None, "at": time.time()}
@@ -635,6 +636,20 @@ def check_run(cfg, entry, cwd, command, project=None, branch=None):
     whole = hashlib.sha1(f"{cwd}\0{command}".encode("utf-8", "surrogateescape")).hexdigest()
     for seg in unknown:
         rv["hashes"]["@unknown-run:" + seg[:200]] = whole
+    return _capped(rv)
+
+
+def _capped(rv):
+    """Leave out the lines that go past MAX_REPORT; a shorter one after them may still fit."""
+    kept, size = [], 0
+    for r in rv["report"]:
+        length = len(r["text"].encode("utf-8", "replace"))
+        if size + length <= MAX_REPORT:
+            kept.append(r)
+            size += length
+        else:
+            rv["leftOut"][r["file"]] = rv["leftOut"].get(r["file"], 0) + 1
+    rv["report"] = kept
     return rv
 
 

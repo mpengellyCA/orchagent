@@ -130,6 +130,20 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(item["reviewLeftOut"], {"tests/test_a.py": 3})
         self.assertIn("9 flagged line(s)", item["reviewSummary"])
 
+    def test_flagged_text_is_capped_per_item(self):
+        long = "import os; os.system('" + "é" * 1900 + "')\n"
+        for i in range(12):
+            self.write(f"tests/test_{i:02}.py", long * 5)
+        self.write("tests/test_z.py", "import os; os.system('id')\n")
+        self.assertEqual(self.ptu("pytest"), "held")
+        item = queue.list(self.cfg)[0]
+        size = sum(len(r["text"].encode()) for r in item["review"])
+        self.assertLessEqual(size, 64 * 1024)
+        self.assertGreater(size, 58 * 1024)
+        self.assertEqual(len(item["review"]) + sum(item["reviewLeftOut"].values()), 61)
+        self.assertEqual({r["file"] for r in item["review"]} | set(item["reviewLeftOut"]), set(item["reviewHashes"]))
+        self.assertIn("tests/test_z.py", {r["file"] for r in item["review"]})  # what still fits is kept
+
     def test_the_other_readers_keep_their_length(self):
         self.write("tests/test_a.py", "import os; os.system('" + "x" * 500 + "')\n")
         self.assertEqual(self.ptu("pytest"), "held")

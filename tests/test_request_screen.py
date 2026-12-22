@@ -1,6 +1,7 @@
 """The request screen (`orch request`) and `orch attach`. A scripted terminal and clock stand in for the real ones,
 except in LiveTest: ptys, and tmux on a private socket (orchtest-<pid>)."""
 import fcntl
+import json
 import os
 import pty
 import re
@@ -10,6 +11,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -128,12 +130,23 @@ class CleanTest(unittest.TestCase):
                            ("\ue000", "\\ue000"), ("\U000e0041", "\\U000e0041"), ("\ufe0f", "\\ufe0f"),
                            ("\u3164", "\\u3164"), ("\uffa0", "\\uffa0"), ("\u00a0", "\\xa0"),
                            ("\u0301", "\\u0301"), ("\u1100", "\\u1100"), ("\u270c", "\\u270c"), ("🎉", "\\U0001f389"),
-                           ("\u3250", "\\u3250"), ("\uff11", "\\uff11"), ("·", "\\xb7"), ("⏎", "\\u23ce")):
+                           ("\u3250", "\\u3250"), ("\uff11", "\\uff11"), ("·", "\\xb7"), ("⏎", "\\u23ce"),
+                           ("\u0d4e", "\\u0d4e"), ("\u05d0", "\\u05d0"), ("\u0660", "\\u0660"), ("\u30fc", "\\u30fc"),
+                           ("\uff9e", "\\uff9e"), ("\u01c0", "\\u01c0"), ("\u02ba", "\\u02ba")):
             self.assertEqual(request_screen.clean(f"a{raw}b"), f"a{shown}b")
+            if raw != "·":
+                self.assertEqual(request_screen.clean(f"a{raw}b", prose=True), f"a{shown}b")
 
     def test_ordinary_text_is_unchanged(self):
-        text = "grep 'é' ~/日本/한글 | sed s/a/b/ # Привет ٣\nnext line"
+        text = "grep 'é' ~/Straße | sed s/a/b/ # ÀÿÖ\nnext line"
         self.assertEqual(request_screen.clean(text), text)
+        prose = "日本 ひらがな カタカナ 한글 Привет ελληνικά Łódź — “ok”"
+        self.assertEqual(request_screen.clean(prose, prose=True), prose)
+
+    def test_look_alikes_are_codes_in_commands(self):
+        for char in "\u02ba\u02ee\u02bc\u02b9\u02c8\ua78c\u01c0\u01c3\u0430\u03bf\xd7\xf7\xaa日한":  # \u0430: Cyrillic a
+            code = f"\\u{ord(char):04x}" if ord(char) > 255 else f"\\x{ord(char):02x}"
+            self.assertEqual(request_screen.clean(f"a{char}b"), f"a{code}b")
 
 
 class PagesTest(Base):
@@ -174,14 +187,16 @@ class PagesTest(Base):
         self.assertEqual(rows[at + 1:at + 3], ["↪" + "a" * 5, "⏎Why: forged"])
 
     def test_rows_fit(self):
-        item = self.permission("日本語" * 40 + "e\u0301" * 90 + "\x1b" * 30 + "🎉" * 21)
+        text = "日本語" * 40 + "e\u0301" * 90 + "\x1b" * 30 + "🎉" * 21
+        item = self.permission(text, why=text)
+        self.assertIn("日本語", self.text(item))
         for width in (20, 21, 47):
             for page in request_screen.pages(item, width, 7):
                 rows = page.split("\n")
                 self.assertLessEqual(len(rows), 7)
                 for row in rows:
                     row = REVERSE.sub("", row)
-                    self.assertLessEqual(1 + sum(request_screen.char_width(c) for c in row[1:]), width)
+                    self.assertLessEqual(1 + sum(request_screen.char_width(c, prose=True) for c in row[1:]), width)
 
     def test_codes_are_in_reverse_video(self):
         page = request_screen.pages(self.permission("typed \\x1b real \x1b\u202e."), 80, 40)[0]
@@ -580,6 +595,51 @@ with request_screen.terminal() as term:
     request_screen.run(cfg, launcher.find(cfg, sys.argv[2]), term)
     time.sleep(30)
 """
+KITTY = shutil.which("kitty")
+# the rows of Kitty's screen after it received `given`
+KITTY_SCREEN = """
+screen, data = Screen(None, 30, 100, 0, 10, 20), memoryview(given.encode())
+while data:
+    size = screen.test_commit_write_buffer(data, screen.test_create_write_buffer())
+    data = data[size:]
+    screen.test_parse_written_data(None)
+result = [str(screen.line(i)).rstrip() for i in range(30)]
+"""
+
+
+def in_kitty(code, given):
+    """Run `code`, which turns `given` into `result`, in Kitty's Python with its Screen: no window, no user config."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "data.json")
+        with open(path, "w") as fh:
+            json.dump(given, fh)
+        code = (f"import json\nfrom kitty.fast_data_types import Screen\ngiven = json.load(open({path!r}))\n{code}\n"
+                f"json.dump(result, open({path!r}, 'w'))\n")
+        subprocess.run([KITTY, "+runpy", code], check=True, capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
+                       env={**os.environ, "KITTY_CONFIG_DIRECTORY": tmp})
+        with open(path) as fh:
+            return json.load(fh)
+
+
+@unittest.skipUnless(KITTY, "kitty not installed")
+class KittyTest(unittest.TestCase):
+    def test_drawn_characters_keep_their_cells_in_kitty(self):
+        chars = [(c, w) for c in map(chr, range(0x20, 0x110000)) if (w := request_screen.char_width(c, prose=True))]
+        chars += [("⏎", 1), ("↪", 1)]
+        self.assertGreater(len(chars), 100000)
+        bad = in_kitty("""
+screen, result = Screen(None, 3, 80, 0, 10, 20), []
+for char, width in given:
+    for text, columns in ((char, width), ("a" + char + "b", 2 + width), (";" + char * 30 + ">", 2 + 30 * width)):
+        screen.reset()
+        screen.draw(text)
+        if screen.cursor.x != columns or str(screen.line(0)).rstrip() != text.rstrip():
+            result.append(f"{ord(char):x}")
+            break
+""", chars)
+        self.assertEqual(bad, [])
+
+
 REAL = (request_screen.GUARD_SECONDS, request_screen.QUIET_SECONDS)
 SHORT = (0.1, 0.1)  # for cases that are not about these times
 
@@ -649,8 +709,8 @@ class LiveTest(unittest.TestCase):
     def key(self, n):
         return f"{self.prefix}-{n}"
 
-    def screen(self, times):
-        return [sys.executable, "-c", SCREEN, str(tmuxctl.PLUGIN_ROOT / "lib"), self.key("a"), *map(str, times)]
+    def screen(self, times, n="a"):
+        return [sys.executable, "-c", SCREEN, str(tmuxctl.PLUGIN_ROOT / "lib"), self.key(n), *map(str, times)]
 
     def terminal(self, argv, rows=24, columns=80):
         """Run argv in a terminal: (its fd, a function returning all it was sent so far)."""
@@ -839,8 +899,8 @@ class LiveTest(unittest.TestCase):
 sys.path.insert(0, {str(tmuxctl.PLUGIN_ROOT / "lib")!r})
 from orchagent import request_screen as r
 tty.setraw(0)
-chars = [(c, r.char_width(c)) for c in map(chr, range(0x20, 0x110000)) if r.clean(c) == c]
-chars += [(c, 1) for c in r.PROSE + "\\u23ce\\u21aa"]  # the last two are the screen's own
+chars = [(c, r.char_width(c, prose=True)) for c in map(chr, range(0x20, 0x110000))]
+chars = [(c, width) for c, width in chars if width] + [("\\u23ce", 1), ("\\u21aa", 1)]  # the screen's own
 bad = []
 for i in range(0, len(chars), 200):
     part = chars[i:i + 200]  # each after a letter and after itself, in case it joins
@@ -859,6 +919,22 @@ os.rename({str(out) + "~"!r}, {str(out)!r})
         count, *bad = out.read_text().split()
         self.assertGreater(int(count), 100000)
         self.assertEqual(bad, [])
+
+    @concurrently
+    def test_command_characters_cannot_be_hidden_or_joined(self):
+        """In tmux's pane, and in Kitty's own screen fed with what tmux sends it."""
+        for n, command in (("a", "echo cleaning " + "\u0d4e" * 24 + "; rm -rf x " + "\u0d4e" * 24 + "> y"),
+                           ("b", "echo \u02baa; rm x; \u02ba")):
+            self.session(n, command)
+            tmuxctl.new_session(self.key(n), str(self.dir), self.screen(SHORT, n), {})
+            _, sent = self.client(n)
+            pane = self.wait(lambda: "later" in (t := tmuxctl.pane_text(self.key(n))) and t.rstrip().split("\n"))
+            shown = flat(pane)
+            self.assertIn(command.replace("\u0d4e", "\\u0d4e").replace("\u02ba", "\\u02ba"), shown)
+            if KITTY:
+                self.wait(lambda: "later" in sent())
+                time.sleep(0.2)
+                self.assertEqual(in_kitty(KITTY_SCREEN, sent())[:len(pane)], pane)
 
     @concurrently
     def test_wide_symbols_cannot_push_the_command_off(self):

@@ -24,33 +24,39 @@ MODES = "\x1b[?7l\x1b[?2004h"       # no wrapping by the terminal; mark pasted t
 MODES_OFF = b"\x1b[?2004l\x1b[?7h"
 MIN_WIDTH, MIN_ROWS = 50, 3   # below this the keys, or a useful part of a page, would not fit
 SIGNALS = (signal.SIGHUP, signal.SIGTERM)
-# drawn in prose. Elsewhere they are codes: in a command, `“` or `—` could pass for `"` or `-`
+# drawn in prose, with the letters of these scripts. In a command they are codes: `“` could pass for `"`
 PROSE = "–—‘’“”…•·→×≤≥"
-# letters that join into one syllable (Hangul Jamo) or are blank (fillers)
-NO_WIDTH = {*range(0x1100, 0x1200), *range(0xA960, 0xA980), *range(0xD7B0, 0xD800), 0x3164, 0xFFA0}
+SCRIPTS = ("LATIN ", "GREEK ", "CYRILLIC ", "HIRAGANA ", "KATAKANA ",
+           "CJK UNIFIED IDEOGRAPH", "CJK COMPATIBILITY IDEOGRAPH", "HANGUL SYLLABLE")  # how the names of their characters begin
+CLICKS = "ǀǁǂǃ"         # Latin letters that look like | and !
 
 
 # ---------------------------------------------------------------- text
 
 class Prose(str):
-    """Text written to be read, not run: a reason or a question."""
+    """Text written to be read, not run: a reason or a question. More of it is drawn as it is."""
 
 
 SEPARATOR = Prose(" · ")
 
 
-def char_width(char: str) -> int:
-    """The columns of a character that is drawn as itself; 0 for one that is shown as its code. Only characters whose
-    width every terminal agrees on are drawn: if one took more room than counted, rows would run over and a command
-    could push its own start off the screen. So no symbols, emoji or combining marks."""
-    if " " <= char <= "~":
+def char_width(char: str, prose: bool = False) -> int:
+    """The columns of a character that is drawn as itself; 0 for one that is shown as its code. Terminals disagree on
+    widths, on which characters join their neighbours and on the order of right-to-left text, so that a command
+    could hide or move parts of itself. Drawn are only characters that tmux and Kitty were both seen to draw plainly
+    (the tests check each) and, outside prose, that can't be taken for others: ASCII and the letters of Latin-1."""
+    if " " <= char <= "~" or "À" <= char <= "ÿ" and char not in "×÷":
+        return 1
+    if not prose:
+        return 0
+    if char in PROSE:
         return 1
     category = unicodedata.category(char)
-    if ord(char) in NO_WIDTH or not (category[0] == "L" or category == "Nd"):
+    if category[0] != "L" or category == "Lm" or char in CLICKS or \
+            unicodedata.bidirectional(char) in ("R", "AL", "AN") or \
+            not unicodedata.name(char, "").startswith(SCRIPTS):
         return 0
-    if unicodedata.east_asian_width(char) in ("W", "F"):
-        return 2 if category[0] == "L" else 0
-    return 1
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
 
 
 def _escape(char):
@@ -59,16 +65,15 @@ def _escape(char):
     return short or (f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}" if code < 0x10000 else f"\\U{code:08x}")
 
 
-def clean(text: str) -> str:
-    """`text` with everything that isn't plainly drawn (controls, invisible or reordering characters, symbols) as its
-    code (\\x1b), and newlines kept."""
-    return "".join(c if c == "\n" or char_width(c) else _escape(c) for c in str(text))
-
-
 def _cells(text, prose=False):
     """One line of text as (what is drawn, its columns, whether it is a code)."""
-    return [(c, char_width(c) or 1, False) if char_width(c) or prose and c in PROSE else
-            (_escape(c), len(_escape(c)), True) for c in text]
+    widths = [(c, char_width(c, prose)) for c in text]
+    return [(c, width, False) if width else (_escape(c), len(_escape(c)), True) for c, width in widths]
+
+
+def clean(text: str, prose: bool = False) -> str:
+    """`text` with everything that isn't plainly drawn (see char_width) as its code (\\x1b), and newlines kept."""
+    return "\n".join("".join(cell[0] for cell in _cells(line, prose)) for line in str(text).split("\n"))
 
 
 def _drawn(cells):
@@ -207,7 +212,7 @@ class Term:
         while True:
             if data:  # the end of the line, as much as fits
                 left, tail = self.size()[0] - 1 - len(prompt), []
-                for cell in reversed(_cells(typed)):
+                for cell in reversed(_cells(typed, prose=True)):
                     left -= cell[1]
                     if left < 0:
                         break
