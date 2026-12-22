@@ -2,6 +2,7 @@
 import json
 import os
 import pty
+import re
 import shutil
 import subprocess
 import sys
@@ -64,7 +65,7 @@ class TmuxTest(unittest.TestCase):
 
     def draw(self, text, row, col, name="orch-t"):
         self.start([sys.executable, self.script("draw.py", DRAW), text, str(row), str(col)], name)
-        first = text.split("\n")[row].strip()
+        first = re.sub(r"\x1b\[[0-9;]*m", "", text.split("\n")[row]).strip()
 
         def drawn():
             code, out = tmuxctl.tmux("display-message", "-p", "-t", f"={name}:", "#{cursor_x} #{cursor_y}")
@@ -167,8 +168,26 @@ class TmuxTest(unittest.TestCase):
             self.assertTrue(tmuxctl.ready_for_input("orch-t"))
 
     def test_ready_ignores_placeholder(self):
-        self.draw(f'{RULE}\n❯ Try "create…"\n{RULE}', 1, 2)
+        # as Claude Code 2.1.355 draws it
+        self.draw(f'{RULE}\n\x1b[39m❯\u00a0\x1b[2mTry "how does <filepath> work?"\x1b[0m\n{RULE}', 1, 2)
         self.assertTrue(tmuxctl.ready_for_input("orch-t"))
+
+    def test_ready_with_placeholder_when_dim_carries_over_from_the_line_above(self):
+        self.draw(f'\x1b[2m{RULE}\n\x1b[22m❯ \x1b[2mTry "x"\x1b[0m\n{RULE}', 1, 2)
+        self.assertTrue(tmuxctl.ready_for_input("orch-t"))
+
+    def test_not_ready_with_draft_cursor_home(self):
+        self.draw(f"{RULE}\n\x1b[39m❯\u00a0fix the thing\n{RULE}", 1, 2)
+        self.assertFalse(tmuxctl.ready_for_input("orch-t"))
+
+    def test_not_ready_with_other_styling(self):
+        rows = {"partly dim": "\x1b[2mfix\x1b[0m the", "coloured": "\x1b[38;5;2mfix\x1b[0m",
+                "true colour": "\x1b[38;2;2;2;2mfix\x1b[0m", "dim and coloured": "\x1b[2;31mfix\x1b[0m",
+                "reverse": "\x1b[7mfix\x1b[0m"}
+        for i, (case, row) in enumerate(rows.items()):
+            with self.subTest(case):
+                self.draw(f"{RULE}\n❯ {row}\n{RULE}", 1, 2, name=f"orch-{i}")
+                self.assertFalse(tmuxctl.ready_for_input(f"orch-{i}"))
 
     def test_not_ready_with_draft(self):
         self.draw(f"{RULE}\n❯ fix the\n{RULE}", 1, 9)
@@ -199,22 +218,26 @@ class TmuxTest(unittest.TestCase):
         self.assertFalse(tmuxctl.busy_on_screen("orch-idle"))
         self.assertFalse(tmuxctl.busy_on_screen("orch-gone"))
 
-    def reader(self, mode=""):
-        """A session that records the first line (or, raw, the first key) it receives."""
+    def reader(self, raw=False):
+        """A session that records the first line it receives at a prompt box (or, raw, the first key)."""
         out, ready = self.dir / "got", self.dir / "reading"
-        read = "tty.setraw(0); data = os.read(0, 100)" if mode == "raw" else "data = sys.stdin.buffer.readline()"
+        read = ("tty.setraw(0); open(READY, 'w').close(); data = os.read(0, 100)" if raw else
+                "sys.stdout.buffer.write('\\x1b[2J\\x1b[H❯\\u00a0'.encode()); sys.stdout.flush()\n"
+                "open(READY, 'w').close(); data = sys.stdin.buffer.readline()")
         body = ("import os, sys, tty\n"
-                f"open({str(ready)!r}, 'w').close()\n"
+                f"READY = {str(ready)!r}\n"
                 f"{read}\n"
                 f"with open({str(out) + '.tmp'!r}, 'wb') as fh:\n    fh.write(data)\n"
                 f"os.replace({str(out) + '.tmp'!r}, {str(out)!r})\n")
         self.start([sys.executable, self.script("read.py", body)])
         wait_for(ready.exists)
+        if not raw:
+            wait_for(lambda: tmuxctl.ready_for_input("orch-t"))
         return out
 
     def test_type_line_exact(self):
         out = self.reader()
-        tmuxctl.type_line("orch-t", tmuxctl.LINE)
+        self.assertTrue(tmuxctl.type_line("orch-t", tmuxctl.LINE))
         wait_for(out.exists)
         self.assertEqual(tmuxctl.LINE, "[orchAgent] You have a message.")
         self.assertEqual(out.read_text(), tmuxctl.LINE + "\n")
@@ -222,18 +245,38 @@ class TmuxTest(unittest.TestCase):
     def test_type_line_is_literal(self):
         out = self.reader()
         text = "-l Enter C-c $HOME 'é' ;"
-        tmuxctl.type_line("orch-t", text)
+        self.assertTrue(tmuxctl.type_line("orch-t", text))
         wait_for(out.exists)
         self.assertEqual(out.read_text(), text + "\n")
 
-    def test_type_line_sends_no_enter_if_typing_failed(self):
+    def test_type_line_never_presses_enter_on_a_dialog(self):
+        out, ready = self.dir / "got", self.dir / "reading"
+        body = ("import os, sys, tty\n"
+                "def show(text):\n"
+                "    sys.stdout.buffer.write(('\\x1b[2J\\x1b[H' + text).encode()); sys.stdout.flush()\n"
+                "tty.setraw(0)\n"
+                "show('❯\\u00a0')\n"
+                f"open({str(ready)!r}, 'w').close()\n"
+                "while True:\n"
+                "    data = os.read(0, 100)\n"
+                f"    with open({str(out)!r}, 'ab') as fh:\n"
+                "        fh.write(data)\n"
+                "    show(' ❯ 1. Yes\\r\\n   2. No\\x1b[1;3H')\n")
+        self.start([sys.executable, self.script("dialog.py", body)])
+        wait_for(ready.exists)
+        wait_for(lambda: tmuxctl.ready_for_input("orch-t"))
+        self.assertFalse(tmuxctl.type_line("orch-t", tmuxctl.LINE))
+        tmuxctl.tmux("send-keys", "-t", "=orch-t:", "-l", "Z")  # anything sent before this has arrived too
+        wait_for(lambda: out.read_bytes().endswith(b"Z"))
+        self.assertEqual(out.read_bytes(), (tmuxctl.LINE + "Z").encode())
+
+    def test_type_line_fails_on_a_tmux_error(self):
         with mock.patch.object(tmuxctl, "tmux", return_value=(1, "no")) as run:
-            tmuxctl.type_line("orch-t", "x")
+            self.assertFalse(tmuxctl.type_line("orch-t", "x"))
         self.assertEqual(run.call_count, 1)
 
     def test_escape(self):
-        out = self.reader("raw")
-        time.sleep(0.05)  # setraw follows the ready file
+        out = self.reader(raw=True)
         tmuxctl.escape("orch-t")
         wait_for(out.exists)
         self.assertEqual(out.read_bytes(), b"\x1b")

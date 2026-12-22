@@ -1,5 +1,6 @@
 """Commands on orchAgent's own tmux server (`tmux -L orchagent`, or $ORCH_TMUX_SOCKET) and what a pane shows."""
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -9,6 +10,8 @@ from pathlib import Path
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent.parent
 LINE = "[orchAgent] You have a message."
 PROMPT = "❯"
+SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")  # hyperlinks
 
 
 def available() -> bool:
@@ -89,33 +92,78 @@ def pane_text(name: str) -> str:
     return out if code == 0 else ""
 
 
-def ready_for_input(name: str) -> bool:
-    """True only for an empty Claude Code prompt box. A dialog shows " ❯ 1. Yes", where typing would approve
-    something, so anything unexpected is False."""
+def _styled(rows):
+    """The last of `rows` (from `capture-pane -e`) as (char, faint, styled otherwise) triples. tmux carries
+    attributes over from one row to the next, so all the rows above are read too."""
+    faint = other = False
+    for row in rows:
+        chars = []
+        for i, part in enumerate(SGR.split(OSC.sub("", row))):
+            if not i % 2:
+                chars += [(c, faint, other) for c in part]
+                continue
+            params = iter(part.split(";"))
+            for param in params:
+                if param in ("", "0"):
+                    faint = other = False
+                elif param == "2":
+                    faint = True
+                elif param == "22":
+                    faint = False
+                elif param in ("39", "49"):
+                    other = False
+                else:
+                    other = True
+                    if param in ("38", "48", "58"):  # a colour: its numbers are not attributes
+                        for _ in range({"5": 1, "2": 3}.get(next(params, ""), 0)):
+                            next(params, None)
+    return chars
+
+
+def _prompt_row(name):
+    """(cursor column, what follows the prompt mark as _styled triples) when the cursor's row starts with the
+    mark in column 0; None otherwise, and on any doubt."""
     # one tmux command, so the cursor and the text belong to the same moment
     code, out = tmux("display-message", "-p", "-t", _pane(name), "#{cursor_x} #{cursor_y} #{pane_in_mode}", ";",
-                     "capture-pane", "-p", "-t", _pane(name))
+                     "capture-pane", "-p", "-e", "-t", _pane(name))
     if code != 0:
-        return False
+        return None
     cursor, *rows = out.split("\n")
     try:
         x, y, in_mode = map(int, cursor.split())
-        row = rows[y]
+        chars = _styled(rows[:y + 1])
     except (ValueError, IndexError):
+        return None
+    if in_mode or y >= len(rows) or not chars or chars[0][0] != PROMPT:
+        return None
+    return x, chars[1:]
+
+
+def ready_for_input(name: str) -> bool:
+    """True only for an empty Claude Code prompt box. A dialog shows " ❯ 1. Yes", where typing would approve
+    something, so anything unexpected is False. A draft looks like the placeholder when the cursor is moved back
+    to its start, except that the placeholder is faint."""
+    row = _prompt_row(name)
+    if not row or row[0] != 2:
         return False
-    return in_mode == 0 and x == 2 and row.startswith(PROMPT)
+    return all(c.isspace() or (faint and not other and c.isprintable()) for c, faint, other in row[1])
 
 
 def busy_on_screen(name: str) -> bool:
     return "esc to interrupt" in pane_text(name)
 
 
-def type_line(name: str, text: str) -> None:
-    """Type one line and submit it. The pause keeps Enter from being read as part of a paste."""
+def type_line(name: str, text: str) -> bool:
+    """Type one line and submit it. The pause keeps Enter from being read as part of a paste. Enter is pressed
+    only if the prompt then shows exactly `text`, so it can't land on a dialog that appeared meanwhile."""
     if tmux("send-keys", "-t", _pane(name), "-l", "--", _arg(text))[0] != 0:
-        return
+        return False
     time.sleep(1)
-    tmux("send-keys", "-t", _pane(name), "Enter")
+    row = _prompt_row(name)
+    shown = "".join(c for c, _, _ in row[1]) if row else ""
+    if shown[:1] not in (" ", "\xa0") or shown[1:].rstrip(" ") != text.rstrip(" "):
+        return False
+    return tmux("send-keys", "-t", _pane(name), "Enter")[0] == 0
 
 
 def escape(name: str) -> None:
