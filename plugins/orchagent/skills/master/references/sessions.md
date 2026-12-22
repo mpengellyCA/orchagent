@@ -43,7 +43,7 @@ A managed session can't answer Claude Code's trust prompt. Tell the user the two
 
 - A session that reported `done` and then sat idle for two hours with nobody attached is closed. It stays managed: the
   next message reopens the conversation, and so does `orch attach`.
-- Nothing is typed while the user is attached, nor over a draft or an open dialog. Mail that waits five minutes for an
+- Nothing is typed while the user is looking at the session or used it in the last 30 seconds, nor over a draft or an open dialog. Mail that waits five minutes for an
   idle session because of a dialog or draft is brought to the user.
 - `orch attach <key> --request` is what orchAgent's Kitty tabs run: the session with its open requests on top. Inside a
   session, F8 opens them. `<key>` can be the registry key, the project or the session's name.

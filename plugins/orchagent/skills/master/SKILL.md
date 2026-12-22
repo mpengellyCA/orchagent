@@ -152,7 +152,7 @@ delegations) and quote it. If the answer takes investigation, tell the session t
 
 1. `orch decide <id> escalate "<one-line why>"` (questions: same command).
 2. **orchAgent notifies the user itself**: a Kitty tab with the request and one desktop notification, or the
-   status bar (`p42 needs you: F8`) if they are in that session. Don't push, unless the command prints "Push one
+   status bar (`p42 needs you: F8`) if they are looking at that session. Don't push, unless the command prints "Push one
    notification": then read "Pushing" in `references/judging.md`.
 3. Add the item to the briefing's attention list.
 4. When the user answers here or by Remote Control, record it:
@@ -173,7 +173,7 @@ the classifier ignores approval relayed from you. Switch such a desktop session 
 
 `orch launch` runs sessions in orchAgent's own tmux (`kind` `tmux`; `background` without tmux). They keep running
 between messages. `orch send <key> -` reaches an idle one at once, a busy one when its turn ends, and one the user is
-attached to with their next prompt or when they detach.
+looking at with their next prompt or once they leave it.
 
 - **The user wants to see or talk to a session:** give them `orch attach <name>` for their terminal. It is theirs;
   don't run it.
@@ -231,10 +231,10 @@ Please: <the concrete ask, its priority against current work, what done looks li
 - **Show the user what you sent.** After sending, give them the message in a quote block, or for a long
   one, its `What they mean` and `Please` lines. The dashboard shows the full text under the delivered request,
   as recorded by `--sent`.
-- The same rules apply when the user asks you in chat to tell a session something. With send_message, or
-  for background sessions `orch launch`/mailbox, the brief is the message.
-- Decision and answer notices reach children automatically (mailbox, desktop relay, or waking an idle
-  background session). Don't also SendMessage them.
+- The same rules apply when the user asks you in chat to tell a session something. With send_message,
+  `orch launch` or `orch send` (tmux and background sessions), the brief is the message.
+- Decision and answer notices reach children automatically (mailbox, desktop relay, or waking an
+  idle tmux or background session). Don't also SendMessage them.
 - Launch with `orch launch <project> "<brief>" --name <N>`; name it after the job, not the project.
   If it fails because the folder isn't trusted, see "Untrusted folders" in `references/sessions.md`; don't edit
   Claude Code's settings yourself.

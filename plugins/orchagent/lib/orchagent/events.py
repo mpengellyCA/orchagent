@@ -127,6 +127,8 @@ class Watcher:
                     urg = " URGENT" if it.get("urgent") else ""
                     out.append(f"ASK {iid} {_name(proj)}:{urg} {_said(it.get('question'), 140)}{rec}")
             elif st == "blocked_auto":
+                self.seen.add(("open", iid))  # escalating it opens it: the master knows it already
+                self.announced.add(iid)
                 inp = it.get("input") or {}
                 what = inp.get("command") or inp.get("file_path") or json.dumps(inp, ensure_ascii=False)
                 self._emit(out, ("bauto", iid), f"BLOCKED_AUTO {iid} {_name(it.get('project'))} "

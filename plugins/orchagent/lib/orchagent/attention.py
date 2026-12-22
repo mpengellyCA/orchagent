@@ -1,8 +1,10 @@
 """Bring the user what only they can settle: a Kitty tab with the request and one desktop notification. If they are
-attached to that session already, its status bar says so instead.
+looking at that session already, its status bar says so instead, and the notification follows only if they leave it
+undone for a minute.
 
 Each thing is brought once. <state_dir>/attention.json keeps what was, and is written before anything is sent: a
 crash in between loses one notification, where the other order could repeat it at every poll."""
+import functools
 import json
 import logging
 import os
@@ -18,13 +20,20 @@ from .request_screen import shortened
 log = logging.getLogger(__name__)
 FLOOR_SECONDS = 60         # how long the master has to settle a floor item (a delegation, or a deny)
 ATTACH_SECONDS = 15        # how long a new tab may take to attach
+LEFT_SECONDS = 60          # how long after the user looked away something they left open is brought once more
+RETRY_SECONDS = (30, 120, 600, 1800)  # when neither a tab nor a notification worked; the last one repeats
 KEEP_SECONDS = 7 * 86400   # how long reports and mail that no longer need the user are remembered
 NOTIFY_TIMEOUT = 5
-SECRET = re.compile(
-    r"://[^\s/@]+@"                                                                  # user:password@host
-    r"|(?i:passw(or)?d|passphrase|secret|token|bearer|credentials?|api[ _-]?key)[\w-]*(\s*[=:]\s*|\s+(is\s+)?)"
-    r"(\"[^\"]*\"|'[^']*'|\S+)"
-    r"|(?<![\w+/=.-])(?=[\w+/=.-]*\d)(?=[\w+/=.-]*[A-Za-z])[\w+/=.-]{20,}")          # a long random-looking word
+NOBODY = tmuxctl.Presence(False, False, 0)
+SHOWN, READ = 100, 300     # characters of a session's text in a notification, and how many are looked at for secrets
+KEYWORD = r"(?i:passw(?:or)?d|passphrase|secret|token|bearer|credentials?|api[ _-]?key)"
+VALUE = r"""(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|\S+)"""
+SECRET = re.compile(rf"://[^\s/@]+@"                                                  # user:password@host
+                    rf"|{KEYWORD}[\w-]*\s*(?:[=:]|[=:]?\s+(?!{KEYWORD})(?:is\s+)?){VALUE}"
+                    r"|\b(?:gh[opsu]|github_pat|glpat|sk|xox[a-z])[_-][\w-]{8,}")
+LONG = re.compile(r"[\w+/=.-]{20,}")
+# letters and digits in turns: a key or a hash. Words, dates and numbers in a path are each of one kind
+MIXED = re.compile(r"[A-Za-z]\d+[A-Za-z]|\d[A-Za-z]+\d")
 
 
 class Need(NamedTuple):
@@ -38,20 +47,34 @@ class Need(NamedTuple):
 
 def _said(text):
     """A session's words, fit for a notification."""
-    return shortened(SECRET.sub("***", str(text or "")), 100)
+    return _masked(re.sub(r"\s+", lambda m: "\n" if "\n" in m.group() else " ", str(text or ""))[:READ + 1])
 
 
-def _since(item, alive, now):
-    """When an open item began to need the user, or None while it is the master's or the offline judge's."""
+@functools.lru_cache(maxsize=256)
+def _masked(text):
+    cut = len(text) > READ
+    if cut:
+        text = text[:READ]
+        whole = re.sub(r"\S*$", "", text)  # half a word could be a secret that no longer looks like one,
+        text = whole if len(whole) >= SHOWN else text  # but the end of such a long word isn't shown anyway
+    text = SECRET.sub("***", text)
+    text = LONG.sub(lambda m: "***" if MIXED.search(m.group()) else m.group(), text)
+    return shortened(text + ("…" if cut else ""), SHOWN, prose=True)
+
+
+def _since(item, offline, now):
+    """When an open item began to need the user, or None while it is the master's or the offline judge's. `offline`:
+    since when the master is, or None."""
     created, escalation = store.parse_ts(item.get("createdAt")) or 0, item.get("escalation") or {}
     if item.get("status") == "escalated" and escalation.get("by") != "gate":
         return store.parse_ts(escalation.get("at")) or created
-    if item.get("category") == "floor":
-        since = created + (FLOOR_SECONDS if alive else 0)
-        return since if now >= since else None
-    if alive or item.get("gatePid") and queue.pid_alive(item["gatePid"]):  # offline, a waiting gate asks the judge
+    if item.get("category") == "floor" and now >= created + FLOOR_SECONDS:
+        return created + FLOOR_SECONDS if offline is None else min(created + FLOOR_SECONDS, max(created, offline))
+    if offline is None:
         return None
-    return created
+    if item.get("category") != "floor" and item.get("gatePid") and queue.pid_alive(item["gatePid"]):
+        return None  # a gate that waits while the master is offline is asking the judge
+    return max(created, offline)
 
 
 def _needs(cfg, now):
@@ -59,9 +82,9 @@ def _needs(cfg, now):
     with sessions.registry(cfg, write=False) as reg:
         entries = sorted(reg, key=lambda e: e.get("status") == "active")
     by_id = {i: e for e in entries for i in sessions.lineage(e)}  # an active entry wins
-    alive, out = sessions.master_alive(cfg, now), []
+    until, out = sessions.master_alive_until(cfg), []
     for item in queue.list(cfg, "open"):
-        since = _since(item, alive, now)
+        since = _since(item, until if now >= until else None, now)
         e = by_id.get(item.get("sessionId")) or {"project": item.get("project"), "status": "active"}
         if since is None or e.get("status") != "active" and (item.get("escalation") or {}).get("by") != "master":
             continue
@@ -95,23 +118,27 @@ def due(cfg, now: float) -> list[tuple[str, dict, str]]:
 
 # ---------------------------------------------------------------- what was brought before
 
+EMPTY = {"announced": {}, "tabs": {}, "seen": {}, "failed": {}}  # never changed: step builds new ones
+
+
 def _load(cfg, needs):
-    """{"announced": {key: when}, "tabs": {entry key: when a tab was opened for it}}, and what of it the file holds:
-    the same, or None when it is damaged."""
+    """What was brought and what of it the file holds: the same, or None when it is damaged.
+    announced: key → when. tabs: entry key → when a tab was opened for it. seen: key → when the user looked away from
+    it without settling it, 0 while they look. failed: key → (tries, when to try again)."""
     path = cfg.state_dir / "attention.json"
     try:
         text = path.read_bytes()
     except FileNotFoundError:
-        state = {"announced": {}, "tabs": {}}
-        return state, state
+        return EMPTY, EMPTY
     try:
         saved = json.loads(text)
-        state = {name: {key: float(at) for key, at in saved[name].items()} for name in ("announced", "tabs")}
+        state = {name: {key: float(at) for key, at in saved[name].items()} for name in ("announced", "tabs", "seen")}
+        state["failed"] = {key: (int(tries), float(at)) for key, (tries, at) in saved["failed"].items()}
         return state, state
     except (ValueError, TypeError, KeyError, AttributeError):
         # damaged: what needed the user before it was last written had been brought by then
         written = path.stat().st_mtime
-        return {"announced": {n.key: written for n in needs if n.since <= written}, "tabs": {}}, None
+        return {**EMPTY, "announced": {n.key: written for n in needs if n.since <= written}}, None
 
 
 def _remembered(cfg, key, at, now):
@@ -134,48 +161,76 @@ def step(cfg, now: float) -> None:
     """Bring what has become due, and keep the status bars right."""
     needs = _needs(cfg, now)
     before, saved = _load(cfg, needs)
-    attached = _show_status(cfg, needs)
-    fresh = [n for n in needs if n.key not in before["announced"]]
+    there = _show_status(cfg, needs)
+    announced, seen, failed, fresh = dict(before["announced"]), {}, {}, []
+    for n in needs:
+        if n.key in announced:
+            continue
+        if there.get(n.entry.get("key"), NOBODY).focused:
+            seen[n.key] = 0  # they have it before them, in the status bar
+            continue
+        if n.key in before["seen"]:
+            seen[n.key] = before["seen"][n.key] or now
+            if abs(now - seen[n.key]) < LEFT_SECONDS:
+                continue
+        if n.key in before["failed"]:
+            failed[n.key] = before["failed"][n.key]
+            if 0 < failed[n.key][1] - now <= RETRY_SECONDS[-1]:
+                continue
+        fresh.append(n)
     current = {n.key for n in needs}
-    state = {"announced": {key: at for key, at in before["announced"].items()
-                           if key in current or _remembered(cfg, key, at, now)} | {n.key: now for n in fresh},
-             "tabs": {key: at for key, at in before["tabs"].items() if abs(now - at) < ATTACH_SECONDS}}
+    state = {"announced": {key: at for key, at in announced.items() if key in current or _remembered(cfg, key, at, now)}
+             | {n.key: now for n in fresh},
+             "tabs": {key: at for key, at in before["tabs"].items() if abs(now - at) < ATTACH_SECONDS},
+             "seen": {key: at for key, at in seen.items() if key not in {n.key for n in fresh}},
+             "failed": {key: f for key, f in failed.items() if key not in {n.key for n in fresh}}}
     if state != saved:
         _save(cfg, state)
+    if fresh:
+        _bring(cfg, now, fresh, before, there, state)
+
+
+def _bring(cfg, now, fresh, before, there, state):
+    """One notification for all of it, and a tab for each session that has none. What reached the user by neither is
+    tried again later."""
     groups = {}  # session → what is new for it
     for n in fresh:
-        if n.entry.get("key") not in attached:
-            groups.setdefault(n.entry.get("key") or f"{n.entry.get('project')}", []).append(n)
-    if not groups:
-        return
-    notify(*_message(list(groups.values())))
+        groups.setdefault(n.entry.get("key") or f"{n.entry.get('project')}", []).append(n)
+    notified = notify(*_message(list(groups.values())))
+    changed = False
     for key, group in groups.items():
         e = group[0].entry
-        if e.get("kind") != "tmux" or e.get("status") != "active" or key in state["tabs"]:
-            continue
-        try:
-            if kitty.open_tab(cfg, e):
-                state["tabs"][key] = now
-        except Exception as ex:
-            log.warning("tab for %s: %r", key, ex)
-    if state["tabs"]:
+        # no tab for what they saw and left
+        if e.get("kind") == "tmux" and e.get("status") == "active" and key not in state["tabs"] and \
+                not there.get(key, NOBODY).attached and any(n.key not in before["seen"] for n in group):
+            try:
+                if kitty.open_tab(cfg, e):
+                    state["tabs"][key], changed = now, True
+            except Exception as ex:
+                log.warning("tab for %s: %r", key, ex)
+        if notified is False and key not in state["tabs"]:
+            for n in group:
+                tries = before["failed"].get(n.key, (0, 0))[0]
+                del state["announced"][n.key]
+                state["failed"][n.key] = (tries + 1, now + RETRY_SECONDS[min(tries, len(RETRY_SECONDS) - 1)])
+            changed = True
+    if changed:
         _save(cfg, state)
 
 
 def _show_status(cfg, needs):
-    """Put what a session needs in its status bar while the user is attached. Returns the attached ones' keys."""
-    texts, attached = {}, set()
+    """Put what a session needs in its status bar while somebody is attached. Returns who is there, by entry key."""
+    texts, there = {}, {}
     for n in needs:
         texts.setdefault(n.entry.get("key"), []).append(n.key)
     for e in sessions.active_entries(cfg):
         keys, shown = texts.get(e.get("key")), e.get("needsShown")
         if e.get("kind") != "tmux" or not (keys or shown):
             continue
-        if keys and tmuxctl.attached(e["tmux"]):
-            attached.add(e["key"])
-        if shown or e["key"] in attached:  # also while detached: they may come back to a text that is out of date
+        there[e["key"]] = tmuxctl.presence(e["tmux"]) if keys else NOBODY
+        if shown or there[e["key"]].attached:  # also while detached: they may come back to a text that is out of date
             tmux_sessions.show_need(cfg, e, _status(keys or []))
-    return attached
+    return there
 
 
 def _status(keys):
@@ -204,8 +259,8 @@ def _message(groups):
     return f"{len(groups)} sessions need you", "\n".join(lines + (["…"] if len(groups) > 5 else []))
 
 
-def notify(title: str, body: str) -> None:
-    """Send a desktop notification. Without notify-send, or when it fails, only the log says so."""
+def notify(title: str, body: str) -> bool | None:
+    """Send a desktop notification: did it work? None when there is no notify-send, so that trying again is no use."""
     title = re.sub("[<>&]", " ", title)  # shown as it is by some desktops and as markup by others
     body = body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     body = body.replace("\\", "\\\\")  # notify-send reads escapes in the body: \074 would become "<"
@@ -215,8 +270,13 @@ def notify(title: str, body: str) -> None:
                            stderr=subprocess.DEVNULL)
         if r.returncode:
             log.warning("notify-send failed (exit %s)", r.returncode)
+        return r.returncode == 0
+    except FileNotFoundError:
+        log.warning("no desktop notification: notify-send isn't installed")
+        return None
     except (OSError, subprocess.SubprocessError) as e:
         log.warning("no desktop notification: %s", type(e).__name__)
+        return False
 
 
 # ---------------------------------------------------------------- the watcher's side

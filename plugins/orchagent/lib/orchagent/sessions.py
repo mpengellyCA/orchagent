@@ -452,9 +452,10 @@ def master_session() -> dict:
 
 
 def is_master(cfg, session_id) -> bool:
-    """For a hook: is its session the recorded master? /clear gives the master a new id in the same process."""
+    """For a hook: is its session the master, with its `orch watch` running? /clear gives the master a new id in the
+    same process."""
     d = store.read(cfg.state_dir / "master.json", {})
-    if not isinstance(d, dict):
+    if not isinstance(d, dict) or not master_alive(cfg):
         return False
     if d.get("sessionId") == session_id:
         return True
@@ -472,15 +473,19 @@ def master_heartbeat(cfg, session=None):
 
 
 def master_alive(cfg, now: float | None = None) -> bool:
+    return (now if now is not None else time.time()) < master_alive_until(cfg)
+
+
+def master_alive_until(cfg) -> float:
+    """When the master counts, or began to count, as offline; 0 if there never was one."""
     d = store.read(cfg.state_dir / "master.json", {})
     t = d.get("heartbeatEpoch") or store.parse_ts(d.get("heartbeat"))
     if not t:
-        return False
-    age = (now if now is not None else time.time()) - t
+        return 0
     if d.get("pid"):
         from .queue import pid_alive
         if not pid_alive(d["pid"]):
             # the follower that wrote the heartbeat is gone: a desktop master re-arms it within seconds when its
             # Monitor expires, so only a short grace counts as alive
-            return age < cfg.rearm_grace_seconds
-    return age < cfg.master_stale_seconds
+            return t + cfg.rearm_grace_seconds
+    return t + cfg.master_stale_seconds

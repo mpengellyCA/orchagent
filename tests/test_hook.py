@@ -182,7 +182,7 @@ class MasterReminderTest(unittest.TestCase):
         return self.hook("UserPromptSubmit", {"prompt": text}, **kw)
 
     def master(self, **fields):
-        store.write(self.cfg.state_dir / "master.json", {"title": "m", "sessionId": "s1", **fields})
+        sessions.master_heartbeat(self.cfg, {"title": "m", "sessionId": "s1", **fields})
 
     def test_master_is_reminded(self):
         self.master()
@@ -211,6 +211,12 @@ class MasterReminderTest(unittest.TestCase):
         self.assertEqual(self.prompt(), "")
         self.master()
         self.manage()
+        self.assertEqual(self.prompt(), "")
+
+    def test_not_once_the_follower_is_gone(self):
+        self.master()
+        with store.locked(self.cfg.state_dir / "master.json", {}) as d:
+            d["heartbeatEpoch"] -= 1000
         self.assertEqual(self.prompt(), "")
 
     def test_damaged_master_file(self):

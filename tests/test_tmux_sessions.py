@@ -33,6 +33,7 @@ class FakeTmux:
     def __init__(self):
         self.alive = self.ready = True
         self.client = self.busy = self.unsent = False
+        self.focus, self.input_at = True, 0.0  # of the attached client
         self.submits = True   # what type_line returns
         self.start_error = None
         self.text = ""
@@ -57,6 +58,9 @@ class FakeTmux:
 
     def attached(self, name):
         return self.client
+
+    def presence(self, name):
+        return tmuxctl.Presence(self.client, self.client and self.focus, self.input_at if self.client else 0)
 
     def ready_for_input(self, name):
         return self.ready
@@ -732,6 +736,41 @@ class FlushTest(SessionBase):
         self.tmux.client = False
         tmux_sessions.flush(self.cfg)
         self.assertEqual(self.tmux.actions, [("type", NAME, LINE)])
+
+    def test_flush_into_a_tab_the_user_left(self):
+        """Attached but not focused, and quiet for 30 s: like detached, under the same conditions."""
+        self.tmux.client, self.tmux.focus, self.tmux.input_at = True, False, self.clock.now - 29
+        self.post()
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual((self.tmux.did("type"), self.tmux.status), ([], "1 message waiting"))
+        self.clock.now += 2
+        for unmet in ("ready", "focus", "busy"):
+            with mock.patch.object(self.tmux, unmet, unmet != "ready"):
+                tmux_sessions.flush(self.cfg)
+            self.assertEqual(self.tmux.did("type"), [], unmet)
+        tmux_sessions.flush(self.cfg)
+        self.assertEqual(len(self.tmux.did("type")), 1)
+
+    def test_a_status_text_is_checked_and_written_under_one_lock(self):
+        """`orch` in another process counts the mail while the watcher shows what the session needs."""
+        self.post()
+        entry, reached, go_on = launcher.find(self.cfg, KEY), threading.Event(), threading.Event()
+        self.addCleanup(go_on.set)
+        written = []
+
+        def set_status(name, text):
+            if not reached.is_set():
+                reached.set()
+                go_on.wait(0.3)  # the other one gets this long to come between
+            written.append(text)
+        with mock.patch.object(self.tmux, "set_status", side_effect=set_status):
+            first = threading.Thread(target=tmux_sessions._show_waiting, args=(self.cfg, entry))
+            first.start()
+            self.assertTrue(reached.wait(5))
+            tmux_sessions.show_need(self.cfg, entry, "p1 needs you: F8")
+            first.join(5)
+            tmux_sessions._show_waiting(self.cfg, entry)
+        self.assertEqual(written, ["1 message waiting", "p1 needs you: F8"])
 
     def test_flush_after_user_escape(self):
         for state in ("busy", "needs_input"):  # Escape in a turn, or on a permission dialog

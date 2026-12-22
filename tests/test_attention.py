@@ -12,7 +12,7 @@ from unittest import mock
 from tests.helpers import TempConfig
 from tests.test_cli import run_cli
 from tests.test_tmux_sessions import FakeTime, FakeTmux
-from orchagent import attention, events, kitty, launcher, mailbox, queue, sessions, store, tmux_sessions
+from orchagent import attention, events, kitty, launcher, mailbox, queue, sessions, store, tmux_sessions, tmuxctl
 
 SOCKET = "unix:@kitty-1"
 
@@ -27,19 +27,20 @@ class Base(unittest.TestCase):
         self.cfg = self.t.cfg
         self.tmux = FakeTmux()
         self.tmux.clients = set()  # names of the attached sessions
-        self.tmux.attached = lambda name: name in self.tmux.clients
+        self.tmux.focused = set()  # and of those the user looks at
+        self.tmux.presence = lambda name: tmuxctl.Presence(name in self.tmux.clients, name in self.tmux.focused, 0)
         self.statuses = []
         self.tmux.set_status = lambda name, text: self.statuses.append((name, text))
         self.clock = FakeTime()
         self.now = self.clock.now
         self.tabs, self.sent = [], []
-        self.tab_works = True
+        self.tab_works = self.notify_works = True
         for p in (mock.patch.object(tmux_sessions, "tmuxctl", self.tmux),
                   mock.patch.object(attention, "tmuxctl", self.tmux),
                   mock.patch.object(launcher, "tmuxctl", self.tmux),
                   mock.patch.object(tmux_sessions, "time", self.clock),
                   mock.patch.object(attention.kitty, "open_tab", side_effect=self.open_tab),
-                  mock.patch.object(attention, "notify", side_effect=lambda *a: self.sent.append(a))):
+                  mock.patch.object(attention, "notify", side_effect=self.notify)):
             p.start()
             self.addCleanup(p.stop)
         self.add("k1")
@@ -48,6 +49,15 @@ class Base(unittest.TestCase):
     def open_tab(self, cfg, entry):
         self.tabs.append(entry["key"])
         return self.tab_works
+
+    def notify(self, title, body):
+        self.sent.append((title, body))
+        return self.notify_works
+
+    def look(self, *names):
+        """The user looks at these sessions; the ones they looked at before stay attached."""
+        self.tmux.focused = set(names)
+        self.tmux.clients |= set(names)
 
     def add(self, key, project="demo-app", kind="tmux", **fields):
         e = {"key": key, "sessionId": f"sid-{key}", "name": f"job {key}", "project": project, "kind": kind,
@@ -200,12 +210,21 @@ class MailTest(Base):
         self.assertIn("1 message waiting", self.sent[0][1])
 
     def test_not_when_it_can_be_delivered_or_is_being_read(self):
-        for change in ({"ready": True}, {"busy": True}, {"alive": False}, {"clients": {"orch-k1"}}):
+        for change in ({"ready": True}, {"busy": True}, {"alive": False},
+                       {"clients": {"orch-k1"}, "focused": {"orch-k1"}}):
             with self.subTest(change), mock.patch.multiple(self.tmux, **change):
                 self.assertEqual(self.due(400), [])
         self.change(wokenAt=self.now + 390)  # the line was typed a moment ago
         self.assertEqual(self.due(400), [])
         self.assertEqual(len(self.due(460)), 1)
+
+    def test_mail_in_a_background_tab_does_not_wait_silently(self):
+        self.look("orch-k1")
+        self.step(400)
+        self.assertEqual(self.sent, [])
+        self.look()
+        self.step(402)
+        self.assertEqual((self.tabs, len(self.sent)), ([], 1))
 
 
 class BringTest(Base):
@@ -232,7 +251,7 @@ class BringTest(Base):
         self.assertEqual(self.sent, [("demo-app needs you", f"{p}: Bash needs your approval (floor:push)")])
 
     def test_attached_sets_status_only(self):
-        self.tmux.clients.add("orch-k1")
+        self.look("orch-k1")
         p = self.item()
         self.escalate(p)
         self.step()
@@ -244,7 +263,7 @@ class BringTest(Base):
         p = self.item()
         self.escalate(p)
         self.step()
-        self.tmux.clients.add("orch-k1")
+        self.look("orch-k1")
         self.step(2)
         self.report("blocked", "no key")
         self.escalate(self.ask("Which DB?"))
@@ -252,6 +271,86 @@ class BringTest(Base):
         self.step(6)
         self.assertEqual([s for _, s in self.statuses], [f"{p} needs you: F8", "2 requests need you: F8"])
         self.assertEqual((self.tabs, len(self.sent)), (["k1"], 1))
+
+    def test_a_background_tab_gets_the_status_and_a_notification(self):
+        self.tmux.clients.add("orch-k1")
+        p = self.item()
+        self.escalate(p)
+        self.step()
+        self.step(70)
+        self.assertEqual(self.statuses, [("orch-k1", f"{p} needs you: F8")])
+        self.assertEqual((self.tabs, len(self.sent)), ([], 1))
+
+    def test_seen_but_left_open(self):
+        for stays_attached in (True, False):
+            with self.subTest(stays_attached):
+                self.sent.clear()
+                self.look("orch-k1")
+                p = self.item(command=f"x {stays_attached}")
+                self.escalate(p)
+                self.step()
+                self.look()
+                if not stays_attached:
+                    self.tmux.clients.clear()
+                self.step(100)     # the focus is found gone
+                self.step(159)
+                self.assertEqual(self.sent, [])
+                self.look("orch-k1")
+                self.step(165)     # back for a moment: the minute starts again
+                self.look()
+                self.step(170)
+                self.step(229)
+                self.assertEqual(self.sent, [])
+                self.step(230)
+                self.step(400)
+                self.assertEqual((self.tabs, len(self.sent)), ([], 1))
+                queue.decide(self.cfg, p, "deny", "once", "user", "no")
+
+    def test_answered_while_seen(self):
+        self.look("orch-k1")
+        p = self.item()
+        self.escalate(p)
+        self.step()
+        queue.decide(self.cfg, p, "deny", "once", "user", "no")
+        self.look()
+        self.step(2)
+        self.step(100)
+        self.assertEqual((self.tabs, self.sent), ([], []))
+
+    def test_retries_when_neither_channel_worked(self):
+        self.tab_works = self.notify_works = False
+        p = self.item()
+        self.escalate(p)
+        at = []
+        for t in range(0, 6000, 10):
+            n = len(self.sent)
+            self.step(t)
+            at += [t] * (len(self.sent) - n)
+        self.assertEqual(at, [0, 30, 150, 750, 2550, 4350])
+        self.notify_works = True
+        self.step(6150)
+        for t in (6200, 9000, 99000):
+            self.step(t)
+        self.assertEqual(len(self.sent), 7)
+
+    def test_no_retry_once_it_is_closed_or_a_tab_opened(self):
+        self.notify_works = False
+        self.escalate(self.item())  # its tab opens
+        self.add("k2", kind="desktop")
+        p = self.item("k2")
+        self.escalate(p)
+        self.step()
+        queue.decide(self.cfg, p, "deny", "once", "user", "no")
+        self.step(40)
+        self.assertEqual((self.tabs, len(self.sent)), (["k1"], 1))
+        self.assertEqual(self.saved()["failed"], {})
+
+    def test_no_retry_without_notify_send(self):
+        self.tab_works, self.notify_works = False, None
+        self.escalate(self.item())
+        for t in (0, 40, 4000):
+            self.step(t)
+        self.assertEqual(len(self.sent), 1)
 
     def test_blocked_status(self):
         self.tmux.clients.add("orch-k1")
@@ -289,8 +388,6 @@ class BringTest(Base):
         self.escalate(p)
         self.step()
         self.tmux.clients.clear()
-        self.step(2)
-        self.assertEqual((self.tabs, self.sent), ([], []))  # they saw it, and left it for later
         queue.decide(self.cfg, p, "deny", "once", "user", "no")
         self.step(4)
         self.assertEqual(self.statuses[-1][1], "")
@@ -339,7 +436,7 @@ class BringTest(Base):
     def test_several_sessions(self):
         self.add("k2", project="shop")
         self.add("k3")
-        self.tmux.clients.add("orch-k3")
+        self.look("orch-k3")
         a, b, c = self.item(), self.item("k2"), self.item("k3")
         for p in (a, b, c):
             self.escalate(p)
@@ -381,7 +478,7 @@ class StateFileTest(Base):
 
     def test_damaged_file(self):
         path = self.cfg.state_dir / "attention.json"
-        for text in ("{", "[]", '{"announced": 3}', '{"announced": {"p1": "x"}}', "\0"):
+        for text in ("{", "[]", "{}", '{"announced": {}, "failed": {"p1": 3}}', '{"announced": 3}', '{"announced": {"p1": "x"}}', "\0"):
             with self.subTest(text):
                 self.escalate(self.item(command="old " + text))
                 self.sent.clear()
@@ -395,6 +492,22 @@ class StateFileTest(Base):
                 self.assertEqual([body.split(":")[0] for _, body in self.sent], [new])
                 self.step(2)
                 self.assertEqual(len(self.sent), 1)
+
+    def test_damaged_file_and_an_old_item_that_waited_for_the_master(self):
+        path = self.cfg.state_dir / "attention.json"
+        p = self.item()
+        path.write_text("{")
+        created = store.parse_ts(queue.get(self.cfg, p)["createdAt"])
+        os.utime(path, (created + 500, created + 500))
+        sessions.master_heartbeat(self.cfg)
+        with store.locked(self.cfg.state_dir / "master.json", {}) as d:
+            d["heartbeatEpoch"] = created + 450  # offline 120 s later: after the last write
+        self.step(500)
+        self.assertEqual(self.sent, [])
+        path.write_text("{")
+        os.utime(path, (created + 500, created + 500))
+        self.step(600)
+        self.assertEqual(len(self.sent), 1)
 
     def test_nothing_is_sent_when_it_cannot_be_recorded(self):
         self.escalate(self.item())
@@ -431,10 +544,29 @@ class TextTest(Base):
                 self.assertIn("***", text)
 
     def test_a_huge_text_costs_nothing(self):
-        for text in ("a" * 300_000, "a1" * 150_000, "token " * 50_000, "://" * 100_000, "- " * 150_000):
+        for text in ("token" * 8_000, "password" * 5_000, "secret-" * 6_000, "a" * 300_000, "a1" * 150_000, "token " * 50_000, "://" * 100_000, "- " * 150_000):
             began = time.monotonic()
             attention._said(text)
-            self.assertLess(time.monotonic() - began, 1, text[:10])
+            self.assertLess(time.monotonic() - began, 0.2, text[:10])
+
+    def test_a_secret_across_the_cut_is_not_half_shown(self):
+        for secret in ("password=hunter2hunter2", "ghp_a1B2c3D4e5F6g7H8i9J0k1L2", "token is 'hunter2 and more'"):
+            for before in range(70, 330):
+                for filler in ("x", "password=y ", " "):
+                    text = (filler * before)[:before] + " " + secret + " end"
+                    shown = attention._said(text)
+                    self.assertNotIn("hunt", shown)
+                    self.assertNotIn("ghp_", shown)
+
+    def test_ordinary_words_are_not_masked(self):
+        for text in ("src/checkout/components/PaymentButton2.tsx", "database/migrations/2026_12_22_101500_create_x.php",
+                     "feature/2026-fix-checkout-flow", "docs/specs/2026-12-22-tmux-kitty-sessions-design.md"):
+            self.assertEqual(attention._said(f"Delete {text}?"), f"Delete {text}?")
+
+    def test_a_question_keeps_its_typography(self):
+        self.escalate(self.ask("Use \u201cmain\u201d \u2014 or a branch? <b>"))
+        self.step()
+        self.assertTrue(self.body().endswith("Use \u201cmain\u201d \u2014 or a branch? <b>"))
 
     def test_session_text_is_cleaned_and_cut(self):
         self.escalate(self.ask("a\x1b[31m\nb\u202e " + "c" * 500))
@@ -449,7 +581,7 @@ class NotifyTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ORCH_NOTIFY_SEND": "notify-send"}), \
                 mock.patch.object(attention.subprocess, "run") as run:
             run.return_value.returncode = 0
-            attention.notify(title, body)
+            self.assertIs(attention.notify(title, body), True)
         (argv,), kw = run.call_args
         self.assertFalse(kw.get("shell"))
         self.assertLessEqual(kw["timeout"], 5)
@@ -472,10 +604,12 @@ class NotifyTest(unittest.TestCase):
 
     def test_failure_is_survived(self):
         import subprocess
-        for error in (FileNotFoundError("notify-send"), subprocess.TimeoutExpired("notify-send", 5)):
-            with mock.patch.object(attention.subprocess, "run", side_effect=error), \
+        failed = subprocess.CompletedProcess([], 1)
+        for result, expected in ((FileNotFoundError("notify-send"), None), (OSError("x"), False), (failed, False),
+                                 (subprocess.TimeoutExpired("notify-send", 5), False)):
+            with mock.patch.object(attention.subprocess, "run", side_effect=[result]), \
                     self.assertLogs("orchagent.attention", "WARNING"):
-                attention.notify("t", "b")
+                self.assertIs(attention.notify("t", "b"), expected)
 
 
 class KittyTest(unittest.TestCase):
@@ -639,6 +773,57 @@ class WatcherTest(Base):
                 events.watch(self.cfg)
         self.assertEqual(store.read(self.cfg.state_dir / "kitty.json", {})["socket"], SOCKET)
         self.assertTrue(sessions.is_master(self.cfg, "the-master"))
+
+
+class EscalateTest(Base):
+    def blocked_auto(self):
+        return self.item(status="blocked_auto")
+
+    def test_blocked_auto_reaches_the_user_once(self):
+        p = self.blocked_auto()
+        self.step()
+        self.assertEqual(self.sent, [])
+        self.assertIn("is notifying", self.escalate(p))
+        self.step()
+        self.step(2)
+        self.assertEqual((self.tabs, len(self.sent)), (["k1"], 1))
+        code, _, err = run_cli("decide", p, "allow", "--by", "user", "yes", sid=None)
+        self.assertEqual(code, 0, err)
+
+    def test_the_master_gets_no_second_line_for_it(self):
+        w = events.Watcher(self.cfg)
+        w.poll()
+        p = self.blocked_auto()
+        self.assertEqual([l.split()[:2] for l in w.poll()], [["BLOCKED_AUTO", p]])
+        self.escalate(p)
+        self.assertEqual(w.poll(), [])
+        self.assertEqual(events.Watcher(self.cfg, resume=True).poll(), [])
+
+    def test_a_settled_item_is_refused(self):
+        def refused(item, says):
+            before = queue.get(self.cfg, item)
+            code, out, err = run_cli("decide", item, "escalate", "x", sid=None)
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn(says, err)
+            self.assertEqual(queue.get(self.cfg, item), before)
+        p = self.item()
+        self.escalate(p)
+        queue.decide(self.cfg, p, "deny", "once", "user", "no")
+        refused(p, "already decided")
+        q = self.ask("Which DB?")
+        queue.answer(self.cfg, q, "sqlite", "master")
+        refused(q, "already answered")
+        p = self.item(command="two")
+        queue.mark_prompted(self.cfg, p)
+        refused(p, "already prompted")
+        self.step()
+        self.assertEqual((self.tabs, self.sent), ([], []))
+
+    def test_the_gate_leaves_a_settled_item_alone(self):
+        p = self.item()
+        queue.decide(self.cfg, p, "deny", "once", "user", "no")
+        before = queue.get(self.cfg, p)
+        self.assertEqual(queue.escalate(self.cfg, p, "floor: x"), before)
 
 
 class DecideTextTest(Base):

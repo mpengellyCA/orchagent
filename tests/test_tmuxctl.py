@@ -390,6 +390,58 @@ class TmuxTest(unittest.TestCase):
         wait_for(out.exists)
         self.assertEqual(out.read_bytes(), b"\x1b")
 
+    def test_focus(self):
+        """tmux 3.8 flags a client as focused when it attaches, before any focus event. A tab opened in the background
+        must not pass for one the user looks at."""
+        self.start(["cat"])
+        self.assertEqual(tmuxctl.presence("orch-t"), (False, False, 0))
+        fds = []
+
+        def client():
+            fd, slave = pty.openpty()
+            env = {**{k: v for k, v in os.environ.items() if not k.startswith("TMUX")}, "TERM": "xterm-256color"}
+            p = subprocess.Popen(tmuxctl.attach_command("orch-t"), stdin=slave, stdout=slave, stderr=slave, env=env,
+                                 start_new_session=True)
+            os.close(slave)
+            fds.append(fd)
+            self.addCleanup(os.close, fd)
+            self.addCleanup(p.wait, 10)
+
+            def drain():
+                try:
+                    while os.read(fd, 65536):
+                        pass
+                except OSError:
+                    pass
+            threading.Thread(target=drain, daemon=True).start()
+            self.addCleanup(tmuxctl.kill, "orch-t")
+            wait_for(lambda: len(tmuxctl.tmux("list-clients")[1].splitlines()) == len(fds))
+            # what Kitty answers to tmux's questions, whether the user looks or not
+            os.write(fd, b"\x1b[?997;1n\x1b[?62;52;c\x1b[>1;4000;51c\x1bP>|kitty(0.51.1)\x1b\\\x1b[?2026;2$y"
+                         b"\x1b]10;rgb:1111/1111/1111\x1b\\\x1b]11;rgb:1111/1111/1111\x1b\\")
+            return fd
+
+        def focused():
+            return tmuxctl.presence("orch-t").focused
+        a = client()
+        time.sleep(1.1)  # tmux counts in seconds
+        os.write(a, b"\x1b[?997;2n")  # the desktop's colours change
+        time.sleep(0.2)
+        self.assertIn("focused", tmuxctl.tmux("list-clients", "-F", "#{client_flags}")[1])
+        self.assertEqual(tmuxctl.presence("orch-t")[:2], (True, False))
+        os.write(a, b"\x1b[I")
+        wait_for(focused)
+        self.assertLess(abs(time.time() - tmuxctl.presence("orch-t").input_at), 3)
+        b = client()
+        self.assertTrue(focused())  # one of the two
+        os.write(a, b"\x1b[O")
+        wait_for(lambda: not focused())
+        time.sleep(1.1)
+        os.write(b, b"x")  # a key: this one is in use, though no focus event ever came
+        wait_for(focused)
+        os.write(b, b"\x1b[O")
+        wait_for(lambda: not focused())
+
     def test_attached(self):
         self.start(["sleep", "60"])
         self.assertFalse(tmuxctl.attached("orch-t"))

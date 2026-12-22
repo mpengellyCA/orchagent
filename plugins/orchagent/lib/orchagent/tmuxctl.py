@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent.parent
 LINE = "[orchAgent] You have a message."
@@ -126,6 +127,24 @@ def exists(name: str) -> bool:
 def attached(name: str) -> bool:
     code, out = tmux("list-clients", "-t", _session(name))
     return code == 0 and bool(out.strip())
+
+
+class Presence(NamedTuple):
+    attached: bool
+    focused: bool    # the user looks at it
+    input_at: float  # the latest input of any attached client: a key, the mouse, or the focus coming or going
+
+
+def presence(name: str) -> Presence:
+    """Who is at a session. tmux flags every client as focused from the moment it attaches (seen in 3.8), a tab opened
+    in the background too. The flag counts once the client has had input, which the focus coming in is as well; the
+    terminal's own answers to tmux aren't. Both times are in whole seconds."""
+    code, out = tmux("list-clients", "-t", _session(name), "-F",
+                     "#{client_created} #{client_activity} #{client_flags}")
+    clients = [line.split(" ", 2) for line in out.splitlines()] if code == 0 else []
+    return Presence(bool(clients), any("focused" in flags.split(",") and int(activity) > int(created)
+                                       for created, activity, flags in clients),
+                    max((int(activity) for _, activity, _ in clients), default=0))
 
 
 def pane_text(name: str) -> str:
