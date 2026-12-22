@@ -74,8 +74,8 @@ def notify_child(cfg, session_id, text):
     return {"delivery": "mailbox"}
 
 
-def apply_decision(cfg, item_id, behavior, scope, by, reason):
-    item = queue.decide(cfg, item_id, behavior, scope, by, reason)
+def apply_decision(cfg, item_id, behavior, scope, by, reason, shown=None):
+    item = queue.decide(cfg, item_id, behavior, scope, by, reason, shown)
     if behavior == "allow":
         text = f"[orchAgent] {item_id} approved ({scope}): retry it"
     else:
@@ -95,8 +95,8 @@ def decision_notice(item):
     return f"[orchAgent] {item['id']} denied: {d.get('reason')}"
 
 
-def apply_answer(cfg, item_id, text, by):
-    item = queue.answer(cfg, item_id, text, by)
+def apply_answer(cfg, item_id, text, by, shown=None):
+    item = queue.answer(cfg, item_id, text, by, shown)
     if item.get("sessionId"):
         notify_child(cfg, item["sessionId"], f"[orchAgent] Answer to {item_id}: {text}")
     return item
@@ -390,6 +390,51 @@ def cmd_launch(cfg, a):
     print(json.dumps({k: e.get(k) for k in ("key", "id", "tmux", "sessionId", "name", "project", "cwd")}, indent=1))
 
 
+def cmd_attach(cfg, a):
+    """The user: open a session in this terminal, with --request showing what it needs on top."""
+    from . import launcher, tmux_sessions, tmuxctl
+    e = _managed(cfg, a.key)
+    if e.get("kind") == "background":
+        if not e.get("id"):
+            raise ValueError(f"{e.get('name') or a.key} hasn't started yet")
+        argv = [launcher._claude(cfg), "attach", e["id"]]
+    elif e.get("kind") == "tmux":
+        if not tmux_sessions.reopen(cfg, e["key"], with_line=False):
+            raise ValueError(f"couldn't reopen {e.get('name')}: its conversation can't be found, or is open in "
+                             "another terminal")
+        popup = None
+        if a.request:
+            from . import request_screen
+            if request_screen.items_for(cfg, e):
+                popup = [str(PLUGIN_ROOT / "bin" / "orch"), "request"]
+        argv = tmuxctl.attach_command(e["tmux"], popup)
+    else:
+        raise ValueError(f"{e.get('name') or a.key} is a {e.get('kind')} session: orchAgent can't open it here, only "
+                         "where it was started")
+    env = {k: v for k, v in launcher.env().items() if k not in ("TMUX", "TMUX_PANE")}
+    try:
+        os.execvpe(argv[0], argv, env)
+    except OSError as ex:
+        raise ValueError(f"could not run {argv[0]}: {ex}") from None
+
+
+def cmd_request(cfg, a):
+    """The user, with F8 in a session: what it needs from them."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise CliError("orch request: it is answered with keys, so it needs a terminal")
+    from . import request_screen, tmuxctl
+    name = tmuxctl.current_session()
+    e = next((x for x in sessions.active_entries(cfg) if name and x.get("tmux") == name), None)
+    try:
+        with request_screen.terminal() as term:
+            if e:
+                return request_screen.run(cfg, e, term)
+            request_screen.notice(term, "This isn't a session that orchAgent manages: press F8 inside one.")
+    except EOFError:  # the terminal was closed
+        pass
+    return 1
+
+
 def _exec(cfg, a):
     """Become the Claude process of a tmux session: run the command line tmux_sessions._start left for it. The
     tmux server's environment may come from a Claude session or terminal that this one has nothing to do with."""
@@ -548,6 +593,10 @@ def parser():
     s.add_argument("--model")
     s.add_argument("--rc", action="store_true", default=None, help="turn on Remote Control (default: the "
                    "config's remote_control)")
+    s = sub.add_parser("attach", help="you: open a managed session in this terminal")
+    s.add_argument("key", help="registry key, project or session name")
+    s.add_argument("--request", action="store_true", help="with what it needs from you on top")
+    sub.add_parser("request", help="you: answer what this session needs (F8 inside it)")
     sub.add_parser("snapshot", help="master: compact JSON state of every managed session")
     s = sub.add_parser("service", help="install, remove or check the dashboard's systemd user units")
     s.add_argument("action", choices=("install", "uninstall", "status"))
@@ -567,7 +616,7 @@ COMMANDS = {"status": cmd_report, "waiting": cmd_report, "blocked": cmd_report, 
             "report": cmd_report, "ask": cmd_ask, "join": cmd_join, "leave": cmd_leave, "whoami": cmd_whoami,
             "decide": cmd_decide, "answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending, "watch": cmd_watch, "watchd": cmd_watchd,
             "relay": cmd_relay, "launch": cmd_launch, "send": cmd_send, "expect": cmd_expect, "retire": cmd_retire, "service": cmd_service,
-            "snapshot": cmd_snapshot, "_exec": _exec}
+            "attach": cmd_attach, "request": cmd_request, "snapshot": cmd_snapshot, "_exec": _exec}
 
 
 def main(argv=None):

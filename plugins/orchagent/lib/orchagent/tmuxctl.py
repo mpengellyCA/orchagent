@@ -102,6 +102,23 @@ def new_session(name: str, cwd: str, argv: list[str], env: dict[str, str], orch_
         raise RuntimeError(f"tmux could not start session {name}: {out.strip()}")
 
 
+def attach_command(name: str, popup: list[str] | None = None) -> list[str]:
+    """The command line that attaches this terminal to a session, with `popup` running on top as F8 would."""
+    argv = _command(["attach-session", "-t", _session(name)])
+    if popup:
+        argv += [";", "display-popup", "-t", _pane(name), "-E", "-w", "90%", "-h", "70%", shlex.join(popup)]
+    return argv
+
+
+def current_session() -> str | None:
+    """The session this process runs in, a popup over it included; None outside orchAgent's server. Its id is in
+    $TMUX: without a target, tmux would name whichever session was used last."""
+    _, pid, number = ([None] * 3 + os.environ.get("TMUX", "").rsplit(",", 2))[-3:]
+    code, out = tmux("display-message", "-p", "-t", f"${number}:", "#{pid} #{session_name}")
+    server, _, name = out.strip().partition(" ")
+    return name if code == 0 and server == pid else None
+
+
 def exists(name: str) -> bool:
     return tmux("has-session", "-t", _session(name))[0] == 0
 

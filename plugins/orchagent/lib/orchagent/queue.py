@@ -120,7 +120,22 @@ def update_open(cfg, item_id, fields) -> bool:
     return bool(done)
 
 
-def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
+class Changed(ValueError):
+    """The item is no longer the open one that was shown to the user."""
+
+
+def _check_shown(item, shown):
+    """An answer given on the request screen covers only what was on it. `status` is checked by itself; the other
+    fields are a holding gate's own notes."""
+    if item.get("status") not in OPEN:
+        raise Changed(f"{item['id']} is no longer open ({item.get('status')})")
+    own = ("status", "gatePid", "gateEarly", "judged")
+    if any(item.get(k) != shown.get(k) for k in (item.keys() | shown.keys()) - set(own)):
+        raise Changed(f"{item['id']} changed since it was shown")
+
+
+def decide(cfg, item_id, behavior, scope, by, reason, shown=None) -> dict:
+    """`shown`: the item as the user saw it. Changed is raised unless it is still open and the same."""
     if behavior not in ("allow", "deny"):
         raise ValueError("behavior must be allow or deny")
     if scope not in ("once", "session"):
@@ -129,6 +144,8 @@ def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
         raise ValueError("only the user can grant session scope; the master and the judge grant once")
 
     def apply(item):
+        if shown is not None:
+            _check_shown(item, shown)
         if item.get("type") != "permission":
             raise ValueError(f"{item_id} is a question, not a permission request: answer it with `orch answer`")
         if item.get("status") in CLOSED_LOCALLY:
@@ -179,8 +196,11 @@ def escalate(cfg, item_id, why) -> dict:
     return item
 
 
-def answer(cfg, item_id, text, by) -> dict:
+def answer(cfg, item_id, text, by, shown=None) -> dict:
+    """`shown`: as for decide."""
     def apply(item):
+        if shown is not None:
+            _check_shown(item, shown)
         if item.get("type") != "question":
             raise ValueError(f"{item_id} is a permission request, not a question: decide it with `orch decide`")
         if item.get("status") in CLOSED_LOCALLY:
