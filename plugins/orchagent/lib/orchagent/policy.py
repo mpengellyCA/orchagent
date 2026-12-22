@@ -304,7 +304,7 @@ def _assignment_end(seg, i=0):
 
 
 # variables that decide what a later command runs or loads: setting one is never routine
-_EXEC_VARS = re.compile(r"(PATH|HOME|IFS|ENV|BASH_ENV|BASH_FUNC_\w*|CDPATH|PS4|SHELLOPTS|BASHOPTS|PROMPT_COMMAND|"
+_EXEC_VARS = re.compile(r"(PATH|TMUX|TMUX_TMPDIR|HOME|IFS|ENV|BASH_ENV|BASH_FUNC_\w*|CDPATH|PS4|SHELLOPTS|BASHOPTS|PROMPT_COMMAND|"
                         r"LD_\w*|DYLD_\w*|GIT_\w*|PAGER|MANPAGER|LESS\w*|EDITOR|VISUAL|BROWSER|PYTHON\w*|"
                         r"NODE_\w*|NPM_CONFIG_\w*|PERL\w*|RUBY\w*|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|XDG_\w*|"
                         r"ZDOTDIR|\w*ASKPASS|PHPRC|PHP_INI_SCAN_DIR|SSH_\w*|DOCKER_\w*|TMPDIR|SHELL|BASH_\w*|"

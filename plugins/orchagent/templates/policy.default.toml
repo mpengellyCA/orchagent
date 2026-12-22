@@ -128,9 +128,39 @@ pattern = '''^orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pe
 name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
-# whatever can type into orchAgent's tmux server (-L orchagent; -S: any socket) or drive Kitty could answer the
-# session's own request. Also these and orch after a kept assignment (`HOME=x tmux`, `ORCH_…=x orch attach`)
-pattern = '''^(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)*(?:tmux\s+(?:(?:-[2CDlNuUv]+|-[2CDlNuUv]*[cfT]\s*(?:"[^"]*"|'[^']*'|[^\s"']+)|-[2CDlNuUv]*L\s*(?!orchagent(?![\w.-]))[^\s"']+)\s+)*-[2CDlNuUv]*(?:S|L\s*["']?orchagent(?![\w.-]))|(?:kitty|kitten)\s+(?:\+\s*(?:kitten\s+)?)?@|orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b)[\w-])'''
+# A session that can type into orchAgent's tmux server or drive Kitty could answer its own request. The
+# patterns below also allow for a kept assignment and a path (`HOME=x /usr/bin/tmux`).
+# tmux: -S (any socket), or any -L that isn't plainly some other name (a variable or glob could be ours)
+pattern = '''^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?tmux\s+(?:(?:-[2CDhlNuUvV]+|-[2CDhlNuUvV]*[cfT]\s*(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])+|-[2CDhlNuUvV]*L\s*(?!["']?orchagent["']?(?:[\s<>)]|$))(?:[A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+')(?=[\s<>)]|$))\s+)*-[2CDhlNuUvV]*(?:S|L(?!\s*(?!["']?orchagent["']?(?:[\s<>)]|$))(?:[A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+')(?=[\s<>)]|$)))'''
+
+[[rule]]
+name = "floor:orch-control"
+category = "floor"
+tool = "Bash"
+# TMUX and TMUX_TMPDIR pick the server without -L: set for a tmux command, or exported
+pattern = '''^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*TMUX(?:_TMPDIR)?\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?tmux(?![\w.-])|^(?:export|(?:declare|typeset)\s+-\w*x\w*)\s+(?:(?:"[^"]*"|'[^']*'|[^\s"'])+\s+)*TMUX(?:_TMPDIR)?(?:\+?=|\s|$)'''
+
+[[rule]]
+name = "floor:orch-control"
+category = "floor"
+tool = "Bash"
+# Kitty's remote control, and broadcast, which types into other windows
+pattern = '''^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:(?:kitty|kitten)\s+(?:\+\s*(?:kitten\s+)?)?@|(?:kitten|kitty\s+\+\s*(?:kitten)?)\s*broadcast(?![\w.-]))'''
+
+[[rule]]
+name = "floor:orch-control"
+category = "floor"
+tool = "Bash"
+# orch after an assignment or with a path, also run by python (`ORCH_CONFIG=x bin/orch attach`)
+pattern = '''^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b)[\w-]|python[\d.]*\s+(?:-\S+\s+)*(?:\S*(?:bin/orch|orchagent/cli\.py)\b|-m\s+orchagent\b))'''
+
+[[rule]]
+name = "floor:orch-control"
+category = "floor"
+tool = "Bash"
+# launchers and interpreters that would run these themselves. The socket name must stand alone (or follow -L
+# or tmux-NNNN/): a repo path holding the word isn't the socket
+pattern = '''^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua|setsid|systemd-run|script|strace|parallel|fish)\b|find\b(?=.*\s-(?:exec|execdir|ok|okdir)\s)).*(?:\btmux\b.*(?:(?<![\w./-])|(?<=-L)|(?<=tmux-\d{4}/))orchagent(?![\w./-])|\bkitt(?:y|en)\b[\s"',]+@)'''
 
 [[rule]]
 name = "floor:orch-control"

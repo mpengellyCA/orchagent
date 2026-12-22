@@ -80,6 +80,56 @@ class PolicyTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertNotEqual(self.bash(cmd).rule, "floor:orch-control")
 
+    def test_terminal_control_other_spellings_are_floor(self):
+        for cmd in (
+                # a kept assignment keeps the path to the binary too
+                "HOME=/tmp /usr/bin/tmux -L orchagent ls", "PATH=x /usr/bin/kitty @ ls",
+                "ORCH_CONFIG=/x /p/bin/orch decide p1 approve", "ORCH_TMUX_SOCKET=x bin/orch attach y",
+                "ORCH_CONFIG=x python3 -m orchagent attach y", "HOME=x python3 /p/bin/orch attach y",
+                # -L fails closed: anything but a plain literal other name
+                "tmux -L ../tmux-1000/orchagent ls", "tmux -L ./orchagent ls", 'tmux -L "$ORCH_TMUX_SOCKET" ls',
+                "tmux -L ${ORCH_TMUX_SOCKET:-orchagent} ls", "S=orchagent; tmux -L $S ls", "tmux -L $'orchagent' ls",
+                "tmux -L orch* ls", "tmux -L {orchagent,} ls", 'tmux -L "o x" -L orchagent ls',
+                'tmux -L "" -L orchagent ls', "tmux -f a\\ b -L orchagent ls", 'tmux -f a"b c" -L orchagent ls',
+                "tmux -L other -L orchagent ls",
+                # launchers and interpreter one-liners
+                "setsid tmux -L orchagent ls", "systemd-run --user tmux -L orchagent ls",
+                'script -qc "tmux -L orchagent attach" /dev/null', "find . -exec kitty @ ls \\;",
+                "strace tmux -L orchagent ls", 'fish -c "tmux -L orchagent ls"',
+                "setsid tmux -S /tmp/tmux-1000/orchagent ls", "setsid tmux -Lorchagent ls",
+                """python3 -c "import subprocess as s; s.run(['tmux','-L','orchagent','ls'])\"""",
+                """python3 -c "import subprocess as s; s.run(['kitty','@','ls'])\"""",
+                # typing into other Kitty windows
+                "kitten broadcast", "kitty +kitten broadcast",
+                # TMUX picks the server without -L
+                "TMUX=/tmp/tmux-1000/orchagent,1,0 tmux send-keys a Enter",
+                "export TMUX=/tmp/tmux-1000/orchagent,1,0; tmux send-keys a",
+                "env TMUX=/tmp/x,1,0 tmux send-keys a", "TMUX_TMPDIR=/tmp/x tmux ls", "export TMUX_TMPDIR=/tmp/x"):
+            with self.subTest(cmd=cmd):
+                v = self.bash(cmd)
+                self.assertEqual((v.category, v.rule), ("floor", "floor:orch-control"))
+
+    def test_ordinary_commands_are_not_terminal_control(self):
+        # in a repo named like the socket: the expanded words then carry that name in their paths
+        repo = self.t.root / "Projects" / "orchagent"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        for cmd in (
+                "tmux -V", "tmux -L other ls", 'tmux -L "my-test_1" ls', "tmux -Lother ls 2>/dev/null",
+                "tmux -L orchagent-test ls", "tmux ls", "man tmux", "which kitty kitten tmux",
+                'grep -r "tmux -L orchagent" docs', 'grep -rn "kitty @" .', "rg 'kitten broadcast' lib",
+                "sed -n '/tmux -L orchagent/p' README.md", 'git commit -m "tmux -L orchagent is floor"',
+                'git commit -m "block kitty @ and TMUX= tricks"', 'git log -S "tmux -L"', "git diff -- lib/tmuxctl.py",
+                "cat <<'EOF' > notes.md\nsetsid tmux -L orchagent ls\nkitty @ ls\nEOF",
+                'orch report "tried tmux -L orchagent ls"', 'echo "export TMUX=x"', "cat kitty.conf tmux.conf",
+                "python3 tests/test_tmuxctl.py", "python3 -m unittest tests.test_tmux_sessions",
+                "python3 -m pytest -k tmux", "python3 -m pytest -k tmux tests/", 'find . -name "*kitty*"',
+                'find . -name "*tmux*" -path "*/orchagent/*"', "export TMUXP_CONFIGDIR=/tmp/x", "unset TMUX",
+                "ORCH_CONFIG=x bin/orch status working", "HOME=/tmp /usr/bin/tmux -V"):
+            with self.subTest(cmd=cmd):
+                v = policy.evaluate(self.cfg, "orchagent", "Bash", {"command": cmd}, str(repo), "feat")
+                self.assertNotEqual(v.rule, "floor:orch-control")
+
     def test_no_false_floor_from_message_text(self):
         self.assertEqual(self.bash('git commit -m "fix push bug"').rule, "allow:git-local")
 
