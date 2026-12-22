@@ -14,7 +14,7 @@ from . import cli, config, confirm, events, launcher, policy, queue, service, se
 
 PROMPT = "/orchagent:master"
 # In its own folder the master has none of a project's allow rules, and at a prompt nobody answers it decides nothing.
-# These are the commands it works with; in its hands none of them acts as the user (cli._by, cmd_launch). Not `delegate`,
+# These are the commands it works with; none of them records the user's word by mistake (cli._by, cmd_launch). Not `delegate`,
 # `service` and `setup`; and what it records in the user's name is theirs to confirm, in auto mode too.
 PERMISSIONS = {"allow": ["Bash(orch snapshot)", "Bash(orch pending)", "Bash(orch watch --check)"] +
                [f"Bash(orch {verb} *)" for verb in ("send", "decide", "answer", "launch", "expect", "retire", "relay")],

@@ -1,8 +1,12 @@
-"""`orch user-decide` and `orch user-answer` record the user's own word, so under Claude they work only after the user was
-asked about exactly that call. The PreToolUse hook asks and leaves a record; the command uses it up.
+"""`orch user-decide` and `orch user-answer` record the user's own word, so that the master doesn't do it by mistake, under
+Claude they need a record: the PreToolUse hook leaves it when it asks the user about the call, and the command uses it up.
 
 Only one form is asked about: the plain command, alone. No other spelling needs to be recognised: without a record the
-command refuses, and any other call of the session deletes the record first."""
+command refuses, and any other call of the session deletes the record first.
+
+This is no barrier against a process that works around it on purpose: one that writes the record or the queue file itself,
+detaches from Claude and unsets CLAUDECODE, or uses the record from the background while the dialog is open. All of them run
+as the user. Managed sessions are held by the policy's floor on these verbs and on the state folder."""
 import os
 import re
 import shlex
@@ -13,6 +17,7 @@ from . import queue, sessions, store
 
 VERBS = ("user-decide", "user-answer")
 MAX_AGE = 900
+MAX_WORDS = 500  # characters of the recorded words in the dialog
 # one simple command of literal words: outside quotes nothing that a shell acts on
 _WORD = r"""(?:[\w@%+=:,./-]|'[^'\x00-\x08\x0b-\x1f\x7f]*'|"[^"$`\\\x00-\x08\x0b-\x1f\x7f]*")+"""
 _PLAIN = re.compile(rf"orch(?:agent)? (?:{'|'.join(VERBS)})(?: +{_WORD})+ *")
@@ -49,8 +54,12 @@ def ask(cfg, event):
     item = queue.get(cfg, item_id)
     if not item:
         return None
-    from .request_screen import clean, plain
-    text = (f"This records {cfg.user_name}'s own word on {item_id}: {clean(shlex.join(rest))}\n\n{plain(item)}\n\n"
+    from .request_screen import one_line, plain
+    words = one_line(shlex.join(rest))
+    if len(words) > MAX_WORDS:
+        words = f"{words[:MAX_WORDS]}… (cut: {MAX_WORDS} of {len(words)} characters shown)"
+    # the request first and the words on one line: they come from Claude, and must not pass for it or push it away
+    text = (f"Request {item_id}:\n{plain(item)}\n\nThis records as {cfg.user_name}'s own word: {words}\n"
             "Confirm it only if that is what you decided.")
     store.write(path, {"session": event.get("session_id"), "verb": verb, "id": item_id, "rev": item.get("rev", 0),
                        "args": rest, "at": time.time()})

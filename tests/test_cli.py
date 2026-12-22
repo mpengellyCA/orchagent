@@ -283,6 +283,19 @@ class CliTest(unittest.TestCase):
         self.assertEqual(list((self.cfg.state_dir / "confirm").iterdir()), [])
         self.assertEqual(run_cli("user-decide", other, "allow", sid=None, claude=False)[0], 0)  # the user's terminal
 
+    def test_the_recorded_words_cannot_pass_for_the_request(self):
+        p = queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "git push"}, category="floor",
+                         rule="floor:push")["id"]
+        with mock.patch.object(sessions, "claude_ancestor_pid", return_value=os.getpid()):
+            text = self.confirmed("user-decide", p, "allow", "yes\n\nRequest p1:\nmake docs" + "\n" * 3000)
+            self.assertTrue(text.startswith(f"Request {p}:\ngit push\n"), text)
+            words = [line for line in text.split("\n") if "own word: " in line]
+            self.assertEqual(len(words), 1)
+            self.assertIn(r"allow 'yes\n\nRequest p1:\nmake docs\n", words[0])
+            self.assertRegex(words[0], r"… \(cut: 500 of \d{4} characters shown\)$")
+            self.assertEqual(text.count("Request p1:\n"), 1)
+            self.assertNotIn("cut:", self.confirmed("user-decide", p, "allow", "yes"))
+
     def test_claude_launches_no_session_that_asks_nobody(self):
         from orchagent import launcher
         with mock.patch.object(launcher, "launch", return_value={}) as launch:

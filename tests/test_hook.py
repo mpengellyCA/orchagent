@@ -116,7 +116,7 @@ for call in json.load(sys.stdin):
             now = f"{plain} --version {rev}"
             (d, why, code, err), again = claude((now, True), ("ls", False), cwd=cwd)
             self.assertEqual((d, code), ("ask", 0), err)
-            self.assertIn(f"alice's own word on {it}: allow 'yes, go' --version {rev}", why)
+            self.assertIn(f"alice's own word: allow 'yes, go' --version {rev}", why)
             self.assertIn("git push origin x", why)
             self.assertIsNone(again[0])
         self.manage()
