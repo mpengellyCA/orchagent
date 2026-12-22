@@ -368,7 +368,7 @@ if __name__ == "__main__":
     try:
         cfg = config.load()
     except config.NotConfigured as e:
-        sys.exit(f"orchAgent isn't set up on this machine: run `orch setup` ({e})")
+        sys.exit(f"orchAgent isn't set up on this machine: run `orchagent setup` ({e})")
     httpd = make_server(cfg)
     print(f"orchAgent Mission Control on http://127.0.0.1:{PORT}", flush=True)
     httpd.serve_forever()

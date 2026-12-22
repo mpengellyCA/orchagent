@@ -52,6 +52,10 @@ def _one(text, n=SUMMARY):
     return shortened(text or "", n)
 
 
+CUT = " (cut; full text: orch pending)"
+WHOLE = 10 ** 9  # no limit
+
+
 def _said(text, n=SUMMARY):
     """The same for a text it wrote to be read: a line break is only a space, and more letters stay readable."""
     from .request_screen import shortened
@@ -118,9 +122,9 @@ class Watcher:
                 if it.get("type") == "permission":
                     inp = it.get("input") or {}
                     what = inp.get("command") or inp.get("file_path") or json.dumps(inp, ensure_ascii=False)
+                    whole = _one(what, WHOLE)
                     what, rv = _one(what, 120), _one(it.get("reviewSummary"), 200)
-                    cut = " (cut; full text: orch pending)" if what.endswith("…") or rv.endswith("…") or "..." in rv \
-                        else ""
+                    cut = CUT if what != whole or rv.endswith("…") or "..." in rv else ""
                     if it.get("category") == "auto":  # for the master to know, not to decide
                         why = _said((it.get("escalation") or {}).get("why"), 200)
                         out.append(f"BLOCKED_AUTO {iid} {_name(proj)} {_name(it.get('tool'))}: {what} "
@@ -129,7 +133,9 @@ class Watcher:
                     out.append(f"APPROVAL {iid} {_name(proj)} {_name(it.get('tool'))}: {what} "
                                f"({_name(it.get('rule'))}){cut}" + (f" review: {rv}" if rv else ""))
                 else:
-                    rec = f" [recommend {_said(it['recommend'], 4000)}]" if it.get("recommend") else ""
+                    rec = _said(it.get("recommend"), 300)
+                    cut = CUT if rec != _said(it.get("recommend"), WHOLE) else ""
+                    rec = f" [recommend {rec}]{cut}" if rec else ""
                     urg = " URGENT" if it.get("urgent") else ""
                     out.append(f"ASK {iid} {_name(proj)}:{urg} {_said(it.get('question'), 140)}{rec}")
             elif st == "blocked_auto":  # from before 0.3.0

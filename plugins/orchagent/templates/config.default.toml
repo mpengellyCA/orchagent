@@ -1,4 +1,4 @@
-# orchAgent configuration. `orch setup` writes ~/.config/orchagent/config.toml from this.
+# orchAgent configuration. `orchagent setup` writes ~/.config/orchagent/config.toml from this.
 user_name       = "alice"                    # how sessions refer to you
 workspace_roots = ["~/Projects"]             # sessions under these report live state
 state_dir       = "~/.local/share/orchagent"

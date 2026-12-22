@@ -656,7 +656,7 @@ function renderManaged() {
         ${e.link ? `<a class="rc" href="${esc(e.link)}">Open in app ↗</a>` : ""}
         ${e.status !== "stopped" ? `<button class="ghost small" data-mact="message" data-key="${esc(e.key)}">✉ Message</button>
         <button class="ghost small" data-mact="pause_report" data-key="${esc(e.key)}">⏸ Pause &amp; report</button>` : ""}
-        ${e.kind === "tmux" ? `<code>orch attach ${esc(e.key)}</code>` : ""}
+        ${e.kind === "tmux" ? `<code>orchagent attach ${esc(e.key)}</code>` : ""}
         ${ownsProcess(e) && e.status !== "stopped" ? `<button class="ghost small danger" data-mact="stop" data-key="${esc(e.key)}">■ Stop</button>` : ""}
         ${e.status === "stopped" || st === "idle" ? `<button class="ghost small" data-mact="forget" data-key="${esc(e.key)}">Remove</button>` : ""}
       </div></div>`;

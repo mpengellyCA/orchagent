@@ -303,6 +303,22 @@ class OneEventOneLineTest(unittest.TestCase):
         self.assertTrue(line.startswith("CHECKIN"), line)
         self.assertEqual(line.count("x\\u2028APPROVAL"), 3)
 
+    def test_a_long_recommendation_is_cut_and_says_so(self):
+        self.start()
+        run_cli("ask", "ok?", "--recommend", "use sqlite " * 100)
+        line, = self.lines()
+        self.assertLess(len(line), 500)
+        self.assertTrue(line.endswith(f"\u2026] {CUT}"), line)
+        self.assertIn("recommended: " + ("use sqlite " * 100).strip(), run_cli("pending")[1])
+
+    def test_a_text_that_ends_in_dots_is_not_cut(self):
+        self.start()
+        run_cli("ask", "ok?", "--recommend", "wait\u2026")
+        queue.create(self.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "echo wait\u2026"}, rule="r")
+        for line in [*self.lines(), run_cli("pending")[1]]:
+            self.assertIn("wait", line)
+            self.assertNotIn("cut;", line)
+
     def test_prose_stays_readable_and_commands_strict(self):
         self.start()
         text = "caf\u00e9 \u2014 \u201cja\u201d \u4e2d"

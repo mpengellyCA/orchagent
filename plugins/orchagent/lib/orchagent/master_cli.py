@@ -64,7 +64,7 @@ def _in_claude() -> bool:
 def _passthrough(argv):
     if argv[0] != "setup" and _config() is None:
         return 2
-    return cli.main(argv)
+    return cli.main(argv, prog="orchagent")
 
 
 def _usage(arg):

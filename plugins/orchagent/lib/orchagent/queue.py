@@ -464,13 +464,4 @@ def claim(cfg, item_id, by=None, call=None) -> bool:
     return bool(won)
 
 
-def consume(cfg, item_id):
-    def apply(item):
-        if (item.get("decision") or {}).get("scope") == "once":
-            item["consumed"] = True
-            item["consumedAt"] = store.now()
-
-    return _update(cfg, item_id, apply)
-
-
 list = list_items  # noqa: A001  (the planned public name)

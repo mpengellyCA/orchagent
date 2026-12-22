@@ -20,7 +20,7 @@ PERMS = ("auto", "acceptEdits", "plan", "default", "manual", "dontAsk")
 DEFAULT_PERMISSION = config.Config.session_permission
 NOT_TRUSTED = ("Nothing was started: Claude Code doesn't trust {folder} yet, and a session orchAgent starts can't answer "
                "its trust question.{git} In a terminal, run `cd {quoted} && claude` once and accept it. Or let orchAgent trust "
-               "folders under a parent you choose: `orch setup --trust-root <folder>` (e.g. ~/Dev). Then retry.")
+               "folders under a parent you choose: `orchagent setup --trust-root <folder>` (e.g. ~/Dev). Then retry.")
 _agents_cache = {"t": 0, "v": []}
 
 PREAMBLE = """[orchAgent] {user} launched this session from orchAgent Mission Control. You are a MANAGED session.

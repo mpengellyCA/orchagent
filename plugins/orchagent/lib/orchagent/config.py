@@ -240,7 +240,7 @@ def write_default(path, **overrides) -> Path:
     if isinstance(vals["trust_roots"], (str, Path)):
         vals["trust_roots"] = [vals["trust_roots"]]
     vals["trust_roots"] = [str(r) for r in vals["trust_roots"]]
-    lines = ["# orchAgent configuration (written by `orch setup`)."]
+    lines = ["# orchAgent configuration (written by `orchagent setup`)."]
     lines += [f"{k} = {_toml_value(vals[k])}" for k in TOP]
     lines.append("\n[gate]")
     lines += [f"{k} = {_toml_value(vals[k])}" for k in GATE if k in vals]

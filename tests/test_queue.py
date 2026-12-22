@@ -78,13 +78,13 @@ class QueueTest(unittest.TestCase):
         hit = queue.find_decision(self.cfg, "s1", fp)
         self.assertEqual(hit["id"], p["id"])
         self.assertIsNone(queue.find_decision(self.cfg, "s2", fp))
-        queue.consume(self.cfg, p["id"])
+        queue.claim(self.cfg, p["id"])
         self.assertIsNone(queue.find_decision(self.cfg, "s1", fp))
 
     def test_session_grant_not_consumed(self):
         p = self.perm()
         queue.decide(self.cfg, p["id"], "allow", "session", "user", "ok")
-        queue.consume(self.cfg, p["id"])
+        queue.claim(self.cfg, p["id"])
         self.assertIsNotNone(queue.find_decision(self.cfg, "s1", p["fingerprint"]))
 
     def test_answered_in_session_marks_pending_questions_only(self):

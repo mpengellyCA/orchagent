@@ -971,7 +971,7 @@ class LifeCycleTest(SessionBase):
                     with sessions.registry(self.cfg) as reg:
                         reg[0].update(sessionId="s-new", previousIds=[SID])
                 start = self.clock.now
-                with self.assertRaisesRegex(RuntimeError, rf"elsewhere \(pid {p.pid}\).*orch retire {KEY}"):
+                with self.assertRaisesRegex(RuntimeError, rf"elsewhere \(pid {p.pid}\).*orchagent retire {KEY}"):
                     launcher.stop(self.cfg, KEY)
                 self.assertEqual(self.clock.now, start)  # nothing to wait for
                 self.assertEqual(self.entry()["status"], "active")

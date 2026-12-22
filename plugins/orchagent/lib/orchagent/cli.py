@@ -230,12 +230,14 @@ def cmd_pending(cfg, a):
     from .request_screen import one_line, shortened
     for it in items:
         what = shortened(_what(it), 4000, prose=it.get("type") == "question")
-        if what.endswith("…"):
+        if what != shortened(_what(it), 10 ** 9, prose=it.get("type") == "question"):
             what += f" (cut; full text: {cfg.state_dir / 'queue' / it['id']}.json)"
         print(f"{it['id']:<6} {it['status']:<9} {_age(it.get('createdAt')):>4}  {one_line(it.get('project') or '-')}  "
               f"[{one_line(it.get('rule') or it.get('type'))}]  {what}")
         if it.get("category") == "auto" or it.get("rev"):
             print(f"         {'version %s: ' % it['rev'] if it.get('rev') else ''}{shortened((it.get('escalation') or {}).get('why') or '', 400, prose=True)}")
+        if it.get("recommend"):
+            print(f"         recommended: {shortened(it['recommend'], 4000, prose=True)}")
         for r in it.get("review") or []:  # what the changed-code scan flagged, for the master to read
             where = f"{r.get('file')}:{r['line']}" if r.get("line") else r.get("file")
             text = (r.get("text") or "") + ("…" if r.get("length") else "")  # `length`: only its beginning was kept
@@ -554,8 +556,8 @@ def cmd_setup(a):
 
 # ---------------------------------------------------------------- parser
 
-def parser():
-    p = argparse.ArgumentParser(prog="orch", description="orchAgent: Mission Control for Claude Code sessions.")
+def parser(prog="orch"):
+    p = argparse.ArgumentParser(prog=prog, description="orchAgent: Mission Control for Claude Code sessions.")
     sub = p.add_subparsers(dest="cmd")
     for verb, help in (("status", "what you're doing now"), ("waiting", "something is pending, work continues"),
                        ("blocked", "fully stopped"), ("done", "a milestone is finished, with numbers"),
@@ -649,8 +651,9 @@ COMMANDS = {"status": cmd_report, "waiting": cmd_report, "blocked": cmd_report, 
             "attach": cmd_attach, "request": cmd_request, "snapshot": cmd_snapshot, "_exec": _exec}
 
 
-def main(argv=None):
-    p = parser()
+def main(argv=None, prog="orch"):
+    """`prog`: how it was called, by a session as `orch` or by the user as `orchagent`."""
+    p = parser(prog)
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["_exec"] and len(argv) == 2:  # internal, so not in the parser's help
         a = argparse.Namespace(cmd="_exec", key=argv[1])
@@ -670,11 +673,11 @@ def main(argv=None):
             return 2
         if a.cmd not in ("_exec", "attach", "request"):  # those have a screen of their own
             for warning in cfg.warnings:
-                print(f"orch: {warning}", file=sys.stderr)
+                print(f"{prog}: {warning}", file=sys.stderr)
         return COMMANDS[a.cmd](cfg, a) or 0
     except CliError as e:
         print(str(e), file=sys.stderr)
         return 2
     except (ValueError, KeyError) as e:
-        print(f"orch {a.cmd}: {e.args[0] if e.args else e}", file=sys.stderr)
+        print(f"{prog} {a.cmd}: {e.args[0] if e.args else e}", file=sys.stderr)
         return 1

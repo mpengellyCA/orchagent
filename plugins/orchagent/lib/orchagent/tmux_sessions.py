@@ -419,7 +419,7 @@ def stop(cfg, key) -> None:
                 if not pid:
                     break
                 raise RuntimeError(f"{e['name']}: its conversation is still running elsewhere (pid {pid}), so it stays "
-                                   f'managed. Close it there, or let it go with: orch retire {key} "<why>"')
+                                   f'managed. Close it there, or let it go with: orchagent retire {key} "<why>"')
             if time.monotonic() >= end:
                 raise RuntimeError(f"couldn't stop {e['name']}: it is still running, and still managed")
             time.sleep(0.2)

@@ -760,6 +760,6 @@ def summary(rv):
     unlisted = set(files) - {r["file"] for r in rv["report"]}
     if unlisted:
         text += f"; {len(unlisted)} flagged file(s) are not listed"
-    named = ", ".join(map(_tail, files[:12])) + (f" and {len(files) - 12} more file(s): see orch pending"
+    named = ", ".join(map(_tail, files[:12])) + (f" and {len(files) - 12} more file(s): see `orchagent pending`"
                                                  if len(files) > 12 else "")
     return f"{rv['flagged']} flagged line(s) in {len(files)} file(s): {text} ({named})"

@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests.helpers import TempConfig
-from orchagent import config, events, sessions, store
+from orchagent import config, events, launcher, sessions, store
 
 PLUGIN = Path(__file__).resolve().parent.parent / "plugins" / "orchagent"
 ORCHAGENT = PLUGIN / "bin" / "orchagent"
@@ -163,7 +163,7 @@ class StartTest(Base):
                         "snapshot"):
                 r = self.run_cmd(cmd, "--help", under=under, env=env)
                 self.assertEqual(r.returncode, 0, (cmd, r.stderr))
-                self.assertIn(f"usage: orch {cmd}", r.stdout)
+                self.assertIn(f"usage: orchagent {cmd}", r.stdout)
 
     def test_not_set_up(self):
         for args in ((), ("--continue",), ("pending",)):
@@ -496,6 +496,19 @@ class ClaudeProcessTest(unittest.TestCase):
                                 str(PLUGIN / "lib")], capture_output=True, text=True, timeout=30)
             own, found = p.stdout.split()
             self.assertEqual(found, own, p.stderr)
+
+
+class WordingTest(Base):
+    def test_the_users_command_is_called_orchagent(self):
+        """`orch` isn't on the user's PATH."""
+        r = self.run_cmd("attach", "--help")
+        self.assertIn("usage: orchagent attach", r.stdout)
+        r = self.run_cmd("retire", "nobody")
+        self.assertTrue(r.stderr.startswith("orchagent retire: "), r.stderr)
+        self.assertIn("`orchagent setup`", self.t.path.read_text())
+        for f in ("server/web/app.js", "server/web/index.html", "server/server.py", "templates/config.default.toml"):
+            self.assertNotRegex((PLUGIN / f).read_text(), r"orch (attach|setup|pending|retire|service)\b", f)
+        self.assertIn("`orchagent setup --trust-root", launcher.NOT_TRUSTED)
 
 
 class HealTest(Base):
