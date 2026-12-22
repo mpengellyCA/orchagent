@@ -226,6 +226,95 @@ class PolicyTest(unittest.TestCase):
     def test_long_chain_of_assignments_still_floors(self):
         self.assertEqual(self.bash("HOME=x env " * 800 + "git push").rule, "floor:push")
 
+    def assert_floor_control(self, *cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                v = self.bash(cmd)
+                self.assertEqual((v.category, v.rule), ("floor", "floor:orch-control"))
+
+    def test_heredoc_program_behind_assignment_and_wrappers(self):
+        body = "import subprocess as s\ns.run(['tmux','-L','orchagent','ls'])\n"
+        self.assert_floor_control(*(f"{head} - <<'E'\n{body}E" for head in (
+            "PYTHONPATH=src timeout 60 python3", "PYTHONPATH=src env A=1 python3", "PYTHONPATH=src nohup python3",
+            "PYTHONPATH=src time python3", "PYTHONPATH=src exec python3", "PYTHONPATH=src /usr/bin/env python3",
+            "env PYTHONPATH=src timeout 60 python3", "HOME=x env PATH=y nice python3",
+            "PYTHONPATH=$(pwd) timeout 5 python3")))
+
+    def test_text_sink_behind_kept_assignment_keeps_its_body(self):
+        body = "kitty @ ls\n"
+        self.assert_floor_control(*(f"{head} <<E\n{body}E" for head in (
+            "PATH=/x cat", "HOME=x cat", "GIT_DIR=x git commit -F -", "env PATH=/x cat", "PATH=/x timeout 5 cat")))
+        for head in ("cat", "FOO=1 cat", "git commit -F -"):
+            with self.subTest(head=head):
+                self.assertNotEqual(self.bash(f"{head} <<E\n{body}E").rule, "floor:orch-control")
+
+    def test_export_n_only_as_leading_option(self):
+        self.assert_floor_control("export A=' -n ' TMUX=/x", "export A=1 -n TMUX=/x", "export TMUX=/x")
+        for cmd in ("export -n TMUX", "export -n TMUX=x", "export -fn TMUX"):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(self.bash(cmd).rule, "floor:orch-control")
+
+    def test_find_exec_of_anything_but_a_reader(self):
+        self.assert_floor_control(
+            *(f"find . -exec {w} tmux -L orchagent ls \\;" for w in (
+                "stdbuf -o0", "xargs", "ionice", "flock /tmp/l", "watch", "sed -i s/a/b/")),
+            "find . -execdir kitty @ ls \\;", "find . -ok stdbuf -o0 kitten @ ls \\;",
+            'find . -exec grep -q x {} \\; -exec foo "tmux -L orchagent ls" \\;',
+            'find . -exec sed -n -i "s/tmux -L orchagent//" {} +')
+        for cmd in ('find . -exec grep -n "tmux -L orchagent" {} +', 'find . -exec  rg "kitty @" {} \\;',
+                    'find . -exec /usr/bin/egrep "tmux.*orchagent" {} +', 'find . -exec sed -n "/kitty @/p" {} +',
+                    'find . -exec cat {} + -name "kitty @"', "find . -name '*.py' -exec python3 -m py_compile {} +",
+                    'find . -name "*tmux*" -path "*/orchagent/*" -exec rm {} +'):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(self.bash(cmd).rule, "floor:orch-control")
+
+    def test_substitution_as_tmux_value(self):
+        self.assert_floor_control("TMUX=$(cat f) tmux send-keys a", "TMUX=`cat f` tmux send-keys a",
+                                  "TMUX=$(cat f) timeout 5 tmux send-keys a", "TMUX=`cat f` timeout 5 tmux ls",
+                                  'TMUX=$(head -n1 "$(ls f)"),1,0 tmux send-keys a', "export TMUX=$(cat f)")
+
+    def test_heredoc_programs_only_meet_launcher_rules(self):
+        state = os.path.realpath(self.cfg.state_dir)
+        for body in ("def f(x) -> int:\n    return x\nopen('~/.claude/projects')\n",
+                     "cmd = 'bash -c ls'\nprint('publish')\n", f"print(open('{state}/queue.json').read())\n"):
+            with self.subTest(body=body):
+                self.assertEqual(self.bash(f"python3 - <<'E'\n{body}E").category, "judge")
+        # each body line is still checked as before
+        self.assertEqual(self.bash("python3 - <<'E'\ngit push\nE").rule, "floor:push")
+
+    def nest(self, shape, inner, depth=20):
+        for _ in range(depth):
+            inner = shape.format(inner)
+        return inner
+
+    def test_nested_shapes_are_quick(self):
+        for shape in ('HOME=x sudo echo "$({})"', 'HOME=x env HOME=y echo "$({})"', 'sudo sudo sudo echo "$({})"',
+                      'eval "$({})"', 'HOME=x xargs echo "$({})"', 'HOME=x bash -c "$({})"',
+                      'HOME=x sudo eval echo "$({})"', 'HOME=x sudo cd "$({})"'):
+            for inner, floor in (("echo hi", False), ("git push", True)):
+                cmd = self.nest(shape, inner)
+                with self.subTest(shape=shape, inner=inner):
+                    start = time.monotonic()
+                    v = self.bash(cmd)
+                    self.assertLess(time.monotonic() - start, 3)
+                    self.assertNotEqual(v.category, "allow")
+                    if floor:
+                        self.assertIn(v.category, ("floor",))
+
+    def test_out_of_parsing_work(self):
+        with mock.patch.object(policy, "MAX_WORK", 60):
+            self.assertEqual(self.bash('echo "$(echo "$(echo "$(ls)")")" && ls').rule, "judge:too-slow")
+            self.assertEqual(self.bash('echo "$(echo "$(echo "$(git push)")")"').rule, "floor:push")
+
+    def test_cd_in_a_child_shell_does_not_move(self):
+        for cmd in ("HOME=x bash -c 'cd sub'; rm -rf ../a", "bash -c 'cd sub'; rm -rf ../a",
+                    "bash -c 'cd / && rm -rf x'", "cd /etc && HOME=x echo \"$(rm -rf x)\"",
+                    "HOME=x rm -rf a; cd /etc; HOME=x rm -rf a", "bash -c \"bash -c 'rm -rf a'; cd /; bash -c 'rm -rf a'\""):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.bash(cmd).rule, "floor:delete-outside")
+        self.assertEqual(self.bash("bash -c 'cd /'; rm -rf build").category, "judge")
+        self.assertEqual(policy.segments("bash -c 'cd sub'; ls"), ["cd sub", "ls"])
+
     def test_no_false_floor_from_message_text(self):
         self.assertEqual(self.bash('git commit -m "fix push bug"').rule, "allow:git-local")
 

@@ -489,6 +489,18 @@ def _after_assignments(seg):
     return seg[i:] if 0 < i < len(seg) else None
 
 
+def _behind(seg):
+    """`seg` as _strip leaves it, then what is behind each kept assignment in turn until nothing changes: the last
+    is the command itself. [] if nothing is left."""
+    chain = [p for p in [_strip(seg)] if p]
+    while chain and (rest := _after_assignments(chain[-1])):
+        p = _strip(rest)
+        if not p:
+            break
+        chain.append(p)
+    return chain
+
+
 def is_syntax(seg):
     """A segment that runs nothing itself: assignments, a loop/case header, a block's closing word."""
     return _assignments_only(seg) or bool(_SYNTAX.match(seg))
@@ -564,17 +576,19 @@ def _drop_text_heredocs(command, programs=None):
                 end = re.compile(r"^" + (r"\t*" if dash else "") + re.escape(word) + r"[ \t]*$", re.M) \
                     .search(command, m.end())
                 prefix = command[command.rfind("\n", 0, i) + 1:i]
-                words = _strip(re.split(r"\$\(|`|\|\||&&|[;|&(]", prefix)[-1].strip()).split()
-                words = (_after_assignments(" ".join(words)) or " ".join(words)).split()
+                prefix = re.sub(r"\$\([^()]*\)|`[^`]*`", "x", prefix)  # a closed substitution is one word
+                chain = _behind(re.split(r"\$\(|`|\|\||&&|[;|&(]", prefix)[-1].strip())
+                words = chain[-1].split() if chain else []
                 head = words[0].rsplit("/", 1)[-1] if words else ""
                 if programs is not None:
                     piped = _INTERP_PIPE.search(rest)
                     name = head if _INTERP_WORD.match(head) else piped.group(0).lstrip("| ") if piped else None
-                    if name:  # bash also runs an unterminated heredoc, to the end of the input
+                    if name and len(programs) < MAX_PROGRAMS:  # bash also runs an unterminated heredoc, to the end of the input
                         programs.append(name + " <<\n" + command[m.end():end.start() if end else n])
                 if not end:
                     break  # unterminated: leave it, and everything after, as is
-                if head in _TEXT_SINKS and "|" not in rest.replace("||", ""):
+                # behind a kept assignment the sink may be any program (PATH=…): the body stays
+                if head in _TEXT_SINKS and len(chain) == 1 and "|" not in rest.replace("||", ""):
                     out.append(command[last:m.end()])
                     body = command[m.end():end.start()]
                     if not m.group(2) and re.search(r"\$\(|`|\$\[", body):
@@ -620,6 +634,21 @@ def _blank_quoted(seg):
 MAX_DEPTH = 16       # nested substitutions / bash -c / eval deeper than this: no allow, flat split for floors
 MAX_SECONDS = 4.0    # checking a command takes longer than this: the master sees it (the hook times out at 10)
 MAX_COMMAND = 10000  # longer commands aren't parsed: the master sees them (Claude Code itself always asks)
+# nested wrappers make one command be read many ways: past these, judge:too-slow (floors found by then hold)
+MAX_WORK = 200_000      # characters parsed, over all nested parses
+MAX_SEGMENTS = 2000     # segments that nested parses may add up to
+MAX_PROGRAMS = 32       # heredoc programs kept
+
+
+class _Program(str):
+    """A heredoc body an interpreter reads."""
+
+
+class _Mark(str):
+    """Not a command: where a child shell (`bash -c`) starts and ends, so its `cd` stays in it."""
+
+
+_ENTER, _LEAVE = _Mark(), _Mark()
 
 
 def _flat(command):
@@ -627,10 +656,7 @@ def _flat(command):
     still see each command word."""
     parts = re.split(r"[;&|\n()`{}]+|\$\(|[<>]\(", command)
     out = []
-    for p in (_strip(x) for x in parts if x.strip()):
-        chain = [p] if p else []
-        while chain and (rest := _after_assignments(chain[-1])):
-            chain.append(_strip(rest))
+    for chain in (_behind(x) for x in parts if x.strip()):
         # the bare command first, so a long chain can't use up the time before it is checked; of the forms in
         # between, only those a rule reads (TMUX=…)
         out += [c for c in chain[-1:] + chain[:-1][:1] + [c for c in chain[1:-1] if c.startswith("TMUX")][:8] if c]
@@ -640,10 +666,58 @@ def _flat(command):
 def segments(command: str) -> list:
     """Every simple command in `command`, looking through bash -c, eval, sudo, env, timeout, xargs, watch,
     nice and time wrappers, shell keywords, and command and process substitutions."""
-    return _segments(command, 0, {"ok": True})
+    return [s for s in _segments(command, 0, {"ok": True}) if not isinstance(s, _Mark)]
 
 
 def _segments(command, depth, notes):
+    """The segments of `command`, with _ENTER/_LEAVE around each child shell's. Each text is parsed once per
+    depth and call; notes["slow"] if there was too much to parse."""
+    memo = notes.setdefault("memo", {})
+    key = (command, depth)
+    if key not in memo:
+        notes["work"] = notes.get("work", 0) + len(command or "") + 20
+        if depth and notes["work"] > MAX_WORK:
+            notes["slow"], notes["ok"] = True, False
+            return []
+        memo[key] = _parse(command, depth, notes)
+    out = memo[key]
+    if depth == 0 and notes.get("slow"):
+        # every command word, for the floors, before time runs out (its `cd`s stay its own)
+        out = [_ENTER, *_flat(command), _LEAVE, *out]
+    return out
+
+
+# may move the folder or the branch (quotes and backslashes removed first)
+_MOVES = re.compile(r"(^|[\s;&|()`])(cd|pushd|popd|switch|checkout)(?![\w-])")
+_UNQUOTE = str.maketrans("", "", "'\"\\")
+
+
+def _moves(seg):
+    return isinstance(seg, _Mark) or bool(_MOVES.search(seg.translate(_UNQUOTE)))
+
+
+def _merge(out, more, notes):
+    """Append a nested parse's segments, leaving out those already there since the folder or branch last could
+    change: the same command read another way (`sudo echo "$(x)"`) would be checked again with the same result."""
+    seen = set()
+    for s in reversed(out):
+        if _moves(s):
+            break
+        seen.add(s)
+    for s in more:
+        if len(out) >= MAX_SEGMENTS and not isinstance(s, _Mark):
+            notes["slow"], notes["ok"] = True, False
+            continue
+        if _moves(s):
+            seen.clear()
+        elif s in seen and not s.startswith("xargs"):  # xargs is judged by what comes before it
+            continue
+        else:
+            seen.add(s)
+        out.append(s)
+
+
+def _parse(command, depth, notes):
     if depth > MAX_DEPTH:
         notes["ok"] = False
         return _flat(command)
@@ -660,7 +734,7 @@ def _segments(command, depth, notes):
             notes["flat"] = True
             out.extend(_flat(command))
     for inner in _substitutions(command):
-        out.extend(_segments(inner, depth + 1, notes))
+        _merge(out, _segments(inner, depth + 1, notes), notes)
     for seg in _split(command):
         seg = _strip(seg, notes)
         if not seg:
@@ -669,14 +743,14 @@ def _segments(command, depth, notes):
         if rest:
             # `HOME=x git push`: the segment stays as written (never allowed; rules on the assignment see it),
             # and what it runs is checked like any command, so the assignment hides it from no floor or deny
-            out.extend(_segments(rest, depth + 1, notes))
+            _merge(out, _segments(rest, depth + 1, notes), notes)
         m = _SHELL_C.match(seg)
         if m:
             try:
                 inner = shlex.split(m.group(1))[0]
             except (ValueError, IndexError):
                 inner = m.group(1).strip("'\"")
-            out.extend(_segments(inner, depth + 1, notes))
+            _merge(out, [_ENTER, *_segments(inner, depth + 1, notes), _LEAVE], notes)
             rest = m.group(1)[_word_end(m.group(1), 0):]
             if rest.strip():
                 # $0/$1… arguments or an outer redirection: the floors see them (as `: …`), no allow
@@ -691,7 +765,7 @@ def _segments(command, depth, notes):
                 rest = " ".join(shlex.split(rest))
             except ValueError:
                 pass
-            out.extend(_segments(rest, depth + 1, notes))
+            _merge(out, _segments(rest, depth + 1, notes), notes)
             continue
         m = _XARGS.match(seg) or _WATCH.match(seg)
         if m:
@@ -702,7 +776,7 @@ def _segments(command, depth, notes):
                 w = _words(inner)
                 inner = " ".join(w) if w else inner
             out.append(seg)
-            out.extend(_segments(inner, depth + 1, notes))
+            _merge(out, _segments(inner, depth + 1, notes), notes)
             continue
         if re.match(r"flock(\s|$)", seg):
             # flock with options this parser doesn't know: show the floors every tail of its words, so the
@@ -715,16 +789,14 @@ def _segments(command, depth, notes):
                 script = x[2:] if x.startswith("-c") and len(x) > 2 else x.split("=", 1)[1] \
                     if x.startswith("--com") and "=" in x else None
                 if script:
-                    out.extend(_segments(script, depth + 1, notes))
+                    _merge(out, _segments(script, depth + 1, notes), notes)
             continue
         if _ORCH_REPORT.match(seg):
             seg = _blank_quoted(seg)  # a status message is prose; its substitutions were checked above
         out.append(seg)
         m = _SUDO.match(seg)
         if m:
-            out.extend(_segments(seg[m.end():], depth + 1, notes))
-    if depth == 0:
-        out.extend(programs)  # last: expanding their words must not use up the glob budget of real commands
+            _merge(out, _segments(seg[m.end():], depth + 1, notes), notes)
     return out
 
 
@@ -762,6 +834,7 @@ def _load_rules_file(path, cfg, layer=False):
             "check": r.get("check"),
             "when_branch_default": r.get("when_branch_default"),
             "local_only": bool(r.get("local_only")),
+            "programs": bool(r.get("programs")),
         })
     return rules
 
@@ -1590,7 +1663,7 @@ def _repo_lister(text, vs=None):
     absolute, home or parent path and nothing expanded. Unlike printf, echo, sed or tr, these can't spell out a
     path the floors never saw."""
     notes = {"ok": True}
-    segs = _segments(text, MAX_DEPTH - 2, notes)
+    segs = [s for s in _segments(text, MAX_DEPTH - 2, notes) if not isinstance(s, _Mark)]
     if not notes["ok"] or not segs:
         return False
     for seg in segs:
@@ -1909,6 +1982,18 @@ def _classify(rs, tool, subject, cwd, branch, top=None, parsed=True, vs=None):
     return Verdict("judge", "judge")
 
 
+def _classify_program(rs, tool, program):
+    """A heredoc program meets only the floor and deny rules marked `programs = true`, as written: its text is
+    another language, where `->`, `publish` or `~/.claude` say nothing about what a shell would do. Its lines are
+    checked as commands besides. None: no rule matched."""
+    for cat in ("deny", "floor"):
+        for r in rs:
+            if r["programs"] and r["category"] == cat and r["tool"].match(tool) and r["pattern"] is not None \
+                    and r["pattern"].search(program):
+                return Verdict(cat, r["name"])
+    return None
+
+
 def _file_subjects(tool, tool_input, cwd=None):
     """The paths a file tool touches: each key as given (home expanded), a relative one also joined to the
     session's directory, and Grep/Glob's path joined with its pattern."""
@@ -1972,13 +2057,22 @@ def _git_branch(d):
 def segment_dirs(command, cwd):
     """[(segment, the folder it runs in)] the way evaluate() tracks `cd` and `git -C`; None: unknown."""
     try:
-        segs = _segments(command, 0, {"ok": True}) or []
+        notes = {"ok": True}
+        segs = _segments(command, 0, notes) or []
     except RecursionError:
+        return [(command, None)]
+    if notes.get("slow"):
         return [(command, None)]
     sub_or_pipe = re.search(r"(^|[^$<>(])\(|(?<![|>&])\|(?![|&])", command) is not None
     lead_cd = re.match(r"\s*(cd|pushd)\s", command) is not None
-    out, cur, n_cd = [], cwd, 0
+    out, cur, n_cd, shells = [], cwd, 0, []
     for seg in segs:
+        if seg is _ENTER:
+            shells.append((cur, n_cd))
+            continue
+        if seg is _LEAVE:
+            cur, n_cd = shells.pop() if shells else (None, n_cd)
+            continue
         is_cd, new_dir = _cd_target(seg, cur)
         if is_cd:
             n_cd += 1
@@ -2060,11 +2154,11 @@ def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
     top = _git_toplevel(cwd) if cwd and tool == "Bash" else None
     worst = None
     parsed = True
+    notes = {"ok": True}
     if tool == "Bash":
         command = str((tool_input or {}).get("command", ""))
         if len(command) > MAX_COMMAND:
             return Verdict("judge", "judge:too-long")
-        notes = {"ok": True}
         segs = _segments(command, 0, notes) or [""]
         parsed = notes["ok"]
         vs = var_sources(segs)
@@ -2081,8 +2175,14 @@ def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
         # has either, only a leading cd is known to hold
         sub_or_pipe = re.search(r"(^|[^$<>(])\(|(?<![|>&])\|(?![|&])", command) is not None
         lead_cd = re.match(r"\s*(cd|pushd)\s", command) is not None
-        n_cd = 0
+        n_cd, shells = 0, []
         for seg in segs:
+            if seg is _ENTER:
+                shells.append((cur_dir, cur_branch, n_cd))
+                continue
+            if seg is _LEAVE:
+                cur_dir, cur_branch, n_cd = shells.pop() if shells else (None, None, n_cd)
+                continue
             is_cd, new_dir = _cd_target(seg, cur_dir)
             if is_cd:
                 n_cd += 1
@@ -2100,19 +2200,27 @@ def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
             if _SWITCH_DEFAULT.search(seg):
                 cur_branch = _SWITCH_DEFAULT.search(seg).group(2)
             items.append((seg, seg_dir, seg_branch))
+        # heredoc programs first: a few regex searches, done before anything can run out of time
+        programs = list(dict.fromkeys(notes.get("programs", [])))
+        items[:0] = [(_Program(x), cwd, branch) for x in programs]
     else:
         items = [(s, cwd, branch) for s in _file_subjects(tool, tool_input, cwd)]
         vs = {}
     prev = None
     allow_rules = set()
     for subj, d, br in items:
-        producer, prev = prev, subj
+        program = isinstance(subj, _Program)
+        producer, prev = prev, None if program else subj
         if time.monotonic() > _budget["deadline"]:
             # the hook's own timeout would let the command through unchecked: send it to the master instead
-            v = Verdict("judge", "judge:too-slow")
-            worst = v if worst is None or SEVERITY[v.category] > SEVERITY[worst.category] else worst
+            notes["slow"] = True
             break
-        v = _classify(rs, tool, subj, d if tool == "Bash" else (d or cwd), br, top, parsed, vs)
+        if program:
+            v = _classify_program(rs, tool, subj)
+            if v is None:
+                continue
+        else:
+            v = _classify(rs, tool, subj, d if tool == "Bash" else (d or cwd), br, top, parsed, vs)
         if v.category == "allow" and tool == "Bash" and re.match(r"xargs(\s|$)", subj) and \
                 not (producer and _repo_lister(producer, vs)):
             # its arguments come from the command before it: printf/echo could spell out a secret's path
@@ -2133,6 +2241,8 @@ def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
             allow_rules.add(v.rule)
         if worst is None or SEVERITY[v.category] > SEVERITY[worst.category]:
             worst = v
+    if notes.get("slow") and (worst is None or SEVERITY[worst.category] <= SEVERITY["judge"]):
+        worst = Verdict("judge", "judge:too-slow")  # not all of it was checked
     if _budget["over"] and worst is not None and worst.category == "allow":
         worst = Verdict("judge", "judge:too-many-globs")  # some paths weren't expanded for the floors
     if worst is not None and allow_rules:

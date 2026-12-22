@@ -6,6 +6,7 @@
 #   disabled = true
 # removes the shipped rule(s) of that name (add `tool = "..."` to remove only that tool's rule).
 #
+# A heredoc an interpreter reads is also matched whole, against the rules with `programs = true` only.
 # Every rule has a name ("<category>:<what>"), a category, a tool regex and a pattern regex (or a check).
 #   category  deny   never allowed
 #             floor  always goes to the user (unless a delegation lifts it for one project)
@@ -138,7 +139,7 @@ name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
 # TMUX and TMUX_TMPDIR pick the server without -L: set for a tmux command, or exported
-pattern = '''(?s)^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*TMUX(?:_TMPDIR)?\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:tmux(?![\w.-])|(?:env|timeout|nice|ionice|nohup|command|exec|builtin|time|stdbuf|flock|unbuffer|chronic|xargs|watch|sudo|eval|(?:ba|z|da|k)?sh|fish|setsid|systemd-run|script|strace|parallel)\b.*(?<![\w.-])tmux(?![\w.-]))|^(?:export(?!(?:(?!TMUX).)*?\s-[a-zA-Z]*n\s)|(?:declare|typeset)\s+-\w*x\w*)\s+(?:(?:"[^"]*"|'[^']*'|[^\s"'])+\s+)*TMUX(?:_TMPDIR)?(?:\+?=|\s|$)'''
+pattern = '''(?s)^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\$(?!\()|[^\s"'\\$`])*\s+)*TMUX(?:_TMPDIR)?\+?=(?:"[^"]*"|'[^']*'|\\.|\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\$(?!\()|[^\s"'\\$`])*\s+(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\$(?!\()|[^\s"'\\$`])*\s+)*(?:[^\s"'=]*/)?(?:tmux(?![\w.-])|(?:env|timeout|nice|ionice|nohup|command|exec|builtin|time|stdbuf|flock|unbuffer|chronic|xargs|watch|sudo|eval|(?:ba|z|da|k)?sh|fish|setsid|systemd-run|script|strace|parallel)\b.*(?<![\w.-])tmux(?![\w.-]))|^(?:export(?!(?:\s+\S*/export)?\s+-[a-zA-Z]*n[a-zA-Z]*\s)|(?:declare|typeset)\s+-\w*x\w*)\s+(?:(?:"[^"]*"|'[^']*'|[^\s"'])+\s+)*TMUX(?:_TMPDIR)?(?:\+?=|\s|$)'''
 
 [[rule]]
 name = "floor:orch-control"
@@ -159,15 +160,23 @@ name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
 # launchers and interpreters that would run these themselves, also in a program over several lines. The socket
-# name must stand alone, follow -L or end tmux-<uid>/: a repo path holding the word isn't the socket. For find,
-# only what -exec runs counts (not `-exec grep "tmux …"`)
-pattern = '''(?s)^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua|setsid|systemd-run|script|strace|parallel|fish)\b|find\b(?=.*?\s-(?:exec|execdir|ok|okdir)\s+["']?(?:[^\s"'=]*/)?(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua|setsid|systemd-run|script|strace|parallel|fish|tmux|kitty|kitten|env|timeout|nice|nohup|(?:ba|z|da|k)?sh)(?![\w.-])))(?:(?>.*?\btmux\b).*(?:(?:(?<![\w./-])|(?<=-L))orchagent(?![\w./-])|tmux-\d+/orchagent(?![\w.-]))|.*\bkitt(?:y|en)\b[\s"',]+@)'''
+# name must stand alone, follow -L or end tmux-<uid>/: a repo path holding the word isn't the socket
+programs = true
+pattern = '''(?s)^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua|setsid|systemd-run|script|strace|parallel|fish)\b)(?:(?>.*?\btmux\b).*(?:(?:(?<![\w./-])|(?<=-L))orchagent(?![\w./-])|tmux-\d+/orchagent(?![\w.-]))|.*\bkitt(?:y|en)\b[\s"',]+@)'''
+
+[[rule]]
+name = "floor:orch-control"
+category = "floor"
+tool = "Bash"
+# find that names these is floor unless every program -exec runs only reads (grep, cat …, sed without -i)
+pattern = '''(?s)^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?find\b(?=.*?\s-(?:exec|execdir|ok|okdir)\s+(?=\S)(?!["']?(?:[^\s"'=]*/)?(?:grep|egrep|fgrep|rg|cat|head|tail|wc|ls|file|stat)["']?(?:\s|$)|["']?(?:[^\s"'=]*/)?sed["']?(?!(?:(?!\s-(?:exec|execdir|ok|okdir)\s).)*?\s(?:-[a-zA-Z]*i|--in-place))(?:\s|$)))(?:(?>.*?\btmux\b).*(?:(?:(?<![\w./-])|(?<=-L))orchagent(?![\w./-])|tmux-\d+/orchagent(?![\w.-]))|.*\bkitt(?:y|en)\b[\s"',]+@)'''
 
 [[rule]]
 name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
 # orch's controls run through a launcher
+programs = true
 pattern = '''(?s)^(?:[A-Za-z_]\w*\+?=(?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])*\s+)*(?:[^\s"'=]*/)?(?:(?:setsid|systemd-run|script|strace|parallel|fish)\b|find\b(?=.*?\s-(?:exec|execdir|ok|okdir)\s+["']?(?:[^\s"'=]*/)?(?:setsid|systemd-run|script|strace|parallel|fish|orch|env|timeout|nice|nohup|(?:ba|z|da|k)?sh)(?![\w.-]))).*(?<![\w.-])orch\s+(?!(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b)[a-z_]'''
 
 [[rule]]
