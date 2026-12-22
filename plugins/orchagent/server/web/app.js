@@ -652,7 +652,7 @@ function renderManaged() {
       ${lv.needs && st === "needs_input" ? `<div class="snip">⏳ ${esc(lv.needs)}</div>` : ""}
       ${lv.orchStatus ? `<div class="orch"><span class="sev ${os ? os[0] : "info"}" style="width:8px;height:8px;display:inline-block;margin-right:6px"></span><b>${os ? os[1] : "Status"}</b> · ${esc(lv.orchStatus)} <span class="tert">${ago(lv.orchStatusAt)}</span></div>` : `<div class="snip tert">No report yet${e.prompt ? `. Task: ${esc(e.prompt.slice(0, 140))}` : ""}</div>`}
       <div class="btns">
-        ${e.rcUrl ? `<a class="rc" href="${esc(e.rcUrl)}" target="_blank" rel="noopener">📱 Remote Control ↗</a>` : ownsProcess(e) && e.rc && e.status !== "stopped" ? `<span class="pill"><span class="spinner"></span>getting Remote Control link…</span>` : ""}
+        ${e.rcUrl ? `<a class="rc" href="${esc(e.rcUrl)}" target="_blank" rel="noopener">📱 Remote Control ↗</a>` : e.rcPending ? `<span class="pill"><span class="spinner"></span>getting Remote Control link…</span>` : ""}
         ${e.link ? `<a class="rc" href="${esc(e.link)}">Open in app ↗</a>` : ""}
         ${e.status !== "stopped" ? `<button class="ghost small" data-mact="message" data-key="${esc(e.key)}">✉ Message</button>
         <button class="ghost small" data-mact="pause_report" data-key="${esc(e.key)}">⏸ Pause &amp; report</button>` : ""}

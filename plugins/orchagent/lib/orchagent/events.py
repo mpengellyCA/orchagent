@@ -393,12 +393,18 @@ def watchd(cfg, interval=2.0):
     if lk is None:
         print("WATCHD_BUSY another orch watchd is already running for this state_dir", flush=True)
         return 0
+    from . import launcher
     p = Producer(cfg)
+    links = launcher.RcLinks(cfg)
     print(f"orch watchd: writing {cfg.state_dir / STREAM}", flush=True)
     while True:
         try:
             p.step()
         except Exception as e:  # keep producing
+            print(f"watchd error: {e!r}", flush=True)
+        try:
+            links.step()
+        except Exception as e:
             print(f"watchd error: {e!r}", flush=True)
         time.sleep(interval)
 

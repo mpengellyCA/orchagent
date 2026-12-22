@@ -1,5 +1,6 @@
 """Launch and steer managed sessions: in tmux (see tmux_sessions), or `claude --bg` where tmux is missing."""
 import json
+import logging
 import os
 import re
 import subprocess
@@ -9,6 +10,7 @@ from pathlib import Path
 
 from . import mailbox, sessions, store, tmuxctl
 
+log = logging.getLogger(__name__)
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 RC_URL = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9_-]+")
 PERMS = ("auto", "acceptEdits", "plan", "default", "manual", "dontAsk")
@@ -155,21 +157,59 @@ def agents(cfg, max_age=4):
     return _agents_cache["v"]
 
 
-def _capture_rc_url(cfg, bg_id, entry_key):
-    """Remote Control's link shows up in the session's output shortly after it starts."""
-    for _ in range(30):
-        time.sleep(3)
-        try:
-            _, out = run(cfg, ["logs", bg_id], timeout=20)
-        except Exception:
-            continue
-        m = RC_URL.findall(out)
-        if m:
-            with sessions.registry(cfg) as reg:
-                for e in reg:
-                    if e.get("key") == entry_key:
-                        e["rcUrl"] = m[-1]
+RC_WINDOW = 180        # how long after a start a Remote Control link is still expected
+RC_EVERY = 10          # seconds between two looks at one session's logs
+RC_LOGS_TIMEOUT = 8
+
+
+def rc_pending(e, now) -> bool:
+    """Is a Remote Control link still to be expected for this entry: its process was started a moment ago (a
+    tmux reopen, a background wake, else the launch), and no link has been read yet."""
+    if e.get("kind") not in ("background", "tmux") or not e.get("rc") or e.get("rcUrl") or e.get("status") != "active":
+        return False
+    # not a tmux entry's wokenAt: a line typed into it sets that too, and starts no new process
+    at = e.get("openedAt") if e.get("kind") == "tmux" else e.get("wokenAt")
+    return now - (at or store.parse_ts(e.get("createdAt")) or 0) < RC_WINDOW
+
+
+class RcLinks:
+    """The watcher's reading of background sessions' links, which show up in their output shortly after a start.
+    Not left to whoever started them: a short `orch` command exits first. (A tmux session's is read off its pane.)"""
+
+    def __init__(self, cfg, clock=time.time):
+        self.cfg, self.clock = cfg, clock
+        self.tried = {}     # entry key -> when its logs were last asked for
+        self.thread = None  # `claude logs` may be slow: the watcher doesn't wait for it
+
+    def step(self):
+        if self.thread and self.thread.is_alive():
             return
+        now = self.clock()
+        due = [e for e in sessions.active_entries(self.cfg)
+               if e.get("kind") == "background" and e.get("id") and rc_pending(e, now)
+               and now - self.tried.get(e["key"], 0) >= RC_EVERY]
+        if due:
+            self.tried.update({e["key"]: now for e in due})
+            self.thread = threading.Thread(target=self._read, args=(due,), daemon=True)
+            self.thread.start()
+
+    def _read(self, due):
+        for e in due:
+            try:
+                _, out = run(self.cfg, ["logs", e["id"]], timeout=RC_LOGS_TIMEOUT)
+                found = RC_URL.findall(out)  # the last one: the logs can still hold an earlier start's
+                if found:
+                    self._store(e, found[-1])
+            except Exception as ex:
+                log.warning("Remote Control link of %s: %r", e.get("key"), ex)
+
+    def _store(self, seen, url):
+        with sessions.registry(self.cfg) as reg:
+            for x in reg:
+                # not if it was woken or stopped while its logs were read
+                if x.get("key") == seen["key"] and x.get("status") == "active" and not x.get("rcUrl") \
+                        and (x.get("id"), x.get("wokenAt")) == (seen["id"], seen.get("wokenAt")):
+                    x["rcUrl"] = url
 
 
 def _start_bg(cfg, cwd, name, prompt, permission, model, rc, resume=None):
@@ -239,8 +279,6 @@ def launch_bg(cfg, project, prompt, name=None, permission=DEFAULT_PERMISSION, mo
                     _settle_id(x, sid)
                 x["history"].append({"ts": store.now(), "event": "launched", "bg": bg})
                 entry = dict(x)
-    if rc:
-        threading.Thread(target=_capture_rc_url, args=(cfg, bg, key), daemon=True).start()
     return entry
 
 
@@ -469,8 +507,6 @@ def _wake(cfg, key, e, cwd, a, state):
     for old in old_ids:  # mail that reached an old id (a notice addressed by a queue item's sessionId)
         if sid:
             mailbox.move(cfg, old, sid)
-    if e.get("rc", True):
-        threading.Thread(target=_capture_rc_url, args=(cfg, bg, key), daemon=True).start()
     return {"delivery": ("interrupted and " if state == "busy" else "") + "session resumed with your message"}
 
 
@@ -502,9 +538,10 @@ def forget(cfg, key):
 
 
 def overview(cfg):
-    """Registry entries enriched with live hook data and `claude agents` state (for the dashboard)."""
+    """Registry entries enriched with live hook data and `claude agents` state (for the dashboard). Retired ones
+    are left out: they are no longer overseen, and show again if they join again."""
     with sessions.registry(cfg, write=False) as reg:
-        entries = [dict(e) for e in reg if e.get("status") != "removed"]
+        entries = [dict(e) for e in reg if e.get("status") not in ("removed", "retired")]
     missing = {e["desktopId"]: e for e in entries if e.get("desktopId") and not e.get("sessionId")}
     if missing:
         for cli_id, desk in sessions.desktop_cli_ids(set(missing)).items():
@@ -514,6 +551,7 @@ def overview(cfg):
         e["agent"] = {k: a.get(k) for k in ("id", "status", "state", "pid")} if a else None
         if e.get("kind") == "tmux":
             e["running"] = tmuxctl.exists(e["tmux"])
+        e["rcPending"] = rc_pending(e, time.time()) and e.get("running", True)
         e["live"] = sessions.live_get(cfg, e.get("sessionId")) or None
         e["pendingMail"] = len(mailbox.pending(cfg, e["sessionId"])) if e.get("sessionId") else 0
     return entries
