@@ -1,5 +1,5 @@
 """The request screen (`orch request`) and `orch attach`. A scripted terminal and clock stand in for the real ones,
-except in PtyTest: tmux on a private socket (orchtest-<pid>) with clients in ptys."""
+except in LiveTest: ptys, and tmux on a private socket (orchtest-<pid>)."""
 import fcntl
 import os
 import pty
@@ -14,6 +14,7 @@ import termios
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from tests import test_tmuxctl
@@ -185,6 +186,25 @@ class PagesTest(Base):
     def test_codes_are_in_reverse_video(self):
         page = request_screen.pages(self.permission("typed \\x1b real \x1b\u202e."), 80, 40)[0]
         self.assertIn(" typed \\x1b real \x1b[7m\\x1b\\u202e\x1b[27m.", page)
+
+    def test_typography_is_drawn_in_prose_only(self):
+        marks = "\u2013\u2014\u2018\u2019\u201c\u201d\u2026\u2022\u00b7\u2192\u00d7\u2264\u2265"
+        codes = "".join(f"\\u{ord(c):04x}" if ord(c) > 255 else f"\\x{ord(c):02x}" for c in marks)
+        shown = self.text(self.permission(
+            marks, why=marks, rule="r" + marks, cwd=marks, branch=marks, reviewSummary=marks,
+            review=[{"file": marks, "line": 3, "why": marks, "text": marks}]), 300)
+        for part in (f"\n {codes}\n", f"Why: {marks}\n", f"(r{codes})", f"Folder: {codes}", f"Branch: {codes}",
+                     f"Changed code: {codes}", f"- {codes}:3: {marks}\n", f"    {codes}\n"):
+            self.assertIn(part, shown)
+        shown = self.text(self.permission(tool="Write", input={"file_path": marks, marks: "x"}), 300)
+        self.assertIn(f"- file_path: {codes}\n - {codes}: x", shown)
+        question = self.question(marks, [marks], recommend=marks, meanwhile=marks)
+        question["project"] = marks
+        shown = self.text(question, 300)
+        for part in (f" {codes} \u00b7 q", f"\n {marks}\n", f" 1. {marks}\n", f"Recommended: {marks}",
+                     f"Meanwhile: {codes}"):
+            self.assertIn(part, shown)
+        self.assertIn("\\u270c", self.text(self.question("\u270c")))
 
     def test_cut_flagged_code_says_so(self):
         shown = self.text(self.permission(reviewSummary="s", reviewLeftOut={"a.py": 7, "b.py": 1}, review=[
@@ -549,155 +569,94 @@ class TerminalTest(unittest.TestCase):
                 call()
 
 
-# request_screen.run on this terminal, for the first registered session, with nothing to wake
+# request_screen.run on this terminal, for the session with this key, with nothing to wake
 SCREEN = """import sys, time
 sys.path.insert(0, sys.argv[1])
-from orchagent import config, request_screen, sessions, tmux_sessions
+from orchagent import config, launcher, request_screen, tmux_sessions
 tmux_sessions.deliver = lambda *a, **kw: {"delivery": "already delivered"}
 cfg = config.load()
+request_screen.GUARD_SECONDS, request_screen.QUIET_SECONDS = map(float, sys.argv[3:])
 with request_screen.terminal() as term:
-    request_screen.run(cfg, sessions.active_entries(cfg)[0], term)
-    print("LEFT", flush=True)
+    request_screen.run(cfg, launcher.find(cfg, sys.argv[2]), term)
     time.sleep(30)
 """
-ARGV = [sys.executable, "-c", SCREEN, str(tmuxctl.PLUGIN_ROOT / "lib")]
+REAL = (request_screen.GUARD_SECONDS, request_screen.QUIET_SECONDS)
+SHORT = (0.1, 0.1)  # for cases that are not about these times
 
 
-class KeysTest(Base):
-    """The whole screen on a pty, with real time."""
+class TooSlow(Exception):
+    """The machine was too busy for a case to press its keys at the times it is about."""
 
-    def open(self):
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-        child = subprocess.Popen(ARGV, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
-        os.close(slave)
-        self.shown = ""
 
-        def drain():
-            try:
-                while data := os.read(master, 65536):
-                    self.shown += data.decode(errors="replace")
-            except OSError:
-                pass
-        reader = threading.Thread(target=drain, daemon=True)
-        reader.start()
-
-        def close():
-            child.kill()
-            child.wait()
-            reader.join(5)
-            os.close(master)
-        self.addCleanup(close)
-        wait_for(lambda: "later" in self.shown)
-        time.sleep(1.2)
-        return master
-
-    def status(self, item):
-        return self.get(item)["status"]
-
-    def test_first_second_of_the_last_page_ignored(self):
-        item = self.permission("x" * 1500)
-        fd = self.open()
-        os.write(fd, b" ")
-        wait_for(lambda: "page 2 of 2" in self.shown)
-        time.sleep(0.5)
-        os.write(fd, b"a")
-        time.sleep(0.9)
-        self.assertEqual(self.status(item), "escalated")
-        os.write(fd, b"a")
-        wait_for(lambda: self.status(item) == "decided")
-
-    def test_pasted_text_is_no_key(self):
-        item = self.permission()
-        fd = self.open()
-        for pasted in (b"\x1b[200~a\x1b[201~", b"aaa", b"x" * 4095 + b"a", b"\x1b[1;2a", b"\x1ba"):
-            with self.subTest(pasted=pasted[:20]):
-                os.write(fd, pasted)
-                time.sleep(0.45)
-                self.assertEqual(self.status(item), "escalated")
-        os.write(fd, b"\x1b[200~")  # in pieces
-        for piece in (b"a", b"a\x1b[20", b"1~"):
-            time.sleep(0.4)
-            os.write(fd, piece)
-        time.sleep(0.45)
-        self.assertEqual(self.status(item), "escalated")
-        os.write(fd, b"a")
-        wait_for(lambda: self.status(item) == "decided")
-
-    def test_held_key_does_not_reach_the_next_item(self):
-        first, second = self.permission(), self.permission("git push origin other")
-        fd = self.open()
-        os.write(fd, b"a")
-        time.sleep(0.4)  # the keyboard's delay before it repeats
-        for _ in range(60):
-            os.write(fd, b"a")
-            time.sleep(0.03)
-        self.assertEqual((self.status(first), self.status(second)), ("decided", "escalated"))
-        time.sleep(0.4)
-        os.write(fd, b"a")  # released, and pressed again
-        wait_for(lambda: self.status(second) == "decided")
-
-    def test_pasted_newline_does_not_submit_a_reason(self):
-        item = self.permission()
-        fd = self.open()
-        os.write(fd, b"d")
-        wait_for(lambda: "Reason" in self.shown)
-        for piece in (b"\x1b[200~use\na P\x1b[31mR\r\x1b[201~", b"one\rtwo", b"\x7f", b"\x1b[D", "é".encode()):
-            os.write(fd, piece)
-            time.sleep(0.1)
-        self.assertEqual(self.status(item), "escalated")
-        self.assertNotIn("\x1b[31m", self.shown)
-        os.write(fd, b"\r")
-        wait_for(lambda: self.status(item) == "decided")
-        self.assertEqual(self.get(item)["decision"]["reason"], "use a P[31mR one twé")
-
-    def test_reason_can_be_cancelled(self):
-        item = self.permission()
-        fd = self.open()
-        for cancel in (b"\x1b", b"\x03"):
-            before = self.shown.count("Reason")
-            os.write(fd, b"d")
-            wait_for(lambda: self.shown.count("Reason") > before)
-            for piece in (b"no", cancel):
-                os.write(fd, piece)
-                time.sleep(0.15)
-            time.sleep(1.2)
-        self.assertEqual(self.status(item), "escalated")
+def concurrently(case):
+    """The cases mostly wait, so LiveTest runs them all at once; the test then reports its own one."""
+    def test(self):
+        self.running[case.__name__].result(100)
+    test.case = case
+    return test
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
-class PtyTest(unittest.TestCase):
-    """`orch attach --request` and F8 with a real tmux and terminal clients."""
+class LiveTest(unittest.TestCase):
+    """The screen on real terminals and in real time: by itself on a pty, and in one tmux server with clients. Each
+    case has sessions of its own."""
 
-    start, kill_server = test_tmuxctl.TmuxTest.start, test_tmuxctl.TmuxTest.kill_server
-    script = test_tmuxctl.TmuxTest.script
-
-    def setUp(self):
-        test_tmuxctl.TmuxTest.setUp(self)
+    @classmethod
+    def setUpClass(cls):
         t = TempConfig()
-        self.cfg = t.__enter__().cfg
-        self.addCleanup(t.__exit__)
-        # new_session's scope isn't what is tested here, and the server must die with the test
-        p = mock.patch.object(tmuxctl, "_scope_prefix", return_value=(None, "test"))
-        p.start()
-        self.addCleanup(p.stop)
-        self.items = {}
-        with self.assertLogs(tmuxctl.log, "WARNING"):
-            for n in "abc":
-                self.start(["sleep", "60"], f"orch-{n}")
-                with sessions.registry(self.cfg) as reg:
-                    reg.append({"key": f"key-{n}", "kind": "tmux", "tmux": f"orch-{n}", "sessionId": f"sid-{n}",
-                                "name": n, "project": "demo-app", "cwd": str(self.dir), "status": "active"})
-        for n in "ab":
-            self.items[n] = queue.create(self.cfg, "permission", f"sid-{n}", "demo-app", tool="Bash",
-                                         input={"command": f"push-from-{n}"}, category="floor", rule="floor:push")
+        cls.cfg = t.__enter__().cfg
+        cls.addClassCleanup(t.__exit__)
+        cls.dir = t.root
+        for p in (mock.patch.dict(os.environ, {"ORCH_TMUX_SOCKET": SOCKET}),
+                  # new_session's scope isn't what is tested here, and the server must die with the tests
+                  mock.patch.object(tmuxctl, "_scope_prefix", return_value=(None, "test")),
+                  mock.patch.object(tmuxctl.log, "warning")):
+            p.start()
+            cls.addClassCleanup(p.stop)
+        cls.addClassCleanup(test_tmuxctl.TmuxTest.kill_server, cls)
+        tmuxctl.new_session("orch-first", str(cls.dir), ["sleep", "100"], {})  # starts the server
+        cases = {t.case.__name__: t.case for t in vars(cls).values() if hasattr(t, "case")}
+        pool = ThreadPoolExecutor(len(cases))
+        cls.addClassCleanup(pool.shutdown)
+        cls.running = {name: pool.submit(cls.run_case, name, case) for name, case in cases.items()}
 
-    def client(self, n, *options):
-        """`orch attach` in a terminal: (its fd, a function returning all it was sent so far)."""
+    @classmethod
+    def run_case(cls, name, case):
+        for attempt in range(5):
+            self = cls(name)
+            self.prefix = f"{name.removeprefix('test_')[:20]}{attempt}"
+            try:
+                return case(self)
+            except TooSlow:
+                pass
+            finally:
+                self.doCleanups()
+        raise AssertionError("the machine is too busy for this case")
+
+    def session(self, n, *commands):
+        """Register session `n` of this case, with an open request for each command."""
+        with sessions.registry(self.cfg) as reg:
+            reg.append({"key": self.key(n), "kind": "tmux", "tmux": self.key(n), "sessionId": self.key(n), "name": n,
+                        "project": "demo-app", "cwd": str(self.dir), "status": "active"})
+        return [queue.create(self.cfg, "permission", self.key(n), "demo-app", tool="Bash", category="floor",
+                             rule="floor:push", input={"command": c}) for c in commands]
+
+    def tmux_session(self, n, *commands):
+        items = self.session(n, *commands)
+        tmuxctl.new_session(self.key(n), str(self.dir), ["sleep", "100"], {})
+        return items
+
+    def key(self, n):
+        return f"{self.prefix}-{n}"
+
+    def screen(self, times):
+        return [sys.executable, "-c", SCREEN, str(tmuxctl.PLUGIN_ROOT / "lib"), self.key("a"), *map(str, times)]
+
+    def terminal(self, argv, rows=24, columns=80):
+        """Run argv in a terminal: (its fd, a function returning all it was sent so far)."""
         master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-        child = subprocess.Popen([sys.executable, str(ORCH), "attach", f"key-{n}", *options], stdin=slave,
-                                 stdout=slave, stderr=slave, start_new_session=True,
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        child = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
                                  env={**os.environ, "TERM": "xterm-256color"})
         os.close(slave)
         got = []
@@ -717,124 +676,241 @@ class PtyTest(unittest.TestCase):
             reader.join(5)
             os.close(master)
         self.addCleanup(close)
-        wait_for(lambda: tmuxctl.attached(f"orch-{n}"))
         return master, lambda: b"".join(got).decode(errors="replace")
 
-    def status(self, n):
-        return queue.get(self.cfg, self.items[n]["id"])["status"]
+    def open(self, times):
+        """This case's session "a" on the screen, once it takes keys."""
+        fd, shown = self.terminal(self.screen(times))
+        self.wait(lambda: "later" in shown())
+        time.sleep(times[0] + 0.15)
+        return fd, shown
 
+    def client(self, n, *options):
+        """`orch attach` in a terminal."""
+        out = self.terminal([sys.executable, str(ORCH), "attach", self.key(n), *options], 30, 100)
+        self.wait(lambda: tmuxctl.attached(self.key(n)))
+        return out
+
+    def wait(self, condition):
+        return wait_for(condition, 30)
+
+    def get(self, item):
+        return queue.get(self.cfg, item["id"])
+
+    def status(self, item):
+        return self.get(item)["status"]
+
+    def press_until_decided(self, fd, item, key=b"a"):
+        """The key does work when pressed by itself, so what was ignored before was ignored for a reason."""
+        for _ in range(20):
+            os.write(fd, key)
+            time.sleep(0.45)
+            if self.status(item) == "decided":
+                return
+        self.fail("the key never counted")
+
+    # ------------------------------------------------ on a pty
+
+    @concurrently
+    def test_first_second_of_the_last_page_ignored(self):
+        item, = self.session("a", "x" * 1500)
+        fd, shown = self.open(REAL)
+        turned = time.monotonic()
+        os.write(fd, b" ")
+        self.wait(lambda: "page 2 of 2" in shown())
+        time.sleep(0.5)
+        os.write(fd, b"a")
+        if time.monotonic() - turned > 0.95:
+            raise TooSlow
+        time.sleep(0.6)
+        self.assertEqual(self.status(item), "pending")
+        self.press_until_decided(fd, item)
+
+    @concurrently
+    def test_held_key_does_not_reach_the_next_item(self):
+        first, second = self.session("a", "first", "second")
+        fd, shown = self.open(REAL)
+        os.write(fd, b"a")
+        self.wait(lambda: "2 of 2" in shown())
+        last = time.monotonic()
+        fast = last + REAL[0] + 0.4  # well past the first second of the second item
+        while last < fast + 0.5:  # as a keyboard repeats: 33 a second, then 10, slower than keys are read together
+            os.write(fd, b"a")
+            time.sleep(0.03 if last < fast else 0.1)
+            if time.monotonic() - last > REAL[1] - 0.1:
+                raise TooSlow  # a gap that long is a released key
+            last = time.monotonic()
+        self.assertEqual((self.status(first), self.status(second)), ("decided", "pending"))
+        time.sleep(0.4)
+        self.assertEqual(self.status(second), "pending")
+        self.press_until_decided(fd, second)  # released, and pressed again
+
+    @concurrently
+    def test_pasted_text_is_no_key(self):
+        item, = self.session("a", "git push")
+        fd, _ = self.open(SHORT)
+        for pasted in (b"\x1b[200~a\x1b[201~", b"aaa", b"x" * 4095 + b"a", b"\x1b[1;2a", b"\x1ba"):
+            os.write(fd, pasted)
+            time.sleep(0.25)
+            self.assertEqual(self.status(item), "pending", pasted[:20])
+        os.write(fd, b"\x1b[200~")  # in pieces
+        for piece in (b"a", b"a\x1b[20", b"1~"):
+            time.sleep(0.2)
+            os.write(fd, piece)
+        time.sleep(0.25)
+        self.assertEqual(self.status(item), "pending")
+        self.press_until_decided(fd, item)
+
+    @concurrently
+    def test_pasted_newline_does_not_submit_a_reason(self):
+        item, = self.session("a", "git push")
+        fd, shown = self.open(SHORT)
+        os.write(fd, b"d")
+        self.wait(lambda: "Reason" in shown())
+        for piece, then in ((b"\x1b[200~use\na P\x1b[31mR\r\x1b[201~", "use a P[31mR "), (b"one\rtwo", "one two"),
+                            (b"\x7f", "one tw"), (b"\x1b[D", ""), ("é".encode(), "one twé")):
+            os.write(fd, piece)
+            self.wait(lambda: shown().split("Reason")[-1].endswith(then))
+            time.sleep(0.05)
+        self.assertEqual(self.status(item), "pending")
+        self.assertNotIn("\x1b[31m", shown())
+        os.write(fd, b"\r")
+        self.wait(lambda: self.status(item) == "decided")
+        self.assertEqual(self.get(item)["decision"]["reason"], "use a P[31mR one twé")
+
+    @concurrently
+    def test_reason_can_be_cancelled(self):
+        item, = self.session("a", "git push")
+        fd, shown = self.open(SHORT)
+        for cancel in (b"\x1b", b"\x03"):
+            prompts, frames = shown().count("Reason"), shown().count(CLEAR)
+            os.write(fd, b"d")
+            self.wait(lambda: shown().count("Reason") > prompts)
+            os.write(fd, b"no")
+            self.wait(lambda: shown().endswith("no"))
+            time.sleep(0.05)
+            os.write(fd, cancel)
+            self.wait(lambda: shown().count(CLEAR) > frames)  # back at the item
+            time.sleep(0.4)
+        self.assertEqual(self.status(item), "pending")
+
+    # ------------------------------------------------ in tmux
+
+    @concurrently
     def test_attach_with_the_request_on_top(self):
+        other, = self.tmux_session("b", "push-from-b")
+        item, = self.tmux_session("a", "push-from-a")
         os.write(self.client("b")[0], b"x")
         fd, shown = self.client("a", "--request")
-        wait_for(lambda: "push-from-a" in shown() and "approve once" in shown())
+        self.wait(lambda: "push-from-a" in shown() and "approve once" in shown())
         self.assertNotIn("push-from-b", shown())
         time.sleep(1.1)
-        os.write(fd, b"a")
-        wait_for(lambda: self.status("a") == "decided")
-        self.assertEqual(queue.get(self.cfg, self.items["a"]["id"])["decision"]["by"], "user")
-        self.assertEqual(self.status("b"), "pending")
+        self.press_until_decided(fd, item)
+        self.assertEqual(self.get(item)["decision"]["by"], "user")
+        self.assertEqual(self.status(other), "pending")
 
+    @concurrently
     def test_f8_finds_the_session_it_was_pressed_in(self):
+        items = {n: self.tmux_session(n, *[f"push-from-{n}"] * (n != "c")) for n in "abc"}
         clients = {n: self.client(n) for n in "abc"}  # c was attached last
         for n in "ab":
             self.assertNotIn("push-from", clients[n][1]())
             os.write(clients[n][0], b"\x1b[19~")
-            wait_for(lambda: f"push-from-{n}" in clients[n][1]() and "deny with reason" in clients[n][1]())
+            self.wait(lambda: f"push-from-{n}" in clients[n][1]() and "deny with reason" in clients[n][1]())
         self.assertNotIn("push-from-b", clients["a"][1]())
+        fd, shown = clients["a"]
         time.sleep(1.1)
-        os.write(clients["a"][0], b"d")
-        wait_for(lambda: "Reason" in clients["a"][1]())
-        os.write(clients["a"][0], "not é yet".encode())
-        time.sleep(0.1)
-        os.write(clients["a"][0], b"\r")
-        wait_for(lambda: self.status("a") == "decided")
-        self.assertEqual(queue.get(self.cfg, self.items["a"]["id"])["decision"]["reason"], "not é yet")
-        self.assertEqual(self.status("b"), "pending")
+        os.write(fd, b"d")
+        self.wait(lambda: "Reason" in shown())
+        os.write(fd, "not é yet".encode())
+        self.wait(lambda: "yet" in shown())
+        time.sleep(0.05)
+        os.write(fd, b"\r")
+        self.wait(lambda: self.status(items["a"][0]) == "decided")
+        self.assertEqual(self.get(items["a"][0])["decision"]["reason"], "not é yet")
+        self.assertEqual(self.status(items["b"][0]), "pending")
         os.write(clients["c"][0], b"\x1b[19~")
-        wait_for(lambda: "Nothing needs you" in clients["c"][1]())
+        self.wait(lambda: "Nothing needs you" in clients["c"][1]())
 
+    @concurrently
     def test_drawn_characters_have_the_width_tmux_gives_them(self):
-        out = self.dir / "widths"
-        probe = f"""import os, re, sys, tty
+        out, probe = self.dir / "widths", self.dir / "probe.py"
+        probe.write_text(f"""import os, re, sys, tty
 sys.path.insert(0, {str(tmuxctl.PLUGIN_ROOT / "lib")!r})
 from orchagent import request_screen as r
 tty.setraw(0)
-chars = [c for c in map(chr, range(0x20, 0x110000)) if r.clean(c) == c]
+chars = [(c, r.char_width(c)) for c in map(chr, range(0x20, 0x110000)) if r.clean(c) == c]
+chars += [(c, 1) for c in r.PROSE + "\\u23ce\\u21aa"]  # the last two are the screen's own
 bad = []
 for i in range(0, len(chars), 200):
     part = chars[i:i + 200]  # each after a letter and after itself, in case it joins
-    os.write(1, "".join(f"\\r\\x1b[Ka{{c}}{{c}}\\x1b[6n" for c in part).encode())
+    os.write(1, "".join(f"\\r\\x1b[Ka{{c}}{{c}}\\x1b[6n" for c, _ in part).encode())
     got = b""
     while got.count(b"R") < len(part):
         got += os.read(0, 65536)
     columns = [int(x) - 1 for x in re.findall(rb";(\\d+)R", got)]
-    bad += [f"{{ord(c):x}}" for c, x in zip(part, columns) if x != 1 + 2 * r.char_width(c)]
-own = "\u23ce\u21aa\xb7"
-os.write(1, f"\\r\\x1b[K{{own}}\\x1b[6n".encode())
-if b";4R" not in os.read(0, 100):
-    bad.append("own")
+    bad += [f"{{ord(c):x}}" for (c, width), x in zip(part, columns) if x != 1 + 2 * width]
 with open({str(out) + "~"!r}, "w") as fh:
     fh.write(f"{{len(chars)}} {{' '.join(bad)}}")
 os.rename({str(out) + "~"!r}, {str(out)!r})
-"""
-        self.start([sys.executable, self.script("probe.py", probe)], "orch-w")
-        wait_for(out.exists, 30)
+""")
+        tmuxctl.new_session(self.key("a"), str(self.dir), [sys.executable, str(probe)], {})
+        wait_for(out.exists, 60)
         count, *bad = out.read_text().split()
         self.assertGreater(int(count), 100000)
         self.assertEqual(bad, [])
 
+    @concurrently
     def test_wide_symbols_cannot_push_the_command_off(self):
-        queue.create(self.cfg, "permission", "sid-c", "demo-app", tool="Bash", category="floor", rule="floor:push",
-                     input={"command": "DANGEROUS-PART; echo " + "\u270c" * 900})
-        with sessions.registry(self.cfg) as reg:
-            reg.sort(key=lambda e: e["key"] != "key-c")  # the screen shows the first session's
-        self.start(ARGV, "orch-s")  # 80x24
+        self.session("a", "DANGEROUS-PART; echo " + "\u270c" * 900)
+        tmuxctl.new_session(self.key("a"), str(self.dir), self.screen(SHORT), {})  # 80x24
         text = ""
         for page in range(1, 12):
-            text = wait_for(lambda: "later" in (t := tmuxctl.pane_text("orch-s")) and t != text and t)
+            text = self.wait(lambda: "later" in (t := tmuxctl.pane_text(self.key("a"))) and t != text and t)
             rows = text.split("\n")
             self.assertTrue(rows[0].strip().strip("\u270c"), text)  # the page's first row is still there
             if page == 1:
                 self.assertIn("needs your approval", rows[0])
                 self.assertIn("DANGEROUS-PART", rows[2])
-                time.sleep(1.2)
             if "[a] approve once" in text:
                 break
-            time.sleep(0.4)
-            tmuxctl.tmux("send-keys", "-t", "=orch-s:", "Space")
+            time.sleep(0.3)
+            tmuxctl.tmux("send-keys", "-t", f"={self.key('a')}:", "Space")
         else:
             self.fail("no last page")
 
+    @concurrently
     def test_paste_into_the_popup_is_no_key(self):
+        item, = self.tmux_session("a", "git push")
         fd, shown = self.client("a", "--request")
-        wait_for(lambda: "approve once" in shown())
+        self.wait(lambda: "approve once" in shown())
         time.sleep(1.2)
         for pasted in (b"\x1b[200~a\x1b[201~", b"\x1b[200~aaa\x1b[201~", b"aaa"):
             os.write(fd, pasted)
-            time.sleep(0.5)
-            self.assertEqual(self.status("a"), "pending", pasted)
-        os.write(fd, b"a")
-        wait_for(lambda: self.status("a") == "decided")
+            time.sleep(0.45)
+            self.assertEqual(self.status(item), "pending", pasted)
+        self.press_until_decided(fd, item)
 
+    @concurrently
     def test_popup_belongs_to_its_client_not_the_last_used_session(self):
+        for n in "ab":
+            self.tmux_session(n, f"push-from-{n}")
         clients = {n: self.client(n) for n in "ab"}
-        tty = tmuxctl.tmux("list-clients", "-t", "=orch-a", "-F", "#{client_tty}")[1].strip()
-        os.write(clients["b"][0], b"x")  # b is the session used last
-        wait_for(lambda: "x" in tmuxctl.pane_text("orch-b"))
-        popup = subprocess.Popen([*tmuxctl._command(["display-popup", "-c", tty, "-t", "=orch-a:", "-w", "90%", "-E",
-                                                      f"'{ORCH}' request"])],
+        tty = tmuxctl.tmux("list-clients", "-t", f"={self.key('a')}", "-F", "#{client_tty}")[1].strip()
+        os.write(clients["b"][0], b"x")  # b is used after a
+        self.wait(lambda: "x" in tmuxctl.pane_text(self.key("b")))
+        popup = subprocess.Popen(tmuxctl._command(["display-popup", "-c", tty, "-t", f"={self.key('a')}:", "-w", "90%",
+                                                   "-E", f"'{ORCH}' request"]),
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(popup.wait)
         self.addCleanup(popup.kill)
-        wait_for(lambda: "approve once" in clients["a"][1]())
+        self.wait(lambda: "approve once" in clients["a"][1]())
         self.assertIn("push-from-a", clients["a"][1]())
 
     def test_current_session_needs_this_server(self):
-        with mock.patch.dict(os.environ):
-            os.environ.pop("TMUX", None)
-            self.assertIsNone(tmuxctl.current_session())
-            os.environ["TMUX"] = "/tmp/tmux-0/default,1,0"  # another server's session 0
-            self.assertIsNone(tmuxctl.current_session())
+        for value in ("", "/tmp/tmux-0/default,1,0"):  # none, and another server's session 0
+            with mock.patch.dict(os.environ, {"TMUX": value}):
+                self.assertIsNone(tmuxctl.current_session())
 
 
 if __name__ == "__main__":

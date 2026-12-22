@@ -24,11 +24,20 @@ MODES = "\x1b[?7l\x1b[?2004h"       # no wrapping by the terminal; mark pasted t
 MODES_OFF = b"\x1b[?2004l\x1b[?7h"
 MIN_WIDTH, MIN_ROWS = 50, 3   # below this the keys, or a useful part of a page, would not fit
 SIGNALS = (signal.SIGHUP, signal.SIGTERM)
+# drawn in prose. Elsewhere they are codes: in a command, `“` or `—` could pass for `"` or `-`
+PROSE = "–—‘’“”…•·→×≤≥"
 # letters that join into one syllable (Hangul Jamo) or are blank (fillers)
 NO_WIDTH = {*range(0x1100, 0x1200), *range(0xA960, 0xA980), *range(0xD7B0, 0xD800), 0x3164, 0xFFA0}
 
 
 # ---------------------------------------------------------------- text
+
+class Prose(str):
+    """Text written to be read, not run: a reason or a question."""
+
+
+SEPARATOR = Prose(" · ")
+
 
 def char_width(char: str) -> int:
     """The columns of a character that is drawn as itself; 0 for one that is shown as its code. Only characters whose
@@ -56,9 +65,10 @@ def clean(text: str) -> str:
     return "".join(c if c == "\n" or char_width(c) else _escape(c) for c in str(text))
 
 
-def _cells(text):
+def _cells(text, prose=False):
     """One line of text as (what is drawn, its columns, whether it is a code)."""
-    return [(c, char_width(c), False) if char_width(c) else (_escape(c), len(_escape(c)), True) for c in text]
+    return [(c, char_width(c) or 1, False) if char_width(c) or prose and c in PROSE else
+            (_escape(c), len(_escape(c)), True) for c in text]
 
 
 def _drawn(cells):
@@ -73,16 +83,14 @@ def _drawn(cells):
 
 
 def _rows(text, width):
-    """`text` (or a list of texts, drawn with " · " between them) as rows of at most `width` columns. The first column
+    """`text` (or a list of texts, drawn one after another) as rows of at most `width` columns. The first column
     is the screen's own: "⏎" is a line break in the text, "↪" a wrapped row, so no text can pass for another
     field."""
     lines = [[]]
-    for n, part in enumerate(text if isinstance(text, list) else [text]):
-        if n:
-            lines[-1] += [(c, 1, False) for c in " · "]
-        first, *more = str(part).split("\n")
-        lines[-1] += _cells(first)
-        lines += map(_cells, more)
+    for part in text if isinstance(text, list) else [text]:
+        first, *more = [_cells(line, isinstance(part, Prose)) for line in str(part).split("\n")]
+        lines[-1] += first
+        lines += more
     rows = []
     for n, line in enumerate(lines):
         mark, row, used = "⏎" if n else " ", [], 1
@@ -101,14 +109,14 @@ def _fields(item):
     where = [f"Folder: {item['cwd']}"] if item.get("cwd") else []
     where += [f"Branch: {item['branch']}"] if item.get("branch") else []
     why = (item.get("escalation") or {}).get("why")
-    why = [f"Why: {why}", ""] if why else []
-    head = [item.get("project") or "-", item["id"]]
+    why = [Prose(f"Why: {why}"), ""] if why else []
+    head = [item.get("project") or "-", SEPARATOR, item["id"], SEPARATOR]
     if item.get("type") == "question":
-        options = [f"{n}. {o}" for n, o in enumerate(item.get("options") or [], 1)]
-        more = [f"{label}: {item[key]}" for label, key in (("Recommended", "recommend"), ("Meanwhile", "meanwhile"))
-                if item.get(key)]
-        return [[*head, "has a question" + (" (urgent)" if item.get("urgent") else "")], "", item.get("question") or "",
-                "", *options, *([""] if options else []), *why, *more, *where]
+        options = [Prose(f"{n}. {o}") for n, o in enumerate(item.get("options") or [], 1)]
+        more = [Prose(f"Recommended: {item['recommend']}")] if item.get("recommend") else []  # one of the options
+        more += [f"Meanwhile: {item['meanwhile']}"] if item.get("meanwhile") else []
+        return [[*head, "has a question" + (" (urgent)" if item.get("urgent") else "")], "",
+                Prose(item.get("question") or ""), "", *options, *([""] if options else []), *why, *more, *where]
     given = item.get("input")
     given = dict(given) if isinstance(given, dict) else {"input": given}
     tool = f"Tool: {item.get('tool')}"
@@ -119,7 +127,7 @@ def _fields(item):
     if item.get("reviewSummary") or item.get("review"):
         review = [f"Changed code: {item.get('reviewSummary') or ''}"]
         for r in item.get("review") or []:
-            review.append(f"- {r.get('file')}{':%s' % r['line'] if r.get('line') else ''}: {r.get('why')}")
+            review.append([f"- {r.get('file')}{':%s' % r['line'] if r.get('line') else ''}: ", Prose(r.get("why"))])
             review += [f"    {r['text']}"] if r.get("text") else []
             if r.get("length"):
                 review.append(f"    (cut: {len(r['text'])} of {r['length']} characters shown)")
