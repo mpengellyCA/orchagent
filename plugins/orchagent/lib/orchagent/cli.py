@@ -1,5 +1,6 @@
 """`orch`: the command line for managed sessions (child commands) and the master (master commands)."""
 import argparse
+import functools
 import json
 import os
 import shutil
@@ -167,7 +168,21 @@ def cmd_whoami(cfg, a):
 
 # ---------------------------------------------------------------- master commands
 
+def _by(a):
+    """Whose decision it is. What Claude runs is the master's, unless it uses the verb that Claude Code asks the user
+    to confirm: the master's folder allows `orch decide` and `orch answer` without a prompt."""
+    if a.cmd.startswith("user-"):
+        return "user"
+    if not sessions.in_claude():
+        return a.by or "user"
+    if a.by == "user":
+        raise ValueError(f"Claude can't record the user's own decision with --by user. When they told you theirs, use "
+                         f"`orch user-{a.cmd}` without --by: Claude Code asks them to confirm it")
+    return "master"
+
+
 def cmd_decide(cfg, a):
+    by = _by(a)
     reason = " ".join(a.reason).strip()
     if a.action == "escalate":
         queue.escalate(cfg, a.id, reason or "needs the user", by="master")
@@ -175,8 +190,8 @@ def cmd_decide(cfg, a):
             f"Push one notification to {cfg.user_name} with the id, project and question." if cfg.push else
             _cannot_notify(cfg) or f"orchAgent is notifying {cfg.user_name}: don't send a notification yourself."))
         return
-    item = apply_decision(cfg, a.id, a.action, a.scope, a.by, reason, rev=a.version)
-    print(f"{a.id}: {a.action} ({a.scope}, by {a.by}); {item.get('project') or ''} session: {item['delivery']}")
+    item = apply_decision(cfg, a.id, a.action, a.scope, by, reason, rev=a.version)
+    print(f"{a.id}: {a.action} ({a.scope}, by {by}); {item.get('project') or ''} session: {item['delivery']}")
 
 
 def _cannot_notify(cfg):
@@ -192,7 +207,7 @@ def _cannot_notify(cfg):
 
 
 def cmd_answer(cfg, a):
-    item = apply_answer(cfg, a.id, " ".join(a.text).strip(), a.by)
+    item = apply_answer(cfg, a.id, " ".join(a.text).strip(), _by(a))
     print(f"{a.id}: answered; session: {item['delivery']}")
 
 
@@ -441,6 +456,9 @@ def cmd_send(cfg, a):
 
 def cmd_launch(cfg, a):
     from . import launcher
+    if a.permission in ("bypassPermissions", "dontAsk") and sessions.in_claude():
+        raise ValueError(f"Claude can't launch a session in {a.permission}: its requests would reach nobody. Leave "
+                         "--permission out, or ask the user to run it with `orchagent launch` in their own terminal")
     try:
         e = launcher.launch(cfg, a.project, " ".join(a.task), name=a.name,
                             permission=a.permission, model=a.model, rc=a.rc)
@@ -610,8 +628,9 @@ def cmd_setup(a):
 # ---------------------------------------------------------------- parser
 
 def parser(prog="orch"):
-    p = argparse.ArgumentParser(prog=prog, description="orchAgent: Mission Control for Claude Code sessions.")
-    sub = p.add_subparsers(dest="cmd")
+    exact = functools.partial(argparse.ArgumentParser, allow_abbrev=False)
+    p = exact(prog=prog, description="orchAgent: Mission Control for Claude Code sessions.")
+    sub = p.add_subparsers(dest="cmd", parser_class=exact)
     for verb, help in (("status", "what you're doing now"), ("waiting", "something is pending, work continues"),
                        ("blocked", "fully stopped"), ("done", "a milestone is finished, with numbers"),
                        ("report", "a long report; `orch report -` reads stdin")):
@@ -628,17 +647,24 @@ def parser(prog="orch"):
     sub.add_parser("leave", help="stop being managed")
     sub.add_parser("whoami", help="this session's id and managed state")
 
-    s = sub.add_parser("decide", help="master: decide or escalate a queued item")
-    s.add_argument("id")
-    s.add_argument("action", choices=("allow", "deny", "escalate"))
-    s.add_argument("--scope", choices=("once", "session"), default="once")
-    s.add_argument("--by", choices=("master", "user"), default="master")
-    s.add_argument("--version", type=int, help="which version of a request that changed (see orch pending) is approved")
-    s.add_argument("reason", nargs="*")
-    s = sub.add_parser("answer", help="master: answer a queued question")
-    s.add_argument("id")
-    s.add_argument("text", nargs="+")
-    s.add_argument("--by", choices=("master", "user"), default="master")
+    by = "whose it is: the master's when Claude runs this, else yours"
+    for verb, help in (("decide", "decide or escalate a queued item"),
+                       ("user-decide", "master: record what the user decided; Claude Code asks them to confirm")):
+        s = sub.add_parser(verb, help=help)
+        s.add_argument("id")
+        s.add_argument("action", choices=("allow", "deny", "escalate"))
+        s.add_argument("--scope", choices=("once", "session"), default="once")
+        if verb == "decide":
+            s.add_argument("--by", choices=("master", "user"), help=by)
+        s.add_argument("--version", type=int, help="which version of a request that changed (see orch pending) is approved")
+        s.add_argument("reason", nargs="*")
+    for verb, help in (("answer", "answer a queued question"),
+                       ("user-answer", "master: record the user's answer; Claude Code asks them to confirm")):
+        s = sub.add_parser(verb, help=help)
+        s.add_argument("id")
+        s.add_argument("text", nargs="+")
+        if verb == "answer":
+            s.add_argument("--by", choices=("master", "user"), help=by)
     s = sub.add_parser("delegate", help="master: record, list or revoke a per-project delegation")
     s.add_argument("project", nargs="?")
     s.add_argument("rule", nargs="*")
@@ -699,7 +725,7 @@ def parser(prog="orch"):
 
 COMMANDS = {"status": cmd_report, "waiting": cmd_report, "blocked": cmd_report, "done": cmd_report,
             "report": cmd_report, "ask": cmd_ask, "join": cmd_join, "leave": cmd_leave, "whoami": cmd_whoami,
-            "decide": cmd_decide, "answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending, "watch": cmd_watch, "watchd": cmd_watchd,
+            "decide": cmd_decide, "answer": cmd_answer, "user-decide": cmd_decide, "user-answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending, "watch": cmd_watch, "watchd": cmd_watchd,
             "relay": cmd_relay, "launch": cmd_launch, "send": cmd_send, "expect": cmd_expect, "retire": cmd_retire, "service": cmd_service,
             "attach": cmd_attach, "request": cmd_request, "snapshot": cmd_snapshot, "_exec": _exec}
 

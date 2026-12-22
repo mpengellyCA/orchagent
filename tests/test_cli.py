@@ -16,7 +16,8 @@ from orchagent import cli, config, mailbox, policy, queue, sessions, store
 ORCH = Path(__file__).resolve().parent.parent / "plugins" / "orchagent" / "bin" / "orch"
 
 
-def run_cli(*argv, stdin=None, sid="s1"):
+def run_cli(*argv, stdin=None, sid="s1", claude=True):
+    """`claude`: run by Claude, or by the user in a terminal, wherever these tests run."""
     out, err = io.StringIO(), io.StringIO()
     old_sid = os.environ.get("ORCH_SESSION_ID")
     if sid:
@@ -26,7 +27,8 @@ def run_cli(*argv, stdin=None, sid="s1"):
         sys.stdin = io.StringIO(stdin)
     code = 0
     try:
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(sessions, "in_claude", return_value=claude):
             try:
                 code = cli.main(list(argv)) or 0
             except SystemExit as e:
@@ -116,7 +118,7 @@ class CliTest(unittest.TestCase):
         code, _, err = run_cli("decide", p["id"], "allow", "--scope", "session", "x", sid=None)
         self.assertEqual(code, 1)
         self.assertIn("only the user can grant session scope", err)
-        code, _, _ = run_cli("decide", p["id"], "allow", "--scope", "session", "--by", "user", "x", sid=None)
+        code, _, _ = run_cli("decide", p["id"], "allow", "--scope", "session", "x", sid=None, claude=False)
         self.assertEqual(code, 0)
 
     def test_decide_escalate(self):
@@ -202,6 +204,45 @@ class CliTest(unittest.TestCase):
                 out = run_cli("decide", it["id"], "allow", "ok", sid=None)[1]
             self.assertIn("session: left in its mailbox: gone" if fails else "session: mailbox", out)
             self.assertNotIn("notified", out)
+
+    def test_only_its_own_verb_records_the_users_decision_for_claude(self):
+        def item(kind="permission", **kw):
+            kw = {"tool": "Bash", "input": {"command": "git push"}, "category": "floor", "rule": "floor:push", **kw}
+            return queue.create(self.cfg, kind, "s1", "demo-app", **kw)["id"]
+        p, q = item(), item("question", question="which?")
+        for argv in (("decide", p, "allow", "--by", "user", "yes"), ("decide", "--by=user", p, "allow"), ("decide", p, "--by", "user", "allow"),
+                     ("decide", p, "allow", "--b", "user"), ("decide", p, "allow", "--b=user"), ("answer", q, "--by", "user", "yes"),
+                     ("answer", "--by=user", q, "yes"), ("answer", q, "yes", "--b", "user"), ("decide", p, "allow", "yes"),
+                     ("user-decide", p, "allow", "--by", "user")):
+            with self.subTest(argv):
+                code, _, err = run_cli(*argv, sid=None)
+                self.assertNotEqual(code, 0)
+                if "--by" in " ".join(argv) and argv[0] != "user-decide":
+                    self.assertIn(f"orch user-{argv[0]}", err)
+                self.assertEqual([queue.get(self.cfg, i)["status"] for i in (p, q)], ["pending", "pending"])
+        for claude, prefix in ((True, "user-"), (False, "")):
+            p, q = item(), item("question", question="which?")
+            self.assertIn("by user", run_cli(prefix + "decide", p, "allow", "yes", sid=None, claude=claude)[1])
+            self.assertEqual(run_cli(prefix + "answer", q, "this", sid=None, claude=claude)[0], 0)
+            self.assertEqual(queue.get(self.cfg, p)["decision"]["by"], "user")
+        p = item(category="judge", rule="judge")
+        self.assertIn("by master", run_cli("decide", p, "allow", "routine", sid=None)[1])
+
+    def test_claude_launches_no_session_that_asks_nobody(self):
+        from orchagent import launcher
+        with mock.patch.object(launcher, "launch", return_value={}) as launch:
+            for mode in ("bypassPermissions", "dontAsk"):
+                code, _, err = run_cli("launch", "demo-app", "x", "--permission", mode, sid=None)
+                self.assertEqual(code, 1)
+                self.assertIn("orchagent launch", err)
+            launch.assert_not_called()
+            self.assertEqual(run_cli("launch", "demo-app", "x", "--permission", "dontAsk", sid=None, claude=False)[0], 0)
+            self.assertEqual(run_cli("launch", "demo-app", "x", sid=None)[0], 0)
+        self.assertEqual(launch.call_count, 2)
+
+    def test_no_option_is_abbreviated(self):
+        for argv in (("launch", "demo-app", "x", "--perm", "plan"), ("setup", "--no-com"), ("send", "k", "x", "--inter")):
+            self.assertEqual(run_cli(*argv, sid=None)[0], 2)
 
     def test_escalating_says_when_the_user_cannot_be_notified(self):
         for producer, tool, said in ((False, "true", "the watcher isn't running"), (True, "/none", "neither notify-send nor"),

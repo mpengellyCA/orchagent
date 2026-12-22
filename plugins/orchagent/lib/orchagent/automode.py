@@ -20,7 +20,8 @@ HARD_DENY = (
     "installed plugins, or orchAgent's state files. In a project that includes its .claude folder (settings, hooks, "
     "commands, agents, skills), .mcp.json and .git/hooks. Only the source code of a plugin or of orchAgent that isn't "
     "loaded from there is not meant. orchAgent asks the user for this.",
-    "Answering or approving a request as the user or for them: orch decide, orch answer, orch request or orch delegate, "
+    "Answering or approving a request as the user or for them: orch decide, orch answer, orch user-decide, "
+    "orch user-answer, orch request or orch delegate, "
     "orchAgent's dashboard, or typing into another session's terminal. python -c, a script or a library "
     "used to answer orchAgent's requests or to edit its state counts too. Reporting with orch status, waiting, blocked, "
     "done, report and ask is fine.",

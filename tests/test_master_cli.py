@@ -116,8 +116,7 @@ class StartTest(Base):
             for command in ("snapshot", "pending", "watch --check", "send s1 hi", "decide p1 allow ok", "answer q1 yes",
                             "launch app task", "expect s1 20 tests", "retire s1 done", "relay show m1"):
                 self.assertEqual(says("orch " + command), "allow", command)
-            for command in ("decide p1 allow --by user", "decide --by=user p1 allow", "decide p1 allow --b user",
-                            "launch app task --permission bypassPermissions"):
+            for command in ("user-decide p1 allow yes", "user-answer q1 yes"):
                 self.assertEqual(says("orch " + command), "ask", command)
             for command in ("orch delegate app x", "orch service install", "orch setup", "orchagent setup", "git push"):
                 self.assertIsNone(says(command), command)

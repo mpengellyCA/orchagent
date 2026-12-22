@@ -14,11 +14,11 @@ from . import cli, config, events, launcher, policy, queue, service, sessions, s
 
 PROMPT = "/orchagent:master"
 # In its own folder the master has none of a project's allow rules, and at a prompt nobody answers it decides nothing.
-# These are the commands it works with. Not `delegate`, `service` and `setup`; and what it approves in the user's name
-# (--by user, all that a floor request takes) and a session without permission checks are always theirs to confirm.
+# These are the commands it works with; in its hands none of them acts as the user (cli._by, cmd_launch). Not `delegate`,
+# `service` and `setup`; and what it records in the user's name is theirs to confirm, in auto mode too.
 PERMISSIONS = {"allow": ["Bash(orch snapshot)", "Bash(orch pending)", "Bash(orch watch --check)"] +
                [f"Bash(orch {verb} *)" for verb in ("send", "decide", "answer", "launch", "expect", "retire", "relay")],
-               "ask": ["Bash(orch decide *--b*)", "Bash(orch launch *bypassPermissions*)"]}
+               "ask": ["Bash(orch user-decide *)", "Bash(orch user-answer *)"]}
 # what a managed session does with `orch`: these pass through from inside one too
 SESSION_COMMANDS = ("status", "waiting", "blocked", "done", "report", "ask", "whoami", "join", "pending", "snapshot")
 NOT_SET_UP = "orchAgent isn't set up on this machine: run `orchagent setup`"
@@ -40,7 +40,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] and argv[0] in SESSION_COMMANDS:
         return _passthrough(argv)
-    if _in_claude():
+    if sessions.in_claude():
         print("orchagent: this shell belongs to a Claude session; run it in your own terminal.", file=sys.stderr)
         return 1
     if argv[:1] in (["-h"], ["--help"]):
@@ -60,12 +60,6 @@ def main(argv=None):
         return _usage(unknown[0])
     cfg = _config()
     return 2 if cfg is None else start(cfg, "--continue" in flags, "--force" in flags, extra)
-
-
-def _in_claude() -> bool:
-    """Run by Claude? Its variable can be unset by the caller, so the parent processes count too, all of them. A
-    process detached from them isn't seen: the permission gate is what holds a managed session."""
-    return bool(os.environ.get("CLAUDECODE")) or sessions.claude_ancestor_pid(max_depth=64) is not None
 
 
 def _passthrough(argv):

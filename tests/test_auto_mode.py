@@ -1063,11 +1063,11 @@ class SameCallTest(AutoBase):
         f.write_text("2")
         self.pre(self.event("python3 job.py"))
         self.assertIn("version 1", run_cli("pending", sid=None)[1])
-        code, out, err = run_cli("decide", "p1", "allow", "--by", "user", "yes", sid=None)
+        code, out, err = run_cli("user-decide", "p1", "allow", "yes", sid=None)
         self.assertNotEqual(code, 0)
-        self.assertTrue(err.startswith("orch decide: tell alice what changed and ask again"), err)
+        self.assertTrue(err.startswith("orch user-decide: tell alice what changed and ask again"), err)
         self.assertIn("--version 1", err)
-        self.assertEqual(run_cli("decide", "p1", "allow", "--by", "user", "--version", "1", "yes", sid=None)[0], 0)
+        self.assertEqual(run_cli("user-decide", "p1", "allow", "--version", "1", "yes", sid=None)[0], 0)
 
     def test_modules_folders_and_variables(self):
         home = self.t.root / "h"

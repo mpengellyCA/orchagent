@@ -443,6 +443,12 @@ def claude_ancestor_pid(max_depth=6):
     return None
 
 
+def in_claude() -> bool:
+    """Run by Claude? Its variable can be unset by the caller, so the parent processes count too, all of them. A
+    process detached from them isn't seen: the permission gate is what holds a managed session."""
+    return bool(os.environ.get("CLAUDECODE")) or claude_ancestor_pid(max_depth=64) is not None
+
+
 def is_print_mode(argv) -> bool:
     """True for a `claude -p` / `--print` command line: a headless run with no human at the keyboard."""
     if not argv or "claude" not in os.path.basename(argv[0]) and not any("claude" in a for a in argv[:2]):

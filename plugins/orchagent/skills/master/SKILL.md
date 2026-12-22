@@ -141,11 +141,11 @@ be a real decision. Apply, in order:
 4. Every deny names an alternative ("instead, write to build/ inside the repo").
 
 If you find yourself approving the same kind of routine call again and again, tell the user once and
-propose a rule for their `policy.toml` (name, category, pattern); don't add it yourself.
+suggest a rule for their `policy.toml` (name, category, pattern); don't add it yourself.
 
 You only ever grant `once` (the exact call, used by the child's retry). `--scope session` is the user's
-alone: use `--by user --scope session` only when the user explicitly told you to, for that exact command,
-and never for a floor item. Worked examples: `references/judging.md`.
+alone: `orch user-decide … --scope session` only when they told you to, for that exact command, never for a
+floor item. Worked examples: `references/judging.md`.
 
 Questions: answer from known context (the plan, the user's earlier messages, a file you can point to,
 delegations) and quote it. If the answer takes investigation, tell the session to find out and report back. If the answer is a judgment call the user would want to make, escalate. Never invent a preference.
@@ -156,9 +156,10 @@ delegations) and quote it. If the answer takes investigation, tell the session t
 2. **orchAgent notifies the user itself**: a Kitty tab with the request and one desktop notification, or the
    status bar (`p42 needs you: F8`) if they are looking at that session. Don't push, unless the command prints "Push one
    notification": then read "Pushing" in `references/judging.md`.
-3. Add the item to the briefing's attention list.
+3. Add it to the briefing's attention list.
 4. When the user answers here or by Remote Control, record it:
-   `orch decide <id> allow|deny --by user "<their words>"` or `orch answer <id> --by user "<their words>"`.
+   `orch user-decide <id> allow|deny "<their words>"` or `orch user-answer <id> "<their words>"`. Claude Code
+   has them confirm.
    The request screen and the dashboard record it themselves.
 
 A floor or auto-mode item still open after 60 s, and a `blocked` report, reach the user without you: settle what you can at once.

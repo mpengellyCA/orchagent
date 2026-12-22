@@ -51,7 +51,7 @@ class SkillsTest(unittest.TestCase):
         from orchagent import cli
         known = set(cli.COMMANDS) | {"setup", "service"}
         for p in SKILLS.rglob("*.md"):
-            for cmd in re.findall(r"`orch ([a-z]+)", p.read_text()):
+            for cmd in re.findall(r"`orch ([a-z-]+)", p.read_text()):
                 with self.subTest(file=p.name, cmd=cmd):
                     self.assertIn(cmd, known)
 
