@@ -12,6 +12,8 @@ from pathlib import Path
 from . import cli, config, events, launcher, queue, service, sessions, store
 
 PROMPT = "/orchagent:master"
+# what a managed session does with `orch`: these pass through from inside one too
+SESSION_COMMANDS = ("status", "waiting", "blocked", "done", "report", "ask", "whoami", "join", "pending", "snapshot")
 NOT_SET_UP = "orchAgent isn't set up on this machine: run `orchagent setup`"
 HELP = """usage: orchagent [--continue] [--force] [-- CLAUDE_OPTIONS...]
        orchagent COMMAND [ARGS...]
@@ -29,7 +31,9 @@ The master runs in <state_dir>/master. Claude Code asks once whether you trust t
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if os.environ.get("CLAUDECODE"):
+    if argv[:1] and argv[0] in SESSION_COMMANDS:
+        return _passthrough(argv)
+    if _in_claude():
         print("orchagent: this shell belongs to a Claude session; run it in your own terminal.", file=sys.stderr)
         return 1
     if argv[:1] in (["-h"], ["--help"]):
@@ -38,9 +42,7 @@ def main(argv=None):
     if argv and argv[0] not in ("--continue", "--force", "--"):
         if argv[0].startswith("-"):
             return _usage(argv[0])
-        if argv[0] != "setup" and _config() is None:
-            return 2
-        return cli.main(argv)
+        return _passthrough(argv)
     split = argv.index("--") if "--" in argv else len(argv)
     flags, extra = argv[:split], argv[split + 1:]
     unknown = [a for a in flags if a not in ("--continue", "--force")]
@@ -48,6 +50,18 @@ def main(argv=None):
         return _usage(unknown[0])
     cfg = _config()
     return 2 if cfg is None else start(cfg, "--continue" in flags, "--force" in flags, extra)
+
+
+def _in_claude() -> bool:
+    """Run by Claude? Its variable can be unset by the caller, so the parent processes count too, all of them. A
+    process detached from them isn't seen: the permission gate is what holds a managed session."""
+    return bool(os.environ.get("CLAUDECODE")) or sessions.claude_ancestor_pid(max_depth=64) is not None
+
+
+def _passthrough(argv):
+    if argv[0] != "setup" and _config() is None:
+        return 2
+    return cli.main(argv)
 
 
 def _usage(arg):
@@ -138,23 +152,26 @@ def _where(pid) -> str:
     try:
         tty = os.readlink(proc / "fd" / "0")
         if tty.startswith(("/dev/pts/", "/dev/tty")):
-            terminal = f"terminal {tty}"
+            terminal = f"terminal {tty}{_window(proc)}"
     except OSError:
         pass
-    try:
-        env = dict(v.split("=", 1) for v in (proc / "environ").read_bytes().decode(errors="replace").split("\0")
-                   if "=" in v)
-    except OSError:
-        env = {}
-    if env.get("TMUX"):
-        terminal += " (in tmux)"
-    elif env.get("KITTY_WINDOW_ID"):
-        terminal += f" (Kitty window {env['KITTY_WINDOW_ID']})"
     try:
         folder = os.readlink(proc / "cwd")
     except OSError:
         folder = "an unknown folder"
     return f"Claude process {pid} in {folder}, {terminal}"
+
+
+def _window(proc) -> str:
+    """Which tmux or Kitty window the process's terminal is, from its environment."""
+    try:
+        env = dict(v.split("=", 1) for v in (proc / "environ").read_bytes().decode(errors="replace").split("\0")
+                   if "=" in v)
+    except OSError:
+        return ""
+    if env.get("TMUX"):
+        return " (in tmux)"
+    return f" (Kitty window {env['KITTY_WINDOW_ID']})" if env.get("KITTY_WINDOW_ID") else ""
 
 
 # ---------------------------------------------------------------- installing the command

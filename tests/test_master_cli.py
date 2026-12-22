@@ -19,6 +19,18 @@ with open(os.environ["FAKE_CLAUDE_LOG"], "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "pid": os.getpid(),
                          "kitty": os.environ.get("KITTY_LISTEN_ON")}) + "\\n")
 """
+# The tests may themselves run under Claude. This forks and lets the parent exit, so the command's ancestors are
+# this helper and init (or systemd), as from the user's own terminal.
+DETACH = """
+import json, os, subprocess, sys, time
+parent = os.getpid()
+if os.fork():
+    os._exit(0)
+while os.getppid() == parent:
+    time.sleep(0.005)
+r = subprocess.run(sys.argv[1:], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=50)
+json.dump([r.returncode, r.stdout, r.stderr], sys.stdout)
+"""
 
 
 class Base(unittest.TestCase):
@@ -39,9 +51,12 @@ class Base(unittest.TestCase):
         self.env.update(HOME=str(self.home), FAKE_CLAUDE_LOG=str(self.log), ORCH_CONFIG=str(self.t.path),
                         PATH=os.pathsep.join([str(fake.parent), os.environ["PATH"]]))
 
-    def run_cmd(self, *args, exe=ORCHAGENT, env=None, cwd=None):
-        return subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=60,
-                              env={**self.env, **(env or {})}, cwd=cwd or self.root)
+    def run_cmd(self, *args, exe=ORCHAGENT, env=None, under=()):
+        """Run it as from a terminal of the user's; `under`: a chain of parent processes for it."""
+        argv = [*map(str, under), str(exe), *args]
+        r = subprocess.run([sys.executable, "-c", DETACH, *argv], capture_output=True, text=True, timeout=60,
+                           env={**self.env, **(env or {})}, cwd=self.root)
+        return subprocess.CompletedProcess(argv, *json.loads(r.stdout))
 
     def calls(self):
         return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
@@ -52,9 +67,9 @@ class Base(unittest.TestCase):
         d.mkdir(parents=True)
         (d / "0b9c.jsonl").write_text("{}\n")
 
-    def process(self, stdin=subprocess.DEVNULL):
+    def process(self, stdin=subprocess.DEVNULL, **env):
         """A running process, standing in for a master's Claude."""
-        p = subprocess.Popen(["sleep", "60"], cwd=self.root, stdin=stdin)
+        p = subprocess.Popen(["sleep", "60"], cwd=self.root, stdin=stdin, env={**self.env, **env})
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         return p.pid, sessions.process_started(p.pid)
@@ -107,13 +122,42 @@ class StartTest(Base):
         self.assertIn("no earlier master conversation", r.stdout)
 
     def test_refuses_inside_claude(self):
-        for args in ((), ("--continue",), ("pending",), ("--help",)):
+        for args in ((), ("--continue",), ("setup",), ("--help",)):
             r = self.run_cmd(*args, env={"CLAUDECODE": "1"})
             self.assertEqual(r.returncode, 1, args)
             self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
             self.assertIn("your own terminal", r.stderr)
         self.assertEqual(self.calls(), [])
         self.assertFalse(self.folder.exists())
+
+    def stand_in(self):
+        """A parent process that looks like Claude, with shells between it and the command."""
+        script = self.root / "standin" / "claude"
+        script.parent.mkdir(exist_ok=True)
+        script.write_text("import subprocess, sys\nsys.exit(subprocess.run(sys.argv[1:]).returncode)\n")
+        return [sys.executable, script] + ["/bin/sh", "-c", '"$@"; exit $?', "sh"] * 8
+
+    def test_refuses_under_claude_without_its_variable(self):
+        under = self.stand_in()
+        for args in ((), ("--continue",), ("--force",), ("setup",), ("delegate", "--list"), ("attach", "x"), ("watch",),
+                     ("--help",)):
+            r = self.run_cmd(*args, under=under)
+            self.assertEqual(r.returncode, 1, (args, r.stdout, r.stderr))
+            self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+            self.assertIn("your own terminal", r.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(self.folder.exists())
+
+    def test_a_session_may_use_its_own_commands(self):
+        under = self.stand_in()
+        for env in ({}, {"CLAUDECODE": "1"}):
+            r = self.run_cmd("pending", under=under, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for cmd in ("status", "waiting", "blocked", "done", "report", "ask", "whoami", "join", "pending",
+                        "snapshot"):
+                r = self.run_cmd(cmd, "--help", under=under, env=env)
+                self.assertEqual(r.returncode, 0, (cmd, r.stderr))
+                self.assertIn(f"usage: orch {cmd}", r.stdout)
 
     def test_not_set_up(self):
         for args in ((), ("--continue",), ("pending",)):
@@ -123,8 +167,7 @@ class StartTest(Base):
         self.assertEqual(self.calls(), [])
 
     def test_claude_not_found(self):
-        r = subprocess.run([sys.executable, str(ORCHAGENT)], capture_output=True, text=True, timeout=60,
-                           env={**self.env, "PATH": str(self.root / "nowhere")})
+        r = self.run_cmd(under=[sys.executable], env={"PATH": str(self.root / "nowhere")})
         self.assertEqual(r.returncode, 2)
         self.assertIn("can't find `claude`", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
@@ -167,9 +210,16 @@ class LiveMasterTest(Base):
         ours, theirs = os.openpty()
         self.addCleanup(os.close, ours)
         self.addCleanup(os.close, theirs)
-        pid, started = self.process(stdin=theirs)
+        pid, started = self.process(stdin=theirs, KITTY_WINDOW_ID="7")
         self.record_master(claudePid=pid, claudeStarted=started)
-        self.assert_blocked(self.run_cmd(), f"terminal {os.ttyname(theirs)}")
+        self.assert_blocked(self.run_cmd(), f"terminal {os.ttyname(theirs)} (Kitty window 7)")
+
+    def test_no_window_is_named_for_a_process_without_a_terminal(self):
+        pid, started = self.process(KITTY_WINDOW_ID="7")  # inherited, e.g. by an app started from Kitty
+        self.record_master(claudePid=pid, claudeStarted=started)
+        r = self.run_cmd()
+        self.assert_blocked(r, "no terminal")
+        self.assertNotIn("Kitty", r.stderr)
 
     def test_force_starts_anyway(self):
         pid, started = self.process()
