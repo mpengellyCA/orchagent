@@ -16,6 +16,7 @@ Two processes:
 import collections
 import datetime
 import json
+import re
 import time
 
 from . import store
@@ -45,8 +46,30 @@ def _mins(seconds):
 
 
 def _one(text, n=SUMMARY):
-    text = " ".join(str(text or "").split())
-    return text if len(text) <= n else text[: n - 1] + "…"
+    """A session's command or name for an event line, at most `n` characters; ends with "…" if it was cut."""
+    from .request_screen import shortened
+    return shortened(text or "", n)
+
+
+def _said(text, n=SUMMARY):
+    """The same for a text it wrote to be read, where a line break is only a space."""
+    return _one(str(text or "").replace("\r\n", " ").replace("\n", " "), n)
+
+
+def _name(text):
+    from .request_screen import one_line
+    return one_line(text or "-")
+
+
+def _line(text):
+    """An event as exactly one line for every reader, whatever is in it: all but plain characters as codes."""
+    from .request_screen import one_line
+    return "…".join(re.sub(r"[^ -~]+", lambda m: one_line(f".{m.group()}.")[1:-1], part) for part in text.split("…"))
+
+
+def _lines(data):
+    """The events in bytes of the stream. Only "\\n" ends one: a stream from before _line may have other breaks."""
+    return [_line(l) for l in data.decode("utf-8", "replace").split("\n") if l.strip()]
 
 
 STREAM = "events.stream"
@@ -91,19 +114,20 @@ class Watcher:
                 if it.get("type") == "permission":
                     inp = it.get("input") or {}
                     what = inp.get("command") or inp.get("file_path") or json.dumps(inp, ensure_ascii=False)
-                    from .request_screen import one_line  # the session chose most of this text
-                    rv = f" review: {_one(one_line(it['reviewSummary']), 200)}" if it.get("reviewSummary") else ""
-                    out.append(f"APPROVAL {iid} {one_line(proj)} {one_line(it.get('tool'))}: "
-                               f"{_one(one_line(str(what)[:500]), 120)} ({one_line(it.get('rule'))}){rv}")
+                    what, rv = _one(what, 120), _one(it.get("reviewSummary"), 200)
+                    cut = " (cut; full text: orch pending)" if what.endswith("…") or rv.endswith("…") or "..." in rv \
+                        else ""
+                    out.append(f"APPROVAL {iid} {_name(proj)} {_name(it.get('tool'))}: {what} "
+                               f"({_name(it.get('rule'))}){cut}" + (f" review: {rv}" if rv else ""))
                 else:
-                    rec = f" [recommend {it['recommend']}]" if it.get("recommend") else ""
+                    rec = f" [recommend {_name(it['recommend'])}]" if it.get("recommend") else ""
                     urg = " URGENT" if it.get("urgent") else ""
-                    out.append(f"ASK {iid} {proj}:{urg} {_one(it.get('question'), 140)}{rec}")
+                    out.append(f"ASK {iid} {_name(proj)}:{urg} {_said(it.get('question'), 140)}{rec}")
             elif st == "blocked_auto":
                 inp = it.get("input") or {}
                 what = inp.get("command") or inp.get("file_path") or json.dumps(inp, ensure_ascii=False)
-                self._emit(out, ("bauto", iid), f"BLOCKED_AUTO {iid} {it.get('project') or '-'} "
-                                                f"{it.get('tool')}: {_one(what, 120)} ({it.get('rule')})")
+                self._emit(out, ("bauto", iid), f"BLOCKED_AUTO {iid} {_name(it.get('project'))} "
+                                                f"{_name(it.get('tool'))}: {_one(what, 120)} ({_name(it.get('rule'))})")
             elif st == "answered_in_session":
                 self._emit(out, ("ais", iid), f"ANSWERED_IN_SESSION {iid}")
             else:
@@ -121,7 +145,7 @@ class Watcher:
             if not sid:
                 continue
             live = sessions.live_get(self.cfg, sid)
-            label = f"{e.get('name')} ({e.get('project') or '-'})"
+            label = f"{_name(e.get('name'))} ({_name(e.get('project'))})"
             turn_start = live.get("turnStartedAt") or ""
             reported_this_turn = False
             for r in live.get("reports") or []:
@@ -135,15 +159,15 @@ class Watcher:
                     continue
                 kind, text = r.get("kind"), r.get("text")
                 if kind == "blocked":
-                    out.append(f"BLOCKED {label}: {_one(text)}")
+                    out.append(f"BLOCKED {label}: {_said(text)}")
                 elif kind == "done":
-                    out.append(f"DONE {label}: {_one(text)}")
+                    out.append(f"DONE {label}: {_said(text)}")
                 elif kind == "report":
-                    out.append(f"REPORT {label}: {_one(text)} (full text: orch snapshot / live state)")
+                    out.append(f"REPORT {label}: {_said(text)} (full text: orch snapshot / live state)")
                 else:
-                    self.digest.setdefault(label, []).append(f"{kind}: {_one(text, 80)}")
+                    self.digest.setdefault(label, []).append(f"{kind}: {_said(text, 80)}")
             if live.get("state") == "needs_input" and live.get("needsAt"):
-                self._emit(out, ("needs", sid, live["needsAt"]), f"NEEDS_INPUT {label}: {_one(live.get('needs'))}")
+                self._emit(out, ("needs", sid, live["needsAt"]), f"NEEDS_INPUT {label}: {_said(live.get('needs'))}")
             ended = live.get("turnEndedAt")
             if ended and self.turn_end.get(sid) != ended:
                 prev = self.turn_end.get(sid)
@@ -165,7 +189,7 @@ class Watcher:
         ended = _epoch(live.get("turnEndedAt"))
         reports = live.get("reports") or []
         last = reports[-1] if reports else None
-        last_txt = f'"{_one(last.get("text"), 90)}"' if last else "no update"
+        last_txt = f'"{_said(last.get("text"), 90)}"' if last else "no update"
         # settled only if the turn's LAST report finished or blocked it: a milestone `done` mid-turn followed
         # by more work and "next: phase 5" is a session that stopped with work left
         turn_reports = [r for r in reports if r.get("kind") in ("status", "waiting", "done", "blocked", "report")
@@ -190,7 +214,7 @@ class Watcher:
             base = max(ended + cfg.stall_minutes * 60, snooze or 0)
             if now >= base:
                 n = int((now - base) // max(60, cfg.stall_repeat_minutes * 60))
-                why = f' (you expected "{_one(exp.get("what"), 60)}")' if snooze else ""
+                why = f' (you expected "{_said(exp.get("what"), 60)}")' if snooze else ""
                 key = ("stall", sid, ts, n)
                 if key not in self.seen:  # also on a fresh start: a stalled session is news
                     self.seen.add(key)
@@ -203,7 +227,7 @@ class Watcher:
         if exp.get("by") and now >= exp["by"]:
             met = any(r.get("kind") == "done" and (_epoch(r.get("ts")) or 0) >= exp.get("setAt", 0) for r in reports)
             if not met:
-                due = f'expected "{_one(exp.get("what"), 80)}" by now (set {_mins(now - exp.get("setAt", now))} ago)'
+                due = f'expected "{_said(exp.get("what"), 80)}" by now (set {_mins(now - exp.get("setAt", now))} ago)'
         busy = now - started
         every = max(60, cfg.checkin_minutes * 60)
         key = ("exp", sid, exp.get("setAt")) if due else ("chk", sid, live.get("turnStartedAt"), int(busy // every))
@@ -233,19 +257,19 @@ class Watcher:
             tag = "reply" if last else "new"
             projs = ",".join(m.get("projects") or ([m["project"]] if m.get("project") else [])) or "general"
             self._emit(out, key, f"INBOX {m.get('id')} ({tag}, {projs}{', APPROVED' if m.get('approved') else ''}): "
-                                 f"{_one(text)}")
+                                 f"{_said(text)}")
         for r in store.read(self.cfg.state_dir / "session-requests.json", []):
             if r.get("status") == "queued":
                 self._emit(out, ("deliver", r.get("id")),
                            f"DELIVER {r.get('id')} -> {r.get('sessionId') or r.get('project')} "
-                           f"({r.get('kind')}: {_one(r.get('title'), 60)})")
+                           f"({r.get('kind')}: {_said(r.get('title'), 60)})")
 
     def _digest(self, out):
         if self.clock() - self.last_digest < DIGEST_SECONDS:
             return
         self.last_digest = self.clock()
         for label, notes in self.digest.items():
-            out.append(_one(f"DIGEST {label}: " + "; ".join(notes[-4:]), SUMMARY + 40))
+            out.append(store.cut(f"DIGEST {label}: " + "; ".join(notes[-4:]), SUMMARY + 40))
         self.digest = {}
 
     def poll(self):
@@ -263,7 +287,7 @@ class Watcher:
         self._digest(out)
         self.first = False
         self._save_announced()
-        return out
+        return [_line(l) for l in out]
 
     def _save_announced(self):
         from . import queue
@@ -311,7 +335,7 @@ class Producer:
             path.replace(path.with_name(STREAM + ".1"))  # followers see a shorter file and restart at 0
         with open(path, "a") as fh:
             for line in lines:
-                fh.write(line.replace("\n", " ") + "\n")
+                fh.write(line + "\n")
         return len(lines)
 
 
@@ -348,7 +372,7 @@ class Follower:
                 return []
             with open(old, "rb") as fh:
                 fh.seek(saved.get("pos", 0))
-                return [l for l in fh.read().decode("utf-8", "replace").splitlines() if l.strip()]
+                return _lines(fh.read())
         except OSError:
             return []
 
@@ -381,7 +405,7 @@ class Follower:
                     data = fh.read()
                 end = data.rfind(b"\n") + 1  # only whole lines
                 if end:
-                    out += [l for l in data[:end].decode("utf-8", "replace").splitlines() if l.strip()]
+                    out += _lines(data[:end])
                     self.pos += end
                     self._save()
         return out

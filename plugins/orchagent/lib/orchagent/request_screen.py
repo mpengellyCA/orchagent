@@ -81,6 +81,16 @@ def one_line(text, prose: bool = False) -> str:
     return "".join(cell[0] for cell in _cells(re.sub(r"[ \t]+", " ", str(text)).strip(), prose))
 
 
+def shortened(text, n: int, prose: bool = False) -> str:
+    """one_line in at most `n` characters. It ends with "…" exactly if something was left out, here or by store.cut:
+    spaces are joined before the cut, so that they can't push the rest of a command out unseen."""
+    text = re.sub(r"[ \t]+", " ", str(text)).strip()
+    was_cut = text.endswith("…")
+    text = text.removesuffix("…")
+    line = one_line(text[:n + 1], prose)  # cleaning never makes it shorter, and a command can be very long
+    return line[:n - 1] + "…" if was_cut or len(text) > n or len(line) > n else line
+
+
 def _drawn(cells):
     """The codes are in reverse video, so that typed text `\\x1b` can't pass for one."""
     out, reverse = "", False

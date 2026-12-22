@@ -180,12 +180,13 @@ def main():
     elif event == "PreToolUse":
         inp = data.get("tool_input") or {}
         hint = inp.get("description") or inp.get("command") or inp.get("file_path") or inp.get("pattern") or ""
+        hint = re.sub(r"[ \t]+", " ", str(hint))
         tool_at = store.now()
 
         def record():
-            sessions.live_update(cfg, sid, **base, state="busy", tool=f"{data.get('tool_name')}: {str(hint)[:120]}",
+            sessions.live_update(cfg, sid, **base, state="busy", tool=f"{data.get('tool_name')}: {store.cut(hint, 120)}",
                                  toolAt=tool_at, needs="")
-            sessions.note_tool(cfg, sid, f"{data.get('tool_name')}: {str(hint)[:80]}")
+            sessions.note_tool(cfg, sid, f"{data.get('tool_name')}: {store.cut(hint, 80)}")
 
         def on_hold():
             _arm_hold()
@@ -254,7 +255,7 @@ def main():
         else:
             state = "needs_input" if "permission" in msg.lower() else None
         sessions.live_update(cfg, sid, **base, state=state,
-                             needs=msg[:200] if state == "needs_input" else "",
+                             needs=store.cut(msg, 200) if state == "needs_input" else "",
                              needsAt=store.now() if state == "needs_input" else None)
 
     elif event == "Stop":

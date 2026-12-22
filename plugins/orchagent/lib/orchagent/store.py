@@ -28,6 +28,11 @@ def replace_json(path, obj, indent=1):
             tmp.unlink()
 
 
+def cut(text, n) -> str:
+    """`text` in at most `n` characters. A cut shows as "…", as nothing may look complete that isn't."""
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
 def now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
 

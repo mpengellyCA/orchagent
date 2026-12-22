@@ -45,7 +45,7 @@ def queue_relay(cfg, entry, text, kind="notice", title=None):
     """Queue a desktop-relay request: the master delivers it with send_message."""
     with store.locked(_requests_path(cfg), []) as reqs:
         r = {"id": "r" + os.urandom(4).hex(), "kind": kind, "sessionId": entry.get("desktopId") or entry.get("sessionId"),
-             "project": entry.get("project"), "title": title or text[:60], "text": text, "status": "queued",
+             "project": entry.get("project"), "title": title or store.cut(text, 60), "text": text, "status": "queued",
              "createdAt": store.now()}
         reqs.append(r)
         return r
@@ -110,11 +110,11 @@ def cmd_report(cfg, a):
     text = _text(a.text, verb) if verb != "report" else _text(["-"] if not a.text else a.text, verb)
     cwd = os.getcwd()
     with store.locked(cfg.state_dir / "live" / f"{sid}.json", {}) as d:
-        d.setdefault("reports", []).append({"ts": store.now(), "kind": verb, "text": text[:4000 if verb == "report" else 500]})
+        d.setdefault("reports", []).append({"ts": store.now(), "kind": verb, "text": store.cut(text, 4000 if verb == "report" else 500)})
         d["reports"] = d["reports"][-30:]
         if verb in REPORT_STATE:
             d["orchState"] = REPORT_STATE[verb]
-            d["orchStatus"] = text[:500]
+            d["orchStatus"] = store.cut(text, 500)
         d.update({"sessionId": sid, "orchStatusAt": store.now(), "updatedAt": store.now(),
                   "cwd": d.get("cwd") or cwd})
     print(f"orchAgent: {verb} recorded for session {sid[:8]}")
@@ -213,7 +213,7 @@ def _what(it):
     if it.get("type") == "question":
         return it.get("question", "")
     inp = it.get("input") or {}
-    return f"{it.get('tool')}: {inp.get('command') or inp.get('file_path') or json.dumps(inp)[:100]}"
+    return f"{it.get('tool')}: {inp.get('command') or inp.get('file_path') or json.dumps(inp)}"
 
 
 def cmd_pending(cfg, a):
@@ -221,14 +221,17 @@ def cmd_pending(cfg, a):
     if not items:
         print("nothing pending")
         return
-    from .request_screen import one_line
+    from .request_screen import one_line, shortened
     for it in items:
-        what = one_line(_what(it), prose=it.get("type") == "question")[:100]
+        what = shortened(_what(it), 4000, prose=it.get("type") == "question")
+        if what.endswith("…"):
+            what += f" (cut; full text: {cfg.state_dir / 'queue' / it['id']}.json)"
         print(f"{it['id']:<6} {it['status']:<9} {_age(it.get('createdAt')):>4}  {one_line(it.get('project') or '-')}  "
               f"[{one_line(it.get('rule') or it.get('type'))}]  {what}")
         for r in it.get("review") or []:  # what the changed-code scan flagged, for the master to read
             where = f"{r.get('file')}:{r['line']}" if r.get("line") else r.get("file")
-            print(f"         {one_line(where)}  {one_line(r.get('why'))}  | {one_line(r.get('text') or '')[:90]}")
+            text = (r.get("text") or "") + ("…" if r.get("length") else "")  # `length`: only its beginning was kept
+            print(f"         {one_line(where)}  {one_line(r.get('why'))}  | {shortened(text, 90)}")
         left_out = it.get("reviewLeftOut") or {}
         if left_out:
             named = ", ".join(f"{one_line(file)} {count}" for file, count in list(left_out.items())[:3])

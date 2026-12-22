@@ -756,7 +756,7 @@ def summary(rv):
     files = rv.get("files") or sorted({r["file"] for r in rv["report"]})
     whys = sorted(rv.get("reasons") or _reasons(rv["report"]),
                   key=lambda w: (not w.startswith(("floor:", "deny:")), w.startswith("script ")))
-    text = "; ".join(w[:60] for w in whys[:5]) + (f" and {len(whys) - 5} more reason(s)" if len(whys) > 5 else "")
+    text = "; ".join(w if len(w) <= 60 else w[:57] + "..." for w in whys[:5]) + (f" and {len(whys) - 5} more reason(s)" if len(whys) > 5 else "")
     unlisted = set(files) - {r["file"] for r in rv["report"]}
     if unlisted:
         text += f"; {len(unlisted)} flagged file(s) are not listed"
