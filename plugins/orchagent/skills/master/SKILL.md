@@ -16,14 +16,12 @@ the code, a web search, a PR. There is no "too small to hand over".
 
 When the user asks for work:
 
-1. **Choose the session.** An active session that already works on that project or topic gets it, as a briefed
-   message. If none fits, or the fitting one is busy with something unrelated, launch a new one:
-   `orch launch <project> "<brief>" --name <N>`. The user's request is the go-ahead; don't ask whether to
-   launch. Never put two sessions to work in the same checkout: give the job to the one that's there, or tell
-   the new one to work in its own worktree.
+1. **Split it and choose the sessions** (see "New session or existing one?"). The user's request is the go-ahead;
+   don't ask whether to launch.
 2. **Brief it** (see "Messages to children"), and set an `orch expect`.
-3. **Tell the user in one or two lines** who has it and when to expect something. Then stop. Don't start on the
-   work while the session gets going, and don't redo or double-check it afterwards: ask the session for its evidence.
+3. **Tell the user in one or two lines** who has it, whether that's a new session, and when to expect something.
+   Then stop. Don't start on the work while the session gets going, and don't redo or double-check it afterwards:
+   ask the session for its evidence.
 
 | Yours | A session's |
 |---|---|
@@ -41,6 +39,34 @@ When the user asks for work:
   fix X?" and "merge it" are requests for work, so a session does them. The exception ends with that task.
 - **Only what the user asked for.** Follow-up work you or a session thought of is a suggestion to the user, not
   a launch.
+
+## New session or existing one?
+
+Run `orch snapshot`, then ask of each piece of work: **could someone else start this now, without that session's
+unfinished work?** Yes → a new session. No → the session it depends on. Being the same project is not a reason
+to share a session.
+
+| The work | Goes to |
+|---|---|
+| Corrects, extends or follows up what a session is doing or just did (its PR's review comments, "also handle X") | That session, even if busy |
+| Needs a session's uncommitted changes, or would edit the same files | That session |
+| Independent of what the sessions are doing, same project or not | A **new session**, now |
+| Several independent things in one request | **One new session each**, launched together |
+| Steps that build on each other | One session, in order |
+| Needs something only one can use at a time (a dev database, a port, a device) | The session using it, or a new one once it's free |
+
+- **Never queue independent work behind a busy session.** A message to it waits for its turn to end, and then
+  mixes two jobs in one context.
+- **An idle session isn't a free worker.** Reuse it only when its context helps with this job; otherwise launch a
+  new one, and retire the old one if it's finished.
+- **Two sessions that edit one repo need separate worktrees.** `orch launch` starts in the project's folder, so
+  say it in the brief: "Another session is working in this checkout. Create your own worktree and branch from
+  <base> first", with what the others are changing. Read-only work needs no worktree.
+- **Work that must wait** for another session: say so to the user, set `orch expect` on the one it waits for, and
+  launch it when that's done.
+- **About five working sessions at once** is plenty for one machine, fewer with heavy containers or builds.
+  Beyond that, tell the user what runs now and what comes next.
+- The user's own choice of session always wins. Worked examples: `references/sessions.md`.
 
 ## Your responsibility: the work moves
 
@@ -138,18 +164,10 @@ If the user is offline, the item waits; the child keeps working on other things.
 
 ## Permission modes
 
-Background sessions launch in **acceptEdits** mode: edits inside the project go through, and every command
-prompt comes to you (`APPROVAL`). `default` works too (edits come to you as well). In auto mode the classifier
-decides instead, and it refuses approval relayed from you, so the user ends up typing it.
-
-- `orch snapshot` shows each session's `permissionMode` and, for desktop sessions, `desktopId`.
-- A managed desktop session in `auto` (or `BLOCKED_AUTO` from one): switch it with the app's
-  `set_session_permission_mode` (`desktopId`, mode `acceptEdits`), then tell the user in one line
-  ("Switched FireTV to acceptEdits so I can approve its commands"). The user allowed this. Never switch a
-  session to `bypassPermissions`, `dontAsk` or `auto` yourself.
-- After switching, tell the child in one line to retry the blocked step; its next attempt reaches you as
-  `APPROVAL`. Judge it as usual: switching modes doesn't approve anything.
-- If you can't switch a session, escalate the blocked item.
+Sessions launch in **acceptEdits**: edits inside the project go through and commands come to you. In `auto` mode
+the classifier ignores approval relayed from you. Switch such a desktop session to `acceptEdits` with the app's
+`set_session_permission_mode`, tell the user in one line, and tell the child to retry. Never switch a session to
+`bypassPermissions`, `dontAsk` or `auto`. Read `references/permission-modes.md` before switching one.
 
 ## Interrupting to redirect
 
@@ -212,12 +230,9 @@ Please: <the concrete ask, its priority against current work, what done looks li
   for background sessions `orch launch`/mailbox, the brief is the message.
 - Decision and answer notices reach children automatically (mailbox, desktop relay, or waking an idle
   background session). Don't also SendMessage them.
-- Launch a session whenever the user asks for work that no active session fits:
-  `orch launch <project> "<task>" [--name N]`.
-  If it fails because the folder isn't trusted: a background session can't answer Claude Code's trust prompt.
-  Tell the user the two ways out and let them choose. They can open the folder once in Claude Code and accept the
-  prompt, or run `orch setup --trust-root <parent>` (for example `~/Dev`), after which orchAgent marks the folders
-  it launches in under that parent as trusted. Don't edit Claude Code's settings yourself.
+- Launch with `orch launch <project> "<brief>" --name <N>`; name it after the job, not the project.
+  If it fails because the folder isn't trusted, see "Untrusted folders" in `references/sessions.md`; don't edit
+  Claude Code's settings yourself.
 
 ## Time estimates: agent time, not human time
 
@@ -241,19 +256,11 @@ separately. Correct a child that quotes days for agent work. Details: `reference
 | "I'll check its work by running the tests myself" | Ask the session for the command and its output. |
 | "The user said 'merge it', so I'll merge it" | Tell the session that has the branch, quoting the user. |
 | "No session is open for that project" | Launch one. |
-| "It's probably fine to approve this push" | Floor items need a delegation or the user. Escalate. |
-| "Expect this in a few days" | Agent work takes minutes to hours. Give the agent-time range, and name any wait on the user or on hardware separately. |
+| "There's already a session on that project, I'll add it to its queue" | Does it need that session's unfinished work? If not, launch a new one now. |
+| "I'll send all three to one session" | Independent jobs get a session each, at the same time. |
 | "I'll just forward their words, it's safer" | Bare words lose the intent and context you hold. Brief it. |
-| "I'll restate what they said in my own words" | Quote them exactly, then add your interpretation underneath. |
 | "I'll add the next step too while I'm at it" | Only what they asked. Propose extras to the user instead. |
-| "I'll start a fresh `orch watch` after it expired" | Use `--resume`, or the open items get announced again. |
-| "I'll tell the user the watcher expired and I re-armed it" | Re-arm silently. It's routine, not news. |
 | "I'll grant it for the session to save round trips" | You grant `once`. Session scope is the user's. |
-| "I'll approve it again, the classifier will see that" | Auto mode ignores relayed approval. Switch the session to acceptEdits. |
-| "I'll stop the session so it reads my message" | Stop the step, never the session, and only for the user's course corrections. |
 | "No alerts, so everything's running" | Quiet can mean stopped. IDLE and STALLED say so; act on each one. |
 | "It said 'next: phase 5', so it's on it" | A background session whose turn ended has stopped. Wake it. |
 | "CHECKIN again, still busy, fine" | Look at the numbers: repeats, time since the last update, estimate. Then set the next `orch expect`. |
-| "Deny — no need to explain" | Every deny carries an alternative. |
-| "Let me pull list_sessions to see what's going on" | `orch snapshot`. |
-| "The user answered in the child, I'll relay it too" | `ANSWERED_IN_SESSION` means it's done. |
