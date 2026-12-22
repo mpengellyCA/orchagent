@@ -7,11 +7,14 @@ covered almost no read-only tools; and a user's copy of the policy never receive
 """
 import os
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
 from tests.helpers import TempConfig
 from orchagent import policy
+
+PLUGIN = Path(__file__).resolve().parent.parent / "plugins" / "orchagent"
 
 
 class QuietGateTest(unittest.TestCase):
@@ -352,6 +355,20 @@ class LayeredPolicyTest(unittest.TestCase):
         stub = policy.TEMPLATE.parent / "policy.local.toml"
         self.user.write_text(stub.read_text())
         self.assertEqual(policy.rules(self.cfg), policy.rules_from(self.cfg, policy.TEMPLATE))
+
+
+class ScannerTest(unittest.TestCase):
+    def test_a_damaged_master_record(self):
+        sys.path.insert(0, str(PLUGIN / "server"))
+        self.addCleanup(sys.path.remove, str(PLUGIN / "server"))
+        import scanner
+        with TempConfig() as t:
+            scanner.init(t.cfg)
+            t.cfg.state_dir.mkdir(exist_ok=True)
+            for text, record in ((None, {}), ("{bad", {}), ("[1]", {}), ('{"desktopId": "d"}', {"desktopId": "d"})):
+                if text:
+                    (t.cfg.state_dir / "master.json").write_text(text)
+                self.assertEqual(scanner.master_record(), record)
 
 
 if __name__ == "__main__":

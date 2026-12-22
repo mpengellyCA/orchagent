@@ -224,6 +224,7 @@ class RcLinks:
     def __init__(self, cfg, clock=time.time):
         self.cfg, self.clock = cfg, clock
         self.tried = {}     # entry key -> when its logs were last asked for
+        self.looked = {}    # (entry key, wokenAt) -> the link its logs ended with then
         self.thread = None  # `claude logs` may be slow: the watcher doesn't wait for it
 
     def step(self):
@@ -232,7 +233,7 @@ class RcLinks:
         now = self.clock()
         due = [e for e in sessions.active_entries(self.cfg)
                if e.get("kind") == "background" and e.get("id") and rc_pending(e, now)
-               and now - self.tried.get(e["key"], 0) >= RC_EVERY]
+               and not 0 <= now - self.tried.get(e["key"], 0) < RC_EVERY]  # (the clock may step back)
         if due:
             self.tried.update({e["key"]: now for e in due})
             self.thread = threading.Thread(target=self._read, args=(due,), daemon=True)
@@ -243,8 +244,11 @@ class RcLinks:
             try:
                 _, out = run(self.cfg, ["logs", e["id"]], timeout=RC_LOGS_TIMEOUT)
                 found = RC_URL.findall(out)  # the last one: the logs can still hold an earlier start's
-                if found:
+                # after a wake they may still end with the earlier start's: only once two looks agree
+                look = (e["key"], e.get("wokenAt"))
+                if found and (not e.get("wokenAt") or self.looked.get(look) == found[-1]):
                     self._store(e, found[-1])
+                self.looked[look] = found[-1] if found else None
             except Exception as ex:
                 log.warning("Remote Control link of %s: %r", e.get("key"), ex)
 
@@ -536,6 +540,7 @@ def _wake(cfg, key, e, cwd, a, state):
                 if x.get("key") == key:
                     for f in ("launchingAt", "launchingCwd", "wokenAt", "wakeMail"):
                         x.pop(f, None)
+                    x["rcUrl"] = None  # its process was stopped
         raise
     old_ids = set()
     with sessions.registry(cfg) as reg:

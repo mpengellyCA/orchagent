@@ -614,7 +614,7 @@ class ReviewTest(AutoBase):
         self.block(self.call)
         self.flagged = True
         self.pre(self.call)
-        with self.assertRaisesRegex(queue.Changed, "read it again"):
+        with self.assertRaisesRegex(queue.Changed, "changed and ask again"):
             self.decide(by="user", which=0)
         why = self.items()[0]["escalation"]["why"]
         self.assertTrue("code it runs has changed" in why and REASON in why, why)
@@ -1003,10 +1003,39 @@ class SameCallTest(AutoBase):
                     self.assertEqual(item["escalation"]["why"].count("has changed since"), 1)
                     self.assertIn(old["escalation"]["why"], item["escalation"]["why"])
                     for answer in ({"shown": old}, {}, {"rev": 0}):
-                        with self.assertRaisesRegex(queue.Changed, "read it again"):
+                        with self.assertRaisesRegex(queue.Changed, "ask again|read it again"):
                             queue.decide(self.cfg, old["id"], "allow", "once", "user", "yes", **answer)
                     queue.decide(self.cfg, old["id"], "allow", "once", "user", "yes", rev=1)
                     self.assertEqual(self.verdict(self.pre(ev))[0], "allow")
+
+    def test_items_from_before_there_was_a_file_digest(self):
+        f = self.repo / "job.py"
+        for cmd, lost in (("python3 job.py", ["files"]), ("sudo ./job.py", ["files"])):
+            with self.subTest(cmd, lost=lost):
+                f.write_text("1")
+                n, ev = len(self.items()), self.event(cmd)
+                self.pre(ev) or self.block(ev)
+                old = queue._update(self.cfg, self.items()[-1]["id"], lambda i: [i.pop(k) for k in lost])
+                self.pre(ev)
+                item = self.items()[-1]
+                self.assertEqual((len(self.items()), item.get("rev"), item["escalation"]), (n + 1, None, old["escalation"]))
+                self.assertEqual(item["branch"], "feat")
+                self.decide(by="user")
+                self.assertEqual(self.verdict(self.pre(ev))[0], "allow")
+
+    def test_an_unused_approval_from_before_there_was_a_file_digest(self):
+        for cmd in ("python3 job.py", "sudo ./job.py"):
+            with self.subTest(cmd):
+                ev = self.event(cmd)
+                self.pre(ev) or self.block(ev)
+                self.decide(by="user")
+                old = queue._update(self.cfg, self.items()[-1]["id"], lambda i: i.pop("files"))
+                self.assertEqual(self.verdict(self.pre(ev))[0], "deny")
+                why = self.items()[-1]["escalation"]["why"]
+                self.assertIn(f"{old['id']} was approved before", why)
+                self.assertNotIn("has changed", why)
+                self.decide(by="user")
+                self.assertEqual(self.verdict(self.pre(ev))[0], "allow")
 
     def test_the_version_counts_whatever_the_status(self):
         f = self.repo / "job.py"
@@ -1028,7 +1057,8 @@ class SameCallTest(AutoBase):
         self.assertIn("version 1", run_cli("pending", sid=None)[1])
         code, out, err = run_cli("decide", "p1", "allow", "--by", "user", "yes", sid=None)
         self.assertNotEqual(code, 0)
-        self.assertIn("read it again", err)
+        self.assertTrue(err.startswith("orch decide: tell alice what changed and ask again"), err)
+        self.assertIn("--version 1", err)
         self.assertEqual(run_cli("decide", "p1", "allow", "--by", "user", "--version", "1", "yes", sid=None)[0], 0)
 
     def test_modules_folders_and_variables(self):

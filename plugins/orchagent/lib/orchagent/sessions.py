@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 import time
 from pathlib import Path
 
@@ -295,12 +296,26 @@ def _claude_file(path) -> bool:
     return os.path.basename(path) in ("claude", "claude.exe", ".claude-wrapped") or bool(_CLAUDE_PATHS.search(path))
 
 
+def _configured_claude():
+    """The program behind the config's claude_bin, or None. Not when that is called `claude`: then its processes are
+    known by that name, and the program behind it may be a launcher that starts others too."""
+    from . import config
+    try:
+        path = shutil.which(os.environ.get("ORCH_CLAUDE") or config.load().claude_bin)
+    except config.NotConfigured:
+        return None
+    return os.path.realpath(path) if path and not _claude_file(path) else None
+
+
 def is_claude_process(argv, exe="") -> bool:
     """Is this command line (and program file) Claude Code? Not anything that only has "claude" in its name."""
     if not argv:
         return False
     # "claude bg-spare": Claude Code renames some of its processes
     if argv[0].startswith("claude ") or _claude_file(argv[0]) or _claude_file(exe):
+        return True
+    own = _configured_claude()
+    if own and own in (exe.removesuffix(" (deleted)"), os.path.isabs(argv[0]) and os.path.realpath(argv[0])):
         return True
     name = os.path.basename(argv[0])
     if name in ("node", "nodejs", "bun"):
@@ -315,7 +330,7 @@ def is_claude_process(argv, exe="") -> bool:
         return False
     for a in argv[1:]:
         if not a.startswith("-"):
-            return _claude_file(a)
+            return _claude_file(a) or bool(own) and os.path.realpath(a) == own
         if re.fullmatch(inline, a):  # code or a module follows, not a script
             return False
     return False

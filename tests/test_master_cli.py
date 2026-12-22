@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import TempConfig
 from orchagent import config, events, sessions, store
@@ -272,6 +273,17 @@ class LiveMasterTest(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls()[0]["argv"], ["/orchagent:master"])
 
+    def test_force_does_not_hide_an_earlier_start(self):
+        self.record = self.cfg.state_dir / "master-start.json"
+        pid, started = self.process()
+        gone = {"pid": 999999999, "started": 1}
+        store.write(self.record, {"pid": pid, "started": started, "others": [gone]})
+        for _ in range(2):
+            self.assertEqual(self.run_cmd("--force").returncode, 0)
+            self.assertEqual(json.loads(self.record.read_text())["others"], [{"pid": pid, "started": started}])
+        self.log.unlink()
+        self.assert_blocked(self.run_cmd(), "already running", str(pid))
+
     def test_a_stale_master_does_not(self):
         pid, started = self.process()
         gone = subprocess.Popen(["true"])
@@ -452,6 +464,26 @@ class ClaudeProcessTest(unittest.TestCase):
         self.assertTrue(sessions.is_claude_process(["cc"], "/home/u/.local/share/claude/versions/2.1.356"))
         self.assertTrue(sessions.is_claude_process(["cc"], "/home/u/.local/share/claude/versions/2.1.356 (deleted)"))
         self.assertFalse(sessions.is_claude_process(["cc"], "/usr/bin/bash"))
+
+    def test_the_configured_program_counts_too(self):
+        with TempConfig() as t:
+            real, link = t.root / "opt" / "cc-next", t.root / "bin" / "cc"
+            real.parent.mkdir()
+            link.parent.mkdir()
+            real.write_text("#!/bin/sh\n")
+            real.chmod(0o755)
+            link.symlink_to(real)
+            config.write_default(t.path, claude_bin=str(link), state_dir=str(t.root / "state"))
+            env = {k: v for k, v in os.environ.items() if k != "ORCH_CLAUDE"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                for argv, exe in ((["cc"], str(real)), ([str(link)], ""), (["cc"], f"{real} (deleted)"),
+                                  (["/bin/sh", str(real), "-c"], "/usr/bin/bash")):
+                    self.assertTrue(sessions.is_claude_process(argv, exe), argv)
+                for argv, exe in ((["cc"], "/usr/bin/bash"), (["vim", str(real)], "/usr/bin/vim"),
+                                  (["sh", "-c", str(real)], "/usr/bin/bash"), ([], "")):
+                    self.assertFalse(sessions.is_claude_process(argv, exe), argv)
+                t.path.write_text("[[[")
+                self.assertFalse(sessions.is_claude_process(["cc"], str(real)))
 
     def test_the_walk_finds_it(self):
         with tempfile.TemporaryDirectory() as d:

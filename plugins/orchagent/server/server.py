@@ -196,6 +196,8 @@ class H(BaseHTTPRequestHandler):
                 item = cli.apply_answer(CFG, item_id, text, "user")
             else:
                 return self.send(400, {"error": "bad action"})
+        except queue.Changed:  # its own text is for the master
+            return self.send(400, {"error": f"{item_id} changed since this page showed it: read it again"})
         except (ValueError, KeyError) as ex:
             return self.send(400, {"error": str(ex.args[0] if ex.args else ex)})
         return self.send(200, item)

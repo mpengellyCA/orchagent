@@ -50,6 +50,7 @@ MIXED = ("orchAgent: the master may approve {rule} here, but this command also d
 MOVED_ON = ("orchAgent: request {id} was decided, but what this call would do changed while it waited. Nothing ran. Retry "
             "the same call: it is checked again.")
 TOO_MANY = ("orchAgent: this command names too many files to approve; split it. Nothing ran, and no request was filed.")
+UNKNOWN_FILES = " before orchAgent noted the files that a call names, so it asks again"
 MAX_NAMED, MAX_LOOKS = 5000, 500_000  # files and folders a command may name, and paths tried to find them
 # files whose content is compared, and up to how many bytes; others are known by their inode's state
 MAX_HASHED_FILES, MAX_HASHED = 64, 8 * 1024 * 1024
@@ -302,8 +303,8 @@ def _too_many(tool, inp, cwd):
 
 
 def _compare(tool, inp, cwd):
-    """A test for queue items: is this the very call that the user was shown? "" if not, "same" if it is, and "changed" or
-    "expired" if it is but an approval of it no longer counts. The fingerprint says only that it reads alike: the same
+    """A test for queue items: is this the very call that the user was shown? "" if not, "same" if it is, and "changed",
+    "expired" or "unknown" (filed before items had `files`) if it is but an approval of it doesn't count. The fingerprint says only that it reads alike: the same
     text does something else in another folder, on another branch or with other files. An item that doesn't say where it
     was asked (an old one, or the branch wasn't found) is for no call."""
     branch, files = functools.cache(lambda: _branch(cwd)), functools.cache(lambda: _files(tool, inp, cwd))
@@ -313,6 +314,8 @@ def _compare(tool, inp, cwd):
                 not queue.same_input(tool, item.get("input"), inp) or \
                 tool == "Bash" and (item.get("branch") is None or item["branch"] != branch()):
             return ""
+        if "files" not in item and not item.get("codeChanged"):
+            return "unknown"
         if item.get("codeChanged") or item.get("files") is None or item["files"] != files():
             return "changed"
         if item.get("category") in queue.USER_ONLY and item.get("decision") and \
@@ -339,9 +342,11 @@ def _open_item(cfg, ctx, fp, category):
     sid, entry, cwd, tool, inp, project = ctx
     compare = _compare(tool, inp, cwd)
     item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), category, compare)
-    if item and compare(item) == "changed":
+    state = item and compare(item)
+    if state in ("changed", "unknown"):
         files = _files(tool, inp, cwd)
-        if files is not None and not queue.revise(cfg, item["id"], "a file it names has changed since", files=files):
+        why = "a file it names has changed since" if state == "changed" else ""
+        if files is not None and not queue.revise(cfg, item["id"], why, files=files):
             return None  # decided meanwhile
     return item and queue.get(cfg, item["id"])
 
@@ -409,9 +414,17 @@ def _users_again(cfg, ctx, fp):
     last = queue.newest(cfg, sid, fp, ids, "auto", compare)
     if not last or last.get("status") != "decided" or last.get("consumed") or compare(last) == "same":
         return None
-    return _file_stopped(cfg, ctx, fp, f"{last['id']} was approved, but " + (
-        "that is more than a day ago" if compare(last) == "expired" else "a file it names or the code it runs has changed "
-        "since"))
+    return _file_stopped(cfg, ctx, fp, f"{last['id']} was approved" + {
+        "expired": ", but that is more than a day ago", "unknown": UNKNOWN_FILES}.get(
+            compare(last), ", but a file it names or the code it runs has changed since"))
+
+
+def _floor_why(cfg, ctx, fp, rule):
+    sid, entry, cwd, tool, inp, project = ctx
+    compare = _compare(tool, inp, cwd)
+    old = queue.newest(cfg, sid, fp, sessions.lineage(entry), "floor", lambda i: i.get("decision") and compare(i))
+    unused = old and compare(old) == "unknown" and not _denied(old) and not old.get("consumed")
+    return f"floor: {rule}" + (f". {old['id']} was approved{UNKNOWN_FILES}" if unused else "")
 
 
 def _stopped_before(cfg, event, ctx, fp):
@@ -567,7 +580,7 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
 
     if v.category == "floor":  # needs the user: never held
         if item.get("status") != "escalated":
-            item = queue.escalate(cfg, item["id"], f"floor: {v.rule}")
+            item = queue.escalate(cfg, item["id"], _floor_why(cfg, ctx, fp, v.rule))
         if sessions.master_alive(cfg):
             return _pr_out("deny", queued_message(item, cfg))
         if _in_tmux(entry):
@@ -962,7 +975,7 @@ def _checked(cfg, event, ctx):
     item = _open_item(cfg, ctx, fp, "floor") or \
         _create(cfg, ctx, fp, "floor", v.rule)
     if item.get("status") != "escalated":
-        item = queue.escalate(cfg, item["id"], f"floor: {v.rule}")
+        item = queue.escalate(cfg, item["id"], _floor_why(cfg, ctx, fp, v.rule))
     if sessions.master_alive(cfg):
         return v, _ptu_out("deny", queued_message(item, cfg))
     if is_interactive(entry):

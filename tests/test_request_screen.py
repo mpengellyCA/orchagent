@@ -394,6 +394,39 @@ class RunTest(Base):
                 self.assertIn(said, term.frame())
                 self.assertEqual(self.answered(), [])
 
+    def test_a_file_that_cannot_be_read_keeps_the_item_on_screen(self):
+        registry = self.cfg.state_dir / "managed.json"
+        for name in ("queue", "registry"):
+            with self.subTest(name):
+                item = self.permission()
+                f = registry if name == "registry" else self.cfg.state_dir / "queue" / f"{item['id']}.json"
+                good = f.read_text()
+                term = self.run_screen(lambda: f.write_text(good[:-5]), (1, lambda: None), lambda: f.write_text(good),
+                                       (1, lambda: None), "a")
+                self.assertEqual(self.get(item)["decision"]["behavior"], "allow")
+                self.assertFalse([t for t in term.frames() if "withdrawn" in t or "has ended" in t])
+
+    def test_text_for_an_item_that_changed_is_shown_back(self):
+        item = self.permission()
+        term = self.run_screen("d", (1, "x"), (1, lambda: None), "q", lines=[
+            ("use a PR", lambda: queue.revise(self.cfg, item["id"], "a file it names has changed since"))])
+        told = [flat([f]) for f in term.frames()]
+        self.assertTrue([t for t in told if "Not sent: use a PR" in t and "changed" in t], told)
+        self.assertIn("changed, read it again", told[-1])
+        self.assertIsNone(self.get(item).get("decision"))
+
+    def test_text_for_an_item_settled_at_enter_is_shown_back(self):
+        item, decide = self.permission(), cli.apply_decision
+
+        def late(*a, **kw):
+            queue.decide(self.cfg, item["id"], "deny", "once", "master", "no")
+            return decide(*a, **kw)
+        with mock.patch.object(cli, "apply_decision", late):
+            term = self.run_screen("d", (61, lambda: None), lines=["use a PR"])
+        told = flat([term.frame()])
+        self.assertIn("was denied by orchAgent", told)
+        self.assertIn("Not sent: use a PR", told)
+
     def test_settled_elsewhere_shows_the_next_item(self):
         first, second = self.permission("first command"), self.permission("second command")
         seen = []

@@ -135,16 +135,20 @@ def _claim(cfg, record, force):
     """Record this process as the master being started, unless there is one: why not, else None. The new master
     writes master.json only when its `orch watch` runs (after the trust question, say). exec keeps the pid and
     start time recorded here. The lock is gone before the exec."""
-    with store.locked(record, {}, write=False) as other:
+    with store.locked(record, {}, write=False) as last:
+        last, master = last if isinstance(last, dict) else {}, _master_record(cfg)
+        others = last.get("others") if isinstance(last.get("others"), list) else []
+        running = []  # earlier starts; with --force they stay on record
+        for d in (last, {"pid": master.get("claudePid"), "started": master.get("claudeStarted")}, *others):
+            d = {k: d.get(k) for k in ("pid", "started")} if isinstance(d, dict) else {}
+            if all(type(v) is int for v in d.values()) and d and _alive(**d) and d not in running:
+                running.append(d)
         if not force:
             blocked = _other_master(cfg)
-            if blocked:
-                return blocked
-            other = other if isinstance(other, dict) else {}
-            pid, started = other.get("pid"), other.get("started")
-            if type(pid) is int and type(started) is int and _alive(pid, started):
-                return _running_message(pid)
-        store.write(record, {"pid": os.getpid(), "started": sessions.process_started(os.getpid())})
+            if blocked or running:
+                return blocked or _running_message(running[0]["pid"])
+        store.write(record, {"pid": os.getpid(), "started": sessions.process_started(os.getpid()),
+                             **({"others": running} if running else {})})
     dead = _dead_master_with_follower(cfg)
     if dead:
         print(dead, file=sys.stderr)

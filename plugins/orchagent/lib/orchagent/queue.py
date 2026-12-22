@@ -95,6 +95,12 @@ def get(cfg, item_id):
     return store.read(p, None)
 
 
+def exists(cfg, item_id) -> bool:
+    """Is there a file for it, readable or not?"""
+    p = _path(cfg, item_id)
+    return bool(p) and p.exists()
+
+
 def list_items(cfg, status=None):
     d = _dir(cfg)
     if not d.exists():
@@ -151,11 +157,15 @@ def _check_shown(item, shown):
 
 def revise(cfg, item_id, why, **fields) -> bool:
     """What an open item's call would do has changed: say so on it, and count up its `rev`. Then an approval of what it was
-    before is refused (see decide). False when it is no longer open."""
+    before is refused (see decide). False when it is no longer open. Without `why` nothing changed: the fields are only
+    filled in."""
     done = []
 
     def apply(item):
-        if item.get("status") in OPEN:
+        if item.get("status") in OPEN and not why:
+            item.update({**fields, **item})
+            done.append(True)
+        elif item.get("status") in OPEN:
             item.update(fields, rev=item.get("rev", 0) + 1)
             escalation = item.setdefault("escalation", {"why": "", "by": "gate", "at": store.now()})
             if why not in escalation["why"]:
@@ -185,8 +195,8 @@ def decide(cfg, item_id, behavior, scope, by, reason, shown=None, rev=None) -> d
         if shown is not None:
             _check_shown(item, shown)
         elif behavior == "allow" and (rev or 0) != item.get("rev", 0):
-            raise Changed(f"{item_id} changed since it was filed: read it again and approve version {item.get('rev', 0)} "
-                          "(orch pending shows it; orch decide takes --version)")
+            raise Changed(f"tell {cfg.user_name} what changed and ask again: {item_id} is no longer what it was when it was "
+                          f"filed (orch pending shows it). Then approve what it is now, with --version {item.get('rev', 0)}")
         _from_blocked_auto(item)
         if item.get("type") != "permission":
             raise ValueError(f"{item_id} is a question, not a permission request: answer it with `orch answer`")

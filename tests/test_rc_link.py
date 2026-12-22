@@ -126,6 +126,31 @@ class WatcherReadsTheLinkTest(Base):
         self.assertEqual([a for a, _ in self.calls], [["logs", "bgkey-id"]])
         self.assertLessEqual(self.calls[0][1], 10)
 
+    def test_after_a_wake_two_looks_must_agree(self):
+        self.add(wokenAt=time.time())
+        for logs, stored in ((OLD, None), (URL, None), (URL, URL)):  # the first look saw the earlier start's
+            self.logs = logs
+            self.step()
+            self.assertEqual(self.url(), stored)
+            self.now += 10
+
+    def test_the_clock_steps_back(self):
+        self.add()
+        self.logs = "starting…"
+        self.step()
+        self.now -= 100
+        self.step()
+        self.assertEqual(len(self.calls), 2)
+
+    def test_a_failed_wake_clears_the_link(self):
+        self.add(sessionId="s-1", rcUrl=OLD)
+        with mock.patch.object(launcher, "resume_cwd", return_value=str(self.proj)), \
+                mock.patch.object(launcher, "agent_state", return_value=None), \
+                mock.patch.object(launcher, "_start_bg", side_effect=RuntimeError("no")):
+            with self.assertRaises(RuntimeError):
+                launcher._wake(self.cfg, "bgkey", launcher.find(self.cfg, "bgkey"), str(self.proj), None, "idle")
+        self.assertIsNone(self.url())
+
     def test_at_most_one_call_every_ten_seconds(self):
         self.add()
         self.logs = "starting…"

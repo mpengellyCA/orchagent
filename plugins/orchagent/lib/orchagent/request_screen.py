@@ -381,7 +381,7 @@ def _settled(cfg, key, item_id):
         return ended
     item = queue.get(cfg, item_id)
     if not item:
-        return f"{item_id} was withdrawn"
+        return "" if queue.exists(cfg, item_id) else f"{item_id} was withdrawn"  # "": it can't be read just now
     status, by = item.get("status"), item.get("answeredBy")
     if status in queue.OPEN:
         return ""
@@ -399,7 +399,9 @@ def _settled(cfg, key, item_id):
 
 
 def _ended(cfg, key):
-    return "" if any(e.get("key") == key for e in sessions.active_entries(cfg)) else "This session has ended"
+    if any(e.get("key") == key for e in sessions.active_entries(cfg)) or not sessions.registry_ok(cfg):
+        return ""
+    return "This session has ended"
 
 
 def run(cfg, entry, term) -> int:
@@ -484,36 +486,39 @@ def _show(cfg, key, term, item, count, changed):
             continue
         if act:
             term.write(" Sending…")  # waking the session takes a second or more
-            now, problem = _carry_out(cfg, key, item, act)
+            now, problem = _carry_out(cfg, key, item, *act)
             if problem:
                 notice(term, problem)
             if not now:
                 return ""
-            item, size, changed = now, None, "changed, read it again"
+            size, changed = None, "" if now is item else "changed, read it again"
+            item = now
         draw = guarded = True
 
 
 def _action(cfg, term, item, pressed, complete, settled):
-    """What a key does to the item, as a function to call; None for nothing, False when a prompt was left empty."""
+    """What a key does to the item, as (a function to call, the text typed for it); None for nothing, False when a prompt
+    was left empty."""
     if item.get("type") != "question":
         if pressed == "a" and complete:
-            return lambda: cli.apply_decision(cfg, item["id"], "allow", "once", "user", "", shown=item)
+            return (lambda: cli.apply_decision(cfg, item["id"], "allow", "once", "user", "", shown=item)), ""
         if pressed != "d":
             return None
         reason = term.read_line(" Reason (empty: back): ", settled).strip()
-        return bool(reason) and (lambda: cli.apply_decision(cfg, item["id"], "deny", "once", "user", reason,
-                                                            shown=item))
+        return bool(reason) and ((lambda: cli.apply_decision(cfg, item["id"], "deny", "once", "user", reason,
+                                                             shown=item)), reason)
     options = item.get("options") or []
     if not complete:
         return None
+    typed = ""
     if pressed == "t":
-        text = term.read_line(" Answer (empty: back): ", settled).strip()
+        text = typed = term.read_line(" Answer (empty: back): ", settled).strip()
     elif len(options) < 10 and _option(options, pressed):
         text = pressed
     else:
         return None
     text = _option(options, text) or text
-    return bool(text) and (lambda: cli.apply_answer(cfg, item["id"], text, "user", shown=item))
+    return bool(text) and ((lambda: cli.apply_answer(cfg, item["id"], text, "user", shown=item)), typed)
 
 
 def _option(options, text):
@@ -521,8 +526,12 @@ def _option(options, text):
     return next((o for n, o in enumerate(options, 1) if text == str(n)), None)
 
 
-def _carry_out(cfg, key, item, act):
-    """Decide and wake the session: (the item to show again if it changed since it was drawn, a message)."""
+def _carry_out(cfg, key, item, act, typed):
+    """Decide and wake the session: (the item to show again if it is still open, a message). `typed` is shown back when it
+    wasn't sent."""
+    def unsent(text):
+        return [f"{text}\n\nNot sent: ", Prose(typed)] if typed else text
+
     with _unbroken():
         try:
             act()
@@ -534,10 +543,15 @@ def _carry_out(cfg, key, item, act):
         except queue.Changed:
             now = queue.get(cfg, item["id"])
             if now and now.get("status") in queue.OPEN:
-                return now, ""
-            return None, f"{_settled(cfg, key, item['id'])} just before your answer, which was not sent."
+                return now, typed and unsent(f"{item['id']} changed while you were typing.")
+            what = _settled(cfg, key, item["id"])
+            if not what:
+                return item, unsent(f"{item['id']} can't be read just now, so your answer was not sent.")
+            return None, unsent(f"{what} just before your answer, which was not sent.")
         except Exception as e:
             now = queue.get(cfg, item["id"]) or {}
+            if not now and not _settled(cfg, key, item["id"]):
+                return item, unsent(f"{item['id']} can't be read just now: {e}")
             if now.get("status") in queue.OPEN:
-                return None, f"{item['id']} is still open: {e}"
+                return None, unsent(f"{item['id']} is still open: {e}")
             return None, f"{item['id']} is {now.get('status')}, but telling the session failed: {e}"
