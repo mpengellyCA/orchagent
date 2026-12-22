@@ -59,16 +59,19 @@ def queued_message(item, cfg=None):
 
 
 def _branch(cwd):
-    """The current branch (also on a repo with no commits yet), else None. At most 2 s in all."""
+    """The current branch (also on a repo with no commits yet; "HEAD" when detached), "" outside a repository, None when
+    that couldn't be found out. At most 2 s in all."""
     end = time.monotonic() + 2
     for args in (["symbolic-ref", "--short", "-q", "HEAD"], ["rev-parse", "--abbrev-ref", "HEAD"]):
         try:
             if end - time.monotonic() <= 0.05:
                 return None
             r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
-                               timeout=end - time.monotonic())
+                               timeout=end - time.monotonic(), env={**os.environ, "LC_ALL": "C"})
             if r.returncode == 0 and r.stdout.strip():
                 return r.stdout.strip()
+            if "not a git repository (or any" in r.stderr:  # not "…: <path>", a worktree whose repository is missing
+                return ""
         except Exception:
             return None
     return None
@@ -107,7 +110,7 @@ def _review_current(cfg, item):
         return True
     entry = sessions.managed_entry(cfg, item.get("sessionId"))
     return review.covers(item, review.check_run(cfg, entry, item.get("cwd"), (item.get("input") or {}).get(
-        "command") or "", item.get("project"), item.get("branch")))
+        "command") or "", item.get("project"), item.get("branch") or None))
 
 
 CHANGED_AGAIN = ("orchAgent: request {id} approved the changed code as it was then, and it has changed since. "
@@ -170,13 +173,14 @@ def _auto(event):
 
 def _same_call(tool, inp, cwd):
     """A test for queue items: is this the very call that the user was shown? The fingerprint says only that it reads
-    alike: the same text does something else in another folder or on another branch."""
+    alike: the same text does something else in another folder or on another branch. An item that doesn't say where it was
+    asked (an old one, or the branch wasn't found) is for no call."""
     branch = functools.cache(lambda: _branch(cwd))
 
     def same(item):
         return bool(item.get("cwd")) and os.path.realpath(item["cwd"]) == os.path.realpath(cwd) and \
             queue.same_input(tool, item.get("input"), inp) and \
-            (tool != "Bash" or not item.get("branch") or item["branch"] == branch())
+            (tool != "Bash" or item.get("branch") is not None and item["branch"] == branch())
     return same
 
 
@@ -242,12 +246,12 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
     held = None if auto else _held_for_user(cfg, sid, entry, fp)
 
     def users(hit):
-        return hit["decision"].get("by") == "user" and (hit.get("category") not in queue.USER_ONLY or same(hit))
+        return hit["decision"].get("by") == "user" and same(hit)
 
     @functools.cache
     def check():
         branch = _branch(cwd)
-        return branch, policy.evaluate(cfg, project, tool, inp, cwd, branch)
+        return branch, policy.evaluate(cfg, project, tool, inp, cwd, branch or None)
 
     def fits(hit):
         if _denied(hit):
@@ -273,7 +277,7 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
     extra = {}
     if review.runs_code(v) and \
             not review.just_checked(cfg, sid, fp, event.get("tool_use_id")):
-        rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch)
+        rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch or None)
         if rv:  # it would run code the session changed that didn't pass the guards: the master decides
             extra = _review_extra(rv, v)
             v = policy.Verdict("judge", review.RULE)
@@ -601,7 +605,7 @@ def _checked(cfg, event, ctx):
     didn't finish, and runs of changed code."""
     sid, entry, cwd, tool, inp, project = ctx
     branch = _branch(cwd) if tool == "Bash" else None
-    v = policy.evaluate(cfg, project, tool, inp, cwd, branch)
+    v = policy.evaluate(cfg, project, tool, inp, cwd, branch or None)
     fp, same = queue.fingerprint(tool, inp), _same_call(tool, inp, cwd)
     # for the others PermissionRequest says it, if Claude Code asks: in auto mode it doesn't
     if v.category == "deny" and (_in_tmux(entry) or _auto(event)):
@@ -613,7 +617,7 @@ def _checked(cfg, event, ctx):
             return v, _ptu_out("ask", f"orchAgent couldn't check this call ({v.rule})")
         return v, _ptu_out("deny", UNCHECKED_BG.format(why=v.rule))
     if review.runs_code(v):
-        rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch)
+        rv = review.check_run(cfg, entry, cwd, str(inp.get("command") or ""), project, branch or None)
         if not rv:
             if review.runner_only(v):
                 review.started(cfg, sid, cwd, fp, event.get("tool_use_id"))
@@ -653,7 +657,8 @@ def _checked(cfg, event, ctx):
         return v, None
     # only an approval given for a floor request unlocks a floor call: not a master/judge approval, and not a
     # user's approval of the same command when it wasn't a floor (the branch or a symlink changed since)
-    hit = _claim_early(cfg, event, sid, entry, fp, accept=lambda h: h.get("category") == "floor" and (_denied(h) or same(h)))
+    hit = _claim_early(cfg, event, sid, entry, fp,
+                       accept=lambda h: h.get("category") == "floor" and (_denied(h) or same(h)))
     if hit:
         return v, _ptu_decision(hit)
     item = queue.find_open(cfg, sid, fp, sessions.lineage(entry), "floor", same)

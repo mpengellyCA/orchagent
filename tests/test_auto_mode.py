@@ -381,6 +381,13 @@ class ReviewTest(AutoBase):
         self.decide(by="user")
         self.assertIsNone(self.pre({**self.call, "cwd": str(self.t.root)}))  # reviewed; the classifier's
 
+    def test_the_users_approval_at_the_dialog_is_for_the_same_call(self):
+        self.pre(self.call)
+        self.decide(by="user")
+        self.assertEqual(self.verdict(self.pre(self.call))[0], "allow")
+        self.assertEqual(self.pr_verdict(self.pr({**self.call, "cwd": str(self.t.root)}))[0], "deny")
+        self.assertEqual(self.pr_verdict(self.pr(self.call))[0], "allow")
+
     def test_the_users_own_approval_is_enough(self):
         self.pre(self.call)
         self.decide(by="user")
@@ -525,6 +532,78 @@ class SameCallTest(AutoBase):
         self.assertIsNone(self.pre())
         self.branch("feat")
         self.assertEqual(self.verdict(self.pre())[0], "allow")
+
+    def approved(self, cwd, between=lambda: None):
+        """Is an approval used, for an auto and for a floor item, given in `cwd`?"""
+        used = []
+        for cmd in (JUDGE, FLOOR):
+            ev = self.event(cmd, cwd=str(cwd))
+            if not self.pre(ev):
+                self.block(ev)
+            self.decide(by="user")
+            between()
+            out = self.pre(ev)
+            used.append(bool(out) and self.verdict(out)[0] == "allow")
+            self.assertEqual(bool(self.items()[-1].get("consumed")), used[-1])
+        self.assertEqual(used[0], used[1])
+        return used[0]
+
+    def test_outside_a_repository(self):
+        self.assertTrue(self.approved(self.t.root))
+        self.assertEqual({i["branch"] for i in self.items()}, {""})
+
+    def test_a_repo_with_no_commits(self):
+        self.assertTrue(self.approved(self.repo))
+        self.assertEqual({i["branch"] for i in self.items()}, {"feat"})
+
+    def test_a_detached_head(self):
+        git = ["git", "-C", str(self.repo), "-c", "user.name=a", "-c", "user.email=a@b.c"]
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        subprocess.run([*git, "checkout", "-q", "--detach"], check=True)
+        self.assertTrue(self.approved(self.repo))
+
+    def test_the_folder_became_a_repository(self):
+        d = self.t.root / "Projects" / "plain"
+        d.mkdir()
+        ev = self.event(cwd=str(d))
+        self.block(ev)
+        self.decide(by="user")
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        self.assertIsNone(self.pre(ev))
+
+    def fail_lookup(self):
+        return mock.patch.object(gate.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 2))
+
+    def test_a_failed_lookup_never_matches(self):
+        for when in ("stored", "used", "both"):
+            for cmd in (JUDGE, FLOOR):
+                with self.subTest(when, cmd=cmd):
+                    ev = self.event(cmd)
+
+                    def ask():
+                        if not self.pre(ev):
+                            self.block(ev)
+                    if when == "used":
+                        ask()
+                    else:
+                        with self.fail_lookup():
+                            ask()
+                    self.decide(by="user")
+                    n = len(self.items())
+                    if when == "stored":
+                        ask()
+                    else:
+                        with self.fail_lookup():
+                            ask()
+                    self.assertFalse(self.items()[n - 1].get("consumed"))
+                    self.assertEqual(self.items()[n]["status"], "escalated")  # a new request
+                    for f in (self.cfg.state_dir / "queue").glob("[pq]*.json"):
+                        f.unlink()
+
+    def test_an_item_without_the_key(self):
+        def forget():
+            queue._update(self.cfg, self.items()[-1]["id"], lambda i: i.pop("branch"))
+        self.assertFalse(self.approved(self.repo, forget))
 
     def test_floor(self):
         """In one folder and on one branch, as for `rm -r build`."""
