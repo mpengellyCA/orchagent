@@ -216,6 +216,9 @@ class Watcher:
         if live.get("checkDown"):
             self._emit(out, ("check", live["checkDown"], e.get("key")), f"AUTO_OFF {label}: {automode.down(live)}. "
                        "There is nothing to approve")
+        if live.get("codeUnchecked"):
+            self._emit(out, ("unchecked", live["codeUnchecked"].get("at"), e.get("key")),
+                       f"CODE_UNCHECKED {label}: {_one(automode.unchecked(live, self.cfg.user_name), 400)}")
         from . import sessions
 
         def said(at):

@@ -130,19 +130,13 @@ def _ptu_out(decision, reason):
                                    "permissionDecisionReason": reason}}
 
 
-def _covers(item, rv, same):
-    """Does an approval cover the code that a call would run now? `rv`: what review.check_run found. If that check didn't
-    finish: only the user's approval of this very call, given while it said so. Nothing is known of the code then."""
-    return review.covers(item, rv) or bool(rv and rv.get("incomplete") and review.allowed_unchecked(item) and same(item))
-
-
 def _review_current(cfg, item):
     """For an approval of changed code: does it cover the code as it is now? (It may have changed since.)"""
     if item.get("rule") != review.RULE:
         return True
-    entry, inp, cwd = sessions.managed_entry(cfg, item.get("sessionId")), item.get("input") or {}, item.get("cwd")
-    return _covers(item, review.check_run(cfg, entry, cwd, inp.get("command") or "", item.get("project"),
-                                          item.get("branch") or None), _same_call(item.get("tool"), inp, cwd))
+    entry = sessions.managed_entry(cfg, item.get("sessionId"))
+    return review.covers(item, review.check_run(cfg, entry, item.get("cwd"), (item.get("input") or {}).get(
+        "command") or "", item.get("project"), item.get("branch") or None))
 
 
 CHANGED_AGAIN = ("orchAgent: request {id} approved the changed code as it was then, and it has changed since. "
@@ -177,15 +171,27 @@ def _review_extra(rv, v):
     """The queue item fields for a run whose changed code was flagged."""
     return {"review": rv["report"], "reviewSummary": review.summary(rv), "reviewHashes": rv["hashes"],
             "reviewLeftOut": rv["leftOut"], "reviewRepo": rv["common"], "reviewAt": rv["at"],
-            "reviewIncomplete": rv.get("incomplete"),
+            "reviewBaselines": rv.get("baselines") or {},
             "runnerRule": next(iter(sorted(review.RUNNER_RULES & ({v.rule} | set(v.allows)))), v.rule)}
 
 
 REVIEW_OFFLINE = ("orchAgent: this runs code the session changed that needs review ({summary}), and the master is "
                   "offline. It is queued as request {id} for {user} on the dashboard. Don't work around it; continue "
                   "with other work and retry this exact call later.")
+UNCHECKED_CODE = ("orchAgent couldn't check the changed code ({why}). Nothing ran, and it can't be approved. Try again in a "
+                  "moment: what was checked is remembered. If that doesn't help, stash large changes or move them out of the "
+                  "repo, or ask {user} to run it in a terminal of their own.")
 UNCHECKED_BG = ("orchAgent couldn't check this call ({why}). Nothing ran. Retry it in a moment; if it keeps "
                 "happening, split it into simpler commands.")
+
+
+def _unchecked(cfg, ctx, rv):
+    """The answer to a call whose changed code couldn't be checked: nobody can approve what isn't known. The watcher tells
+    the master and the user, at most once an hour for a session."""
+    sid, now = ctx[0], time.time()
+    if now - (store.parse_ts((sessions.live_get(cfg, sid).get("codeUnchecked") or {}).get("at")) or 0) > NO_VERDICT_AGAIN:
+        sessions.live_update(cfg, sid, codeUnchecked={"at": store.now(), "why": rv["incomplete"]})
+    return UNCHECKED_CODE.format(why=rv["incomplete"], user=cfg.user_name)
 
 
 def _runs(rv):
@@ -389,24 +395,16 @@ def _review_item(cfg, ctx, fp, extra):
         it = queue.get(cfg, it["id"]) or it
         if it.get("status") == "decided" and not it.get("consumed") and not _denied(it):
             queue._update(cfg, it["id"], lambda i: i.update(codeChanged=True))
-    if item and queue.revise(cfg, item["id"], _code_why(item, extra), **extra):
+    if item and queue.revise(cfg, item["id"], CODE_DIFFERS, **extra):
         return queue.get(cfg, item["id"])
     # none, or decided meanwhile: that decision was on the code as it was; this is a new request
     return _create(cfg, ctx, fp, "judge", review.RULE, **extra)
 
 
 def _same_code(item, extra):
-    """Does the item say already what the check found? While checks don't finish, what they saw differs by chance."""
-    if item.get("reviewIncomplete") and extra["reviewIncomplete"]:
-        return True
-    return item.get("reviewHashes") == extra["reviewHashes"] and not item.get("reviewIncomplete") and \
-        not extra["reviewIncomplete"]
-
-
-def _code_why(item, extra):
-    if extra["reviewIncomplete"]:
-        return f"{review.UNCHECKED} ({extra['reviewIncomplete']})"
-    return CODE_DIFFERS if "reviewHashes" in item else "it runs changed code that was flagged"
+    """Does the item say already what the check found?"""
+    return item.get("reviewHashes") == extra["reviewHashes"] and \
+        (item.get("reviewBaselines") or {}) == extra["reviewBaselines"]
 
 
 def _floor_item(cfg, ctx, fp, rule, extra):
@@ -414,12 +412,12 @@ def _floor_item(cfg, ctx, fp, rule, extra):
     flagged (_review_extra). The user sees both, and their approval covers exactly that code."""
     item = _open_item(cfg, ctx, fp, "floor")
     if item and extra and not _same_code(item, extra):
-        queue.revise(cfg, item["id"], _code_why(item, extra), **extra)
+        queue.revise(cfg, item["id"], CODE_DIFFERS if "reviewHashes" in item else "it runs changed code that was flagged",
+                     **extra)
         item = queue.get(cfg, item["id"])
     item = item or _create(cfg, ctx, fp, "floor", rule, **extra)
     if item.get("status") == "pending":
-        unchecked = f". {review.UNCHECKED} ({item['reviewIncomplete']})" if item.get("reviewIncomplete") else ""
-        item = queue.escalate(cfg, item["id"], _floor_why(cfg, ctx, fp, rule) + unchecked)
+        item = queue.escalate(cfg, item["id"], _floor_why(cfg, ctx, fp, rule))
     return item
 
 
@@ -574,7 +572,7 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
         if hit.get("category") == "auto":  # the user approved it as an ordinary call
             return same(hit) and check()[1].category not in ("floor", "deny")
         if hit.get("category") == "floor":
-            return same(hit) and (not auto or check()[1].category == "floor") and _covers(hit, flagged(), same)
+            return same(hit) and (not auto or check()[1].category == "floor") and review.covers(hit, flagged())
         return not auto and not held
 
     def recheck(cur):
@@ -587,6 +585,9 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
                 cur.get("category") in queue.USER_ONLY and not _same_call(tool, inp, cwd)(cur):
             return _pr_out("deny", MOVED_ON.format(id=cur["id"]))
         return None
+
+    if "incomplete" in (flagged() or {}):
+        return _pr_out("deny", _unchecked(cfg, ctx, flagged()))
 
     # 1. retry fast path
     hit = _claim_decision(cfg, sid, entry, fp, accept=fits) or \
@@ -992,6 +993,8 @@ def _checked(cfg, event, ctx):
         if review.runs_code(v) else None
     if rv:
         review.forget_run(cfg, sid)  # an earlier clean check must not stand in for this one
+        if "incomplete" in rv:
+            return v, _ptu_out("deny", _unchecked(cfg, ctx, rv))
     if review.runs_code(v) and v.category != "floor":
         if not rv:
             if review.runner_only(v):
@@ -999,7 +1002,7 @@ def _checked(cfg, event, ctx):
             return v, None
         # only an approval of exactly this code (the files may have changed after it was given)
         hit = _claim_early(cfg, event, sid, entry, fp,
-                           accept=lambda h: h.get("rule") == review.RULE and _covers(h, rv, same))
+                           accept=lambda h: h.get("rule") == review.RULE and review.covers(h, rv))
         if hit:
             if hit["decision"]["behavior"] == "allow":
                 review.accept(cfg, hit)
@@ -1027,7 +1030,7 @@ def _checked(cfg, event, ctx):
     # user's approval of the same command when it wasn't a floor (the branch or a symlink changed since)
     hit = _claim_early(cfg, event, sid, entry, fp,
                        accept=lambda h: h.get("category") == "floor" and
-                       (_denied(h) or same(h) and _covers(h, rv, same)))
+                       (_denied(h) or same(h) and review.covers(h, rv)))
     if hit:
         if rv and not _denied(hit):
             review.accept(cfg, hit)

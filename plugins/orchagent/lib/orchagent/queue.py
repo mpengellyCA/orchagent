@@ -207,9 +207,6 @@ def decide(cfg, item_id, behavior, scope, by, reason, shown=None, rev=None) -> d
         if behavior == "allow" and item.get("category") == "auto" and by != "user":
             raise ValueError(f"{item_id} was stopped by Claude Code's auto mode: only the user can approve it, and no "
                              "delegation covers it. You can deny it, with advice for the session")
-        if behavior == "allow" and item.get("reviewIncomplete") and by != "user":
-            raise ValueError(f"the changed code that {item_id} runs couldn't be checked ({item['reviewIncomplete']}): only "
-                             "the user can approve it")
         if scope == "session" and item.get("category") == "auto":
             raise ValueError(f"{item_id} was stopped by Claude Code's auto mode: it can only be decided once")
         if scope == "session" and item.get("category") == "floor":
@@ -223,8 +220,7 @@ def decide(cfg, item_id, behavior, scope, by, reason, shown=None, rev=None) -> d
             item["decision"]["reviewHashes"] = dict(item.get("reviewHashes") or {})
             item["decision"]["reviewRepo"] = item.get("reviewRepo")
             item["decision"]["reviewAt"] = item.get("reviewAt")
-            if item.get("reviewIncomplete"):
-                item["decision"]["reviewIncomplete"] = item["reviewIncomplete"]
+            item["decision"]["reviewBaselines"] = item.get("reviewBaselines") or {}
 
     item = _update(cfg, item_id, apply)
     _log(cfg, "decided", id=item_id, behavior=behavior, scope=scope, by=by, reason=reason,

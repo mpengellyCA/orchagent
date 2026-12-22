@@ -127,6 +127,10 @@ def _needs(cfg, now):
         down = store.parse_ts(live.get("checkDown"))
         if down and now - down < DOWN_SECONDS:
             out.append(Need(f"check:{e.get('key')}:{live['checkDown']}", e, automode.down(live), down))
+        at = store.parse_ts((live.get("codeUnchecked") or {}).get("at"))
+        if at and now - at < DOWN_SECONDS:
+            out.append(Need(f"unchecked:{e.get('key')}:{live['codeUnchecked']['at']}", e,
+                            automode.unchecked(live, cfg.user_name), at))
         if e.get("trustAsked"):
             out.append(Need(f"trust:{e.get('key')}:{e['trustAsked']}", e, "it hasn't started: Claude Code asks whether to "
                             "trust its folder. Open the session to answer", e["trustAsked"]))

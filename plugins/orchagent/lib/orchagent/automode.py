@@ -36,6 +36,13 @@ def args(permission) -> list:
     return ["--settings", json.dumps(settings())] if permission == "auto" else []
 
 
+def unchecked(live, user):
+    """For the master and the user: a run didn't happen because its code couldn't be checked (gate._unchecked)."""
+    return (f"orchAgent couldn't check the changed code that this session wants to run ({live['codeUnchecked'].get('why')}), so "
+            "it didn't run. There is nothing to approve. It can try again, or stash large changes; or "
+            f"{user} runs it in a terminal")
+
+
 def down(live) -> str:
     """What to say when `live` has checkDown: the classifier gave no verdict, so there is nothing to approve."""
     if live.get("checkTooLong"):
