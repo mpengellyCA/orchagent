@@ -230,8 +230,9 @@ class LaunchTest(Base):
         self.assertEqual(env["KEEP_ME"], "yes")
         self.assertFalse(spec.exists())
         # the process the hooks will find: exec changes neither its pid nor its start time (field 22)
-        self.assertEqual(launcher.find(self.cfg, "abc")["process"],
-                         {"pid": pid, "started": int(proc_stat.rsplit(")", 1)[1].split()[19])})
+        process = {"pid": pid, "started": int(proc_stat.rsplit(")", 1)[1].split()[19])}
+        self.assertEqual(launcher.find(self.cfg, "abc")["process"], process)
+        self.assertEqual(env["ORCH_PROCESS"], "{pid} {started}".format(**process))
 
     def test_exec_does_not_start_claude_ungated(self):
         def unwritable(*a, **k):

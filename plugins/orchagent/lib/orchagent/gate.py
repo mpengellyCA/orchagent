@@ -671,9 +671,12 @@ def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, starte
         res = recheck(cur) if recheck and not _denied(cur) else None
         if res:
             return res
-        if not queue.claim(cfg, cur["id"]) and not _denied(cur):  # a parallel identical call used it
+        won = queue.claim(cfg, cur["id"])
+        now = queue.get(cfg, cur["id"]) or cur  # as it was claimed: it may have been decided anew
+        if not won and not _denied(now):  # a parallel identical call used it
             return deny(NOT_DECIDED.format(id=cur["id"]))
-        return _decision_out(cfg, queue.get(cfg, cur["id"]) or cur)
+        anew = recheck and not _denied(now) and now.get("decision") != cur.get("decision")
+        return anew and recheck(now) or _decision_out(cfg, now)
 
     def after_judge(cur):
         if cur.get("status") == "decided":
@@ -872,7 +875,10 @@ def _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started, lif
         held = _held_for_user(cfg, sid, entry, fp)  # a parallel call was blocked meanwhile
         if held:
             return _ptu_out("deny", queued_message(held, cfg)), False
-        res = use() or _denied(cur) and _ptu_decision(cur)  # a denial also when an identical call has used it
+        res = use()
+        now = queue.get(cfg, cur["id"]) or cur
+        if not res and _denied(now):  # also when an identical call has used the denial
+            res = _ptu_decision(now)
         return res or _ptu_out("deny", NOT_DECIDED.format(id=cur["id"])), bool(res)
 
     res = use()

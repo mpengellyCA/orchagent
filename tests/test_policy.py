@@ -115,6 +115,27 @@ class PolicyTest(unittest.TestCase):
                 v = self.bash(cmd)
                 self.assertEqual((v.category, v.rule), ("floor", "floor:orch-control"))
 
+    def test_the_config_and_its_state_note_are_floor(self):
+        """The hooks find the managed sessions by them, wherever the config is kept."""
+        d = self.t.path.parent
+        for name in (self.t.path.name, f".{self.t.path.name}.state"):
+            f = d / name
+            for tool in ("Write", "Edit"):
+                v = policy.evaluate(self.cfg, "demo-app", tool, {"file_path": str(f)}, str(self.repo), "feat")
+                self.assertEqual(v.rule, "floor:orch-control", (tool, name))
+            for cmd in (f"echo x > {f}", f"cd {d} && echo x > {name}", f"rm -f {f}", f"mv a {f}", f"cp a {f}", f"mkdir {f}",
+                        f"touch {f}", f"chmod 000 {f}", f"ln -sf a {f}", f"python3 -c \"open('{f}', 'w')\""):
+                with self.subTest(cmd):
+                    self.assertEqual(self.bash(cmd).category, "floor")
+        self.assertNotEqual(self.bash(f"mkdir {d}/other").rule, "floor:orch-control")
+        real = d / "dotfiles.toml"
+        self.t.path.rename(real)
+        self.t.path.symlink_to(real)
+        policy._cache.clear()
+        for f in (real, self.t.path):
+            v = policy.evaluate(self.cfg, "demo-app", "Write", {"file_path": str(f)}, str(self.repo), "feat")
+            self.assertEqual(v.rule, "floor:orch-control", f)
+
     def test_ordinary_commands_are_not_terminal_control(self):
         # in a repo named like the socket: the expanded words then carry that name in their paths
         repo = self.t.root / "Projects" / "orchagent"

@@ -96,6 +96,33 @@ class EarlyGateTest(EarlyGateBase):
         self.assertIn("use make instead", why)
         self.assertEqual(self.notices, [])
 
+    def test_a_decision_that_changes_as_the_hold_claims_it(self):
+        real = queue.claim
+        for run, verdict in ((self.pre, self.verdict), (self.pr, self.pr_verdict)):
+            for won in (True, False):
+                def denied(cfg, item_id, **kw):
+                    queue.decide(cfg, item_id, "deny", "once", "user", "use make instead")
+                    if not won:
+                        real(cfg, item_id)
+                    return real(cfg, item_id, **kw)
+                with self.subTest(run.__name__, won=won), mock.patch.object(queue, "claim", side_effect=denied):
+                    d, why = verdict(run(self.event(f"touch {run.__name__}{won}"), ft=self.deciding()))
+                    self.assertEqual(d, "deny")
+                    self.assertIn("use make instead", why)
+
+    def test_an_approval_given_anew_as_the_hold_claims_it_is_checked(self):
+        real = queue.claim
+
+        def anew(cfg, item_id, **kw):
+            p = mock.patch.object(policy, "evaluate", return_value=policy.Verdict("floor", "floor:push"))
+            p.start()  # e.g. another branch was checked out
+            self.addCleanup(p.stop)
+            queue.decide(cfg, item_id, "allow", "once", "master", "again")
+            return real(cfg, item_id, **kw)
+        with mock.patch.object(queue, "claim", side_effect=anew):
+            d, why = self.pr_verdict(self.pr(ft=self.deciding()))
+        self.assertEqual((d, "changed while it waited" in why), ("deny", True), why)
+
     def test_undecided_is_queued(self):
         ft = FakeTime(self.beat)
         d, why = self.verdict(self.pre(ft=ft))

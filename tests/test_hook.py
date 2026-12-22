@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -88,6 +89,85 @@ class HookTest(unittest.TestCase):
             self.assertIn(self.tool()[0], ("ask", "deny"))
             self.assertEqual(self.hook("PreToolUse", {"session_id": "other", "tool_name": "Bash",
                                                       "tool_input": {"command": "ls"}}), "")
+
+    def raw(self, text, env=None, claude=False):
+        """What PreToolUse answers to this input. `claude`: under a stand-in for the Claude that `orch _exec` became."""
+        argv = [sys.executable, str(HOOK), "PreToolUse"]
+        if claude:
+            fake = self.t.root / "claude" / "versions" / "9.9.9"
+            if not fake.exists():
+                fake.parent.mkdir(parents=True)
+                fake.symlink_to(shutil.which("sh"))
+            argv = [str(fake), "-c", 'export ORCH_PROCESS="$$ $(cut -d" " -f22 /proc/$$/stat)"; "$@"; exit $?', "sh", *argv]
+        r = subprocess.run(argv, input=text if isinstance(text, bytes) else text.encode(), capture_output=True, timeout=30,
+                           env={**os.environ, "ORCH_CONFIG": str(self.t.path), "HOME": str(self.t.root), **(env or {})})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout and json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"]
+
+    def call(self, sid, tool="Bash", **inp):
+        return json.dumps({"session_id": sid, "cwd": str(self.proj), "tool_name": tool, "tool_input": inp or {"command": "ls"}})
+
+    def test_a_state_note_that_leads_nowhere(self):
+        note = self.t.path.with_name(f".{self.t.path.name}.state")
+        default = self.t.root / ".local" / "share" / "orchagent"
+        with TempConfig(state_dir=str(default)) as t:
+            sessions.register(t.cfg, "s1", "task", str(self.proj), "joined")
+        self.t.path.write_text("[[[")
+        for bad in (str(self.t.root / "elsewhere"), "", "relative", b"\xff", None):
+            with self.subTest(bad=bad):
+                if bad is None:
+                    note.unlink()
+                    note.mkdir()
+                else:
+                    note.write_bytes(bad if isinstance(bad, bytes) else bad.encode())
+                self.assertEqual(self.raw(self.call("s1")), "deny")
+                self.assertFalse(self.raw(self.call("other")))
+
+    def test_a_note_that_cannot_be_written_is_logged(self):
+        self.manage()
+        self.t.path.with_name(f".{self.t.path.name}.state").mkdir()
+        self.hook("SessionStart", {}, {"HOME": str(self.t.root)})
+        self.assertIn("state", (self.cfg.state_dir / "hook-errors.log").read_text())
+
+    def test_the_process_orch_exec_became_is_managed(self):
+        """Also when no registry names it; not a session that was let go."""
+        good = self.t.path.read_text()
+        for config in ("[[[", good):
+            self.t.path.write_text(config)
+            self.assertEqual(self.raw(self.call("s1"), claude=True), "deny")
+            self.assertFalse(self.raw(self.call("s1"), {"ORCH_PROCESS": "1 1"}))
+            self.assertEqual(self.raw("{", claude=True), "deny")
+            self.assertFalse(self.raw("{"))
+        self.manage()
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["status"] = "retired"
+        self.assertFalse(self.raw(self.call("s1"), claude=True))
+        self.assertFalse(self.raw("{" + self.call("s1")))
+
+    def test_a_broken_config_still_guards_what_is_read(self):
+        self.manage()
+        self.hook("SessionStart", {}, {"HOME": str(self.t.root)})
+        self.t.path.write_text("[[[")
+        for path, held in ((".env", True), ("~/.ssh/id_rsa", True), ("key.pem", True), ("app.py", False)):
+            for tool, inp in (("Read", {"file_path": path}), ("Grep", {"path": path, "pattern": "x"}),
+                              ("Glob", {"path": path, "pattern": "*"})):
+                inp = {k: os.path.join(self.proj, os.path.expanduser(v)) if "path" in k else v for k, v in inp.items()}
+                with self.subTest(tool, path=path):
+                    self.assertEqual(self.raw(self.call("s1", tool, **inp)) or None, "deny" if held else None)
+                    self.assertFalse(self.raw(self.call("other", tool, **inp)))
+
+    def test_deeply_nested_input_and_other_ids_in_it(self):
+        self.manage()
+        deep = '{"a":' * 200000
+        held = ('{"session_id": "s1", "tool_input": ' + deep, '{"tool_input": {"session_id": "x"}, "session_id": "s1", "b": ' + deep,
+                '{"session_id": "s1", "tool_input": {"session_id": "x"}, "b": ' + deep,
+                '{"tool_input": {"command": "\\"session_id\\": \\"x\\""}, "session_id": "s1", "b": ' + deep, "[7", )
+        for text in held[:-1]:
+            self.assertIn(self.raw(text), ("ask", "deny"), text[:80])
+        self.assertFalse(self.raw(held[-1]))
+        self.assertFalse(self.raw('{"session_id": "other", "tool_input": {"command": "\\"session_id\\": \\"s1\\""}, "b": ' + deep))
+        self.assertIn(self.raw('{"tool_input": {"session_id": "x"}, "session_id": "s1"}'), (b"", ""))  # valid: `null` tool
+        self.assertFalse(self.raw("[1]"))
 
     def test_input_that_cannot_be_read(self):
         self.manage()

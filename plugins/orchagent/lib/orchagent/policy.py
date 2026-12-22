@@ -978,7 +978,11 @@ def _placeholders(cfg):
     while d not in (os.path.realpath(home), "/"):
         above.add(re.escape(d))
         d = os.path.dirname(d)
-    files = [esc(p) for p in (cfg.state_dir, cfg.policy_dir, cfg.path) if p]
+    config_path = "(?!)"
+    if cfg.path:  # with config.note_state's file beside it; `path` itself may be a link
+        name = re.escape(cfg.path.name)
+        config_path = rf"(?:{esc(cfg.path)}|{esc(cfg.path.parent)}/(?:{name}|\.{name}\.state))"
+    files = [esc(cfg.state_dir), esc(cfg.policy_dir), config_path]
     for p in (cfg.state_dir, cfg.policy_dir):  # as a program spells them: '~/.config/x', Path.home() / '.config' / 'x'
         if Path(p).is_relative_to(home):
             files.append(r"""(?:~/|\bhome\(\)\s*/\s*["'])""" + r"""(?:/|["']\s*/\s*["'])""".join(
@@ -986,7 +990,7 @@ def _placeholders(cfg):
     return {"{orch}": _ORCH_CONTROL, "{runs_orch}": _RUNS_ORCH, "{drives}": _DRIVES, "{above}": f"(?:{'|'.join(sorted(above))})",
             "{orch_files}": f"(?:{'|'.join(files)})", "{home}": re.escape(home), "{git}": GIT, "{git_ro}": GIT_RO, "{state_dir}": esc(cfg.state_dir),
             "{policy_dir}": esc(cfg.policy_dir), "{port}": str(cfg.port),
-            "{config_path}": esc(cfg.path) if cfg.path else "(?!)"}
+            "{config_path}": config_path}
 
 
 def _compile(pattern, ph):

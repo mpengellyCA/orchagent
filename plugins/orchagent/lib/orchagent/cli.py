@@ -460,6 +460,8 @@ def _exec(cfg, a):
         argv = json.loads(spec.read_text())
         spec.unlink()
         sessions.record_process(cfg, a.key)
+        # its hooks tell by this that it is managed when neither the config nor the registry can say so
+        os.environ["ORCH_PROCESS"] = f"{os.getpid()} {sessions.process_started(os.getpid())}"
         for name in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE", "KITTY_LISTEN_ON"):
             os.environ.pop(name, None)
         os.execvp(argv[0], argv)

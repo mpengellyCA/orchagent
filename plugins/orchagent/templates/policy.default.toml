@@ -206,7 +206,7 @@ pattern = '''(?s)^(?:python[\d.]*|node|deno|bun|perl|ruby|php|lua)\b.*{orch_file
 name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
-pattern = '''(>|\btee\b|\bsed\s+-i|^cp\b|^mv\b|^rm\b|^ln\b|^install\b|^dd\b|^truncate\b).*({state_dir}|{policy_dir}|{config_path})'''
+pattern = '''(>|\btee\b|\bsed\s+-i|^cp\b|^mv\b|^rm\b|^ln\b|^install\b|^dd\b|^truncate\b).*({state_dir}|{policy_dir}|{config_path})|^(?:mkdir|touch|chmod)\b.*{config_path}'''
 
 # the master runs in {state_dir}/master, and also loads CLAUDE.md and .claude/ from the folders above it, up to home:
 # who writes these instructs it. ~/.local/bin/orch and orchagent are what it and the user run

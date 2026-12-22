@@ -50,29 +50,74 @@ def _on_alarm(signum, frame):
     raise HookTimeout()  # PermissionRequest: unwind the hold (its cleanup runs); printing nothing shows the dialog
 
 
-def _listed():
-    """Is the session's id anywhere in the registry's text, whatever state the file is in?"""
+def _own_process():
+    """The process that `orch _exec` became, if this hook runs under it (and not under another Claude inside it)."""
     try:
-        text = (_state["registry"]).read_text(errors="replace")
-    except (KeyError, OSError):
-        return False
-    return bool(_state.get("sid")) and f'"{_state["sid"]}"' in text
+        from orchagent import sessions
+        pid, started = map(int, os.environ["ORCH_PROCESS"].split())
+        if sessions.is_running(pid, started) and sessions.claude_ancestor_pid(max_depth=2) == pid:
+            return {"pid": pid, "started": started}
+    except Exception:
+        pass
+    return None
+
+
+def _found():
+    """Is this a managed session, as far as can be told from the registry files, damaged or not, and the process?"""
+    sids, own, known = _state.get("sids") or set(), _own_process(), False
+    for path in _state.get("registries") or []:
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        try:
+            from orchagent import sessions
+            for e in json.loads(text):
+                if sids & sessions.lineage(e) or own and e.get("process") == own:
+                    known = True
+                    if e.get("status") not in ("removed", "stopped", "retired"):
+                        _state["background"] = sessions.unattended(e)
+                        return True
+        except Exception:  # damaged
+            if any(f'"{sid}"' in text for sid in sids):
+                _state["background"] = bool(own)
+                return True
+    if own and not known:
+        _state["background"] = True
+        return True
+    return False
 
 
 def _is_managed():
-    """When something failed before that was known, a session in the registry counts as managed."""
-    return _listed() if _state["managed"] is None else _state["managed"]
+    """Also when something failed before that was known."""
+    return _found() if _state["managed"] is None else _state["managed"]
 
 
 def _read_input():
-    """The hook's input. When it can't be read, the session's id is still looked for, for _is_managed."""
+    """The hook's input. When it can't be read, the session's id is still looked for, for _found: any that isn't inside a
+    string, as a tool's input may hold one too."""
     raw = sys.stdin.buffer.read()
     try:
-        return json.loads(raw or b"{}")
-    except ValueError:
-        m = re.search(rb'"session_id"\s*:\s*"([\w.-]+)"', raw)
-        _state["sid"] = m and m[1].decode()
+        data = json.loads(raw or b"{}")
+        if not isinstance(data, dict):
+            raise ValueError("the hook's input isn't an object")
+    except (ValueError, RecursionError):
+        _state["sids"] = {m.decode() for m in re.findall(rb'"session_id"\s*:\s*"([\w.-]+)"', raw)}
         raise
+    _state["sids"] = {data["session_id"]} if isinstance(data.get("session_id"), str) else set()
+    return data
+
+
+def _may_read(config, cfg, data):
+    """Does the shipped policy let a session read this? The user's own can't be found without the config."""
+    from dataclasses import replace
+    from orchagent import policy
+    try:
+        return data.get("tool_name") in READS and policy.evaluate(
+            replace(cfg, policy_dir=Path("/dev/null"), path=config.default_path()), None, data["tool_name"],
+            data.get("tool_input") or {}, data.get("cwd") or os.getcwd(), None).category == "allow"
+    except Exception:
+        return False
 
 
 def _no_config(event, error):
@@ -81,15 +126,19 @@ def _no_config(event, error):
     if event not in ("PreToolUse", "PermissionRequest"):
         return
     from orchagent import config, sessions
-    cfg = config.Config(state_dir=config.last_state())
-    _state["registry"] = cfg.state_dir / "managed.json"
+    folders = [config.last_state()]
+    if not (folders[0] / "managed.json").is_file():
+        folders.append(config.default_state())
+    _state["registries"] = [d / "managed.json" for d in folders]
     data = _read_input()
-    _state["sid"] = data.get("session_id")
-    entry = sessions.managed_entry(cfg, _state["sid"], data.get("cwd") or os.getcwd())
-    _state["managed"] = bool(entry) or _listed() and not sessions.registry_ok(cfg)
-    if not _state["managed"] or data.get("tool_name") in READS:
+    cfgs = [config.Config(state_dir=d) for d in folders]
+    entry = next(filter(None, (sessions.managed_entry(c, data.get("session_id"), data.get("cwd") or os.getcwd())
+                               for c in cfgs)), None)
+    _state["managed"] = bool(entry) or _found()
+    if not _state["managed"] or _may_read(config, cfgs[0], data):
         return
-    why = f"orchAgent's config can't be read: {error}; the user has to fix it. Until then you can only read files"
+    why = (f"orchAgent's config can't be read: {error}; the user has to fix it. Until then you can only read files, and "
+           "none that may hold secrets")
     if event == "PreToolUse":
         out({"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "deny",
                                     "permissionDecisionReason": why}})
@@ -183,23 +232,28 @@ def main():
         cfg = _cfg = config.load()
     except config.NotConfigured as e:
         return _no_config(event, e)
-    _state["registry"] = cfg.state_dir / "managed.json"
+    _state["registries"] = [cfg.state_dir / "managed.json"]
     from orchagent import mailbox, queue, sessions, store
 
     data = _read_input()
-    sid = _state["sid"] = data.get("session_id")
+    sid = data.get("session_id")
     if not sid:
+        if _found():
+            raise ValueError("the hook's input has no session_id")
         return
     cwd = data.get("cwd") or os.getcwd()
     managed = sessions.managed_entry(cfg, sid, cwd)
-    if not managed and _listed() and not sessions.registry_ok(cfg):
-        raise ValueError("managed.json is damaged")
+    if not managed and _found():
+        raise ValueError("managed.json is damaged or lacks this session")
     if managed and event == "SessionStart":
         managed = sessions.follow_switch(cfg, managed, sid)
     _state["managed"] = bool(managed)
     _state["background"] = bool(managed) and sessions.unattended(managed)
     if managed:
-        config.note_state(cfg)
+        try:
+            config.note_state(cfg)
+        except OSError as e:
+            _log_error(OSError(f"can't note the state folder beside the config: {e}"))
     if event == "SessionStart":
         # before the workspace check: the master's own folder is outside it
         try:
@@ -358,7 +412,7 @@ if __name__ == "__main__":
             if _state["event"] == "PreToolUse" and _is_managed():
                 # the gate failed: a managed session's call is not let through unchecked
                 out(_unchecked("orchAgent couldn't check this call"))
-            elif _state["event"] == "PermissionRequest" and _state.get("background"):
+            elif _state["event"] == "PermissionRequest" and _is_managed() and _state.get("background"):
                 # nobody sits at a background session to answer the dialog that printing nothing would show
                 out({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {
                     "behavior": "deny", "message": "orchAgent couldn't decide this in time; it stays queued. "
