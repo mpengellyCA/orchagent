@@ -1008,23 +1008,30 @@ class SameCallTest(AutoBase):
                     queue.decide(self.cfg, old["id"], "allow", "once", "user", "yes", rev=1)
                     self.assertEqual(self.verdict(self.pre(ev))[0], "allow")
 
+    NOT_RECORDED = "the files it names weren't recorded when this was filed; they may have changed"
+
     def test_items_from_before_there_was_a_file_digest(self):
-        f = self.repo / "job.py"
-        for cmd, lost in (("python3 job.py", ["files"]), ("sudo ./job.py", ["files"])):
-            with self.subTest(cmd, lost=lost):
-                f.write_text("1")
+        (self.repo / "job.py").write_text("1")
+        for cmd, names in (("python3 job.py", True), ("sudo ./job.py", True), (JUDGE, False), ("git push", False)):
+            with self.subTest(cmd):
                 n, ev = len(self.items()), self.event(cmd)
                 self.pre(ev) or self.block(ev)
-                old = queue._update(self.cfg, self.items()[-1]["id"], lambda i: [i.pop(k) for k in lost])
-                self.pre(ev)
-                item = self.items()[-1]
-                self.assertEqual((len(self.items()), item.get("rev"), item["escalation"]), (n + 1, None, old["escalation"]))
-                self.assertEqual(item["branch"], "feat")
-                self.decide(by="user")
+                old = queue._update(self.cfg, self.items()[-1]["id"], lambda i: i.pop("files"))
+                for _ in range(2):  # once per item
+                    self.pre(ev)
+                    item = self.items()[-1]
+                    self.assertEqual((len(self.items()), item.get("rev"), bool(item["files"])), (n + 1, 1 if names else None, True))
+                    why = f"{self.NOT_RECORDED}. {old['escalation']['why']}" if names else old["escalation"]["why"]
+                    self.assertEqual(item["escalation"]["why"], why)
+                if names:
+                    with self.assertRaises(queue.Changed):
+                        self.decide(by="user")
+                self.decide(by="user", rev=item.get("rev"))
                 self.assertEqual(self.verdict(self.pre(ev))[0], "allow")
 
     def test_an_unused_approval_from_before_there_was_a_file_digest(self):
-        for cmd in ("python3 job.py", "sudo ./job.py"):
+        (self.repo / "job.py").write_text("1")
+        for cmd, names in (("python3 job.py", True), ("sudo ./job.py", True), ("git push", False)):
             with self.subTest(cmd):
                 ev = self.event(cmd)
                 self.pre(ev) or self.block(ev)
@@ -1032,7 +1039,8 @@ class SameCallTest(AutoBase):
                 old = queue._update(self.cfg, self.items()[-1]["id"], lambda i: i.pop("files"))
                 self.assertEqual(self.verdict(self.pre(ev))[0], "deny")
                 why = self.items()[-1]["escalation"]["why"]
-                self.assertIn(f"{old['id']} was approved before", why)
+                self.assertIn(f"{old['id']} was approved", why)
+                self.assertEqual(self.NOT_RECORDED in why, names, why)
                 self.assertNotIn("has changed", why)
                 self.decide(by="user")
                 self.assertEqual(self.verdict(self.pre(ev))[0], "allow")

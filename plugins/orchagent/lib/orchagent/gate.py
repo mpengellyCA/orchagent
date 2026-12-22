@@ -50,7 +50,7 @@ MIXED = ("orchAgent: the master may approve {rule} here, but this command also d
 MOVED_ON = ("orchAgent: request {id} was decided, but what this call would do changed while it waited. Nothing ran. Retry "
             "the same call: it is checked again.")
 TOO_MANY = ("orchAgent: this command names too many files to approve; split it. Nothing ran, and no request was filed.")
-UNKNOWN_FILES = " before orchAgent noted the files that a call names, so it asks again"
+NOT_RECORDED = "the files it names weren't recorded when this was filed; they may have changed"
 MAX_NAMED, MAX_LOOKS = 5000, 500_000  # files and folders a command may name, and paths tried to find them
 # files whose content is compared, and up to how many bytes; others are known by their inode's state
 MAX_HASHED_FILES, MAX_HASHED = 64, 8 * 1024 * 1024
@@ -302,10 +302,14 @@ def _too_many(tool, inp, cwd):
     return tool == "Bash" and _named(str(inp.get("command") or ""), cwd) is None
 
 
+def _names_files(tool, inp, cwd):
+    return bool(_files(tool, inp, cwd)) if tool != "Bash" else _named(str(inp.get("command") or ""), cwd) != []
+
+
 def _compare(tool, inp, cwd):
     """A test for queue items: is this the very call that the user was shown? "" if not, "same" if it is, and "changed",
-    "expired" or "unknown" (filed before items had `files`) if it is but an approval of it doesn't count. The fingerprint says only that it reads alike: the same
-    text does something else in another folder, on another branch or with other files. An item that doesn't say where it
+    "expired" or "unknown" (filed before items had `files`) if it is but an approval of it doesn't count.
+    The fingerprint says only that it reads alike: the same text does something else in another folder, on another branch or with other files. An item that doesn't say where it
     was asked (an old one, or the branch wasn't found) is for no call."""
     branch, files = functools.cache(lambda: _branch(cwd)), functools.cache(lambda: _files(tool, inp, cwd))
 
@@ -345,7 +349,8 @@ def _open_item(cfg, ctx, fp, category):
     state = item and compare(item)
     if state in ("changed", "unknown"):
         files = _files(tool, inp, cwd)
-        why = "a file it names has changed since" if state == "changed" else ""
+        why = "a file it names has changed since" if state == "changed" else \
+            NOT_RECORDED if _names_files(tool, inp, cwd) else ""
         if files is not None and not queue.revise(cfg, item["id"], why, files=files):
             return None  # decided meanwhile
     return item and queue.get(cfg, item["id"])
@@ -415,8 +420,13 @@ def _users_again(cfg, ctx, fp):
     if not last or last.get("status") != "decided" or last.get("consumed") or compare(last) == "same":
         return None
     return _file_stopped(cfg, ctx, fp, f"{last['id']} was approved" + {
-        "expired": ", but that is more than a day ago", "unknown": UNKNOWN_FILES}.get(
+        "expired": ", but that is more than a day ago", "unknown": _unused(tool, inp, cwd)}.get(
             compare(last), ", but a file it names or the code it runs has changed since"))
+
+
+def _unused(tool, inp, cwd):
+    """Why an approval from before items had `files` isn't used."""
+    return f", but {NOT_RECORDED}" if _names_files(tool, inp, cwd) else " before an update of orchAgent, so it asks again"
 
 
 def _floor_why(cfg, ctx, fp, rule):
@@ -424,7 +434,7 @@ def _floor_why(cfg, ctx, fp, rule):
     compare = _compare(tool, inp, cwd)
     old = queue.newest(cfg, sid, fp, sessions.lineage(entry), "floor", lambda i: i.get("decision") and compare(i))
     unused = old and compare(old) == "unknown" and not _denied(old) and not old.get("consumed")
-    return f"floor: {rule}" + (f". {old['id']} was approved{UNKNOWN_FILES}" if unused else "")
+    return f"floor: {rule}" + (f". {old['id']} was approved{_unused(tool, inp, cwd)}" if unused else "")
 
 
 def _stopped_before(cfg, event, ctx, fp):
