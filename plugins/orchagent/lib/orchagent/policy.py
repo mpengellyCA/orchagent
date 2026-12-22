@@ -163,6 +163,7 @@ def _lex(command):
     comment inside a group. Only a command that parses may be allowed without review."""
     out, i, q, n, ok = [], 0, None, len(command), True
     esc = -1  # just after the last backslash escape
+    bare = re.sub(r"\\.|'[^\w']*'", lambda m: "_" * len(m.group(0)), command)  # no escaped or quoted `}`
     while i < n:
         c = command[i]
         if q == "'":
@@ -194,7 +195,7 @@ def _lex(command):
         elif c == "#" and command[i - 1:i] == ")" and i != esc:
             ok = False  # a comment after `( … )`, text after `$( … )`
         elif c == "#" and _starts_word(command, i, esc):
-            if any(command.rfind(a, 0, i) > command.rfind(b, 0, i) for a, b in _NO_COMMENT):
+            if any(bare.rfind(a, 0, i) > bare.rfind(b, 0, i) for a, b in _NO_COMMENT):
                 ok = False  # `${x:-a #}`, `(( 1 #))`: text, and what follows on the line runs
             else:
                 j = command.find("\n", i)
@@ -451,6 +452,10 @@ _SYS_BIN = re.compile(r"^(?:/usr(?:/local)?)?/s?bin/[^/]+$|^/opt/homebrew/bin/[^
 _REPO_RUNNERS = {"phpunit", "pest", "paratest", "artisan", "vitest", "jest", "mocha", "playwright", "pytest"}
 
 
+# what a managed session itself needs of orch: leave, launch, send, watch, retire, decide … are the master's or the user's
+_SESSION_VERB = r"(?:status|waiting|blocked|done|report|ask|whoami|join|pending|snapshot)\b"
+
+
 def _first_word(seg, notes=None):
     """Normalise the command word: strip quotes and a leading backslash, and drop a directory prefix. A prefix
     other than a system bin directory (`./x/cat`, a repo script named like a tool) makes the command unparsed
@@ -464,6 +469,8 @@ def _first_word(seg, notes=None):
         if notes is not None and not _SYS_BIN.match(word) and base not in _REPO_RUNNERS:
             notes["ok"] = False
         word = base
+    if word == "orchagent" and re.match(r"\s+" + _SESSION_VERB, seg[m.end():]):
+        word = "orch"  # which it hands these to
     return word + seg[m.end():]
 
 
@@ -648,6 +655,8 @@ def _drop_text_heredocs(command, programs):
                     .search(command, m.end())
                 reader, piped = command[start:i], "|" in rest.replace("||", "")
                 heads = [_head(reader)] + [_head(x) for x in _split("x" + rest)[1:] if piped]
+                if re.match(r"\s*(\)|\}|(done|fi|esac)\b)", reader):  # `(python3 -) <<E`
+                    heads += re.findall(r"(?<![\w.-])" + _INTERP + r"(?![\w.-])", command[:i])
                 programs += [h + " <<\n" + command[m.end():end.start() if end else n]
                              for h in heads if re.fullmatch(_INTERP, h)][:1]
                 if not end:
@@ -720,7 +729,7 @@ class _Aside(str):
 
 
 _ENTER = _Aside()  # a child shell starts (bash -c, $( … )): its `cd` ends with it, its branch switch doesn't
-_AGAIN = _Aside()  # what follows is read once more, for the floors: its variables are already known
+_AGAIN = _Aside()  # as _ENTER, for a $( … ) that is read once more: its variables are already known
 _LEAVE = _Aside()  # the end of either
 
 
@@ -844,22 +853,25 @@ def _parse(command, depth, notes):
         out.append(_LOST)
     seps, pipe = [], []  # `pipe`: the commands whose output reaches this one
     parts = _split(command, seps)
-    last_cd = max((k for k, x in enumerate(parts) if re.search(r"\b(cd|pushd|popd)\b", x)), default=-1)
+    last_cd = max((k for k, x in enumerate(parts) if re.search(r"\b(cd|pushd|popd|switch|checkout)\b",
+                                                               x.translate(_UNQUOTE))), default=-1)
+    loop = 0
     went = doubt = False  # this and-or list has a cd; one that may be skipped (`a && cd x`)
     for k, (seg, sep) in enumerate(zip(parts, seps)):
         fed = pipe if sep == "|" else []
         pipe = fed + [seg]
         # after `cd x && a &` this shell never moved, after `a && cd x;` perhaps not; a loop's later rounds start
-        # where its cd went
+        # where its cd or git switch went
         if went and sep == "&" or doubt and sep not in ("&&", "|") or re.match(r"do(\s|$)", seg) and k < last_cd:
             out.append(_LOST)
             doubt = False
         went = went and sep in ("&&", "||", "|")
+        loop += bool(re.match(r"do(\s|$)", seg)) - bool(re.match(r"done\b", seg))
         raw = seg
         if _COPROC.match(seg):
             notes["ok"] = False
         for inner in _substitutions(seg) if moved else ():  # it runs in the new folder or on the new branch
-            out += [_AGAIN, _ENTER, *_segments(inner, depth + 1, notes), _LEAVE, _LEAVE]
+            out += [_AGAIN, *_segments(inner, depth + 1, notes), _LEAVE]
         moved = moved or bool(_MOVES.search(seg.translate(_UNQUOTE)))
         seg = _strip(seg, notes)
         if not seg:
@@ -867,7 +879,7 @@ def _parse(command, depth, notes):
         if re.match(r"(cd|pushd|popd)(\s|$)", seg):
             # only a plain cd in this shell moves it: not `env cd`, `cd x |`, `( cd x )`, `if …; then cd x`
             seg = _Cd(seg)
-            seg.holds = sep not in ("|", "||") and seps[k + 1:k + 2] != ["|"] and re.match(r"(cd|pushd)\s", raw) \
+            seg.holds = loop < 1 and sep not in ("|", "||") and seps[k + 1:k + 2] != ["|"] and re.match(r"(cd|pushd)\s", raw) \
                 and not re.search("[<>]", re.sub(r"\d*>>?\s*(/dev/null(?=\s|$)|&\d)|&>\s*/dev/null(?=\s|$)", "", raw))
             # its folder may not exist (yet), unless all that follows needs it to
             seg.sure = all(x == "&&" for x in seps[k + 1:])
@@ -876,7 +888,7 @@ def _parse(command, depth, notes):
         if behind:
             # `HOME=x git push`: the segment stays as written (never allowed; rules on the assignment see it),
             # and what it runs is checked like any command, so the assignment hides it from no floor or deny
-            out += [_AGAIN, *_segments(behind[-1], depth + 1, notes), _LEAVE]
+            out += _moved(_segments(behind[-1], depth + 1, notes))
         m = _SHELL_C.match(seg)
         if m:
             try:
@@ -940,9 +952,31 @@ def _parse(command, depth, notes):
 
 # ---------------------------------------------------------------- policy rules
 
+# orch's controls; `orchagent` starts the master or passes on to orch, so all of it but a session's own verbs
+_ORCH_CONTROL = rf"(?:orch\s+(?!{_SESSION_VERB})[\w-]|orchagent(?![\w./-])(?!\s+{_SESSION_VERB}))"
+# the same behind a launcher or `find -exec`: orchagent only where a command starts, as it is also this repo's name
+_RUNS_ORCH = (rf"""(?:.*(?<![\w.-])orch\s+(?!{_SESSION_VERB})[a-z_]|(?:.*[;&|(\n])?"""
+              r"""(?:\s*(?:-\S+(?:\s+(?!\S*orchagent)[^\s-]\S*)?|\w+=\S*|\d\S*|(?:[^\s"']*/)?(?:env|nohup|timeout|nice|ionice|"""
+              r"""stdbuf|exec|command|time|setsid|script|strace|(?:ba|z|da|k)?sh))(?=\s))*+"""
+              rf"""\s*["']?(?:[^\s"'=]*/)?orchagent(?![\w./-])(?!\s+{_SESSION_VERB}))""")
+# a program that drives orchAgent's tmux server (it names the socket, or tmux, a control and the quoted name) or Kitty
+_DRIVES = r"""(?:(?=.*\btmux\b)(?:.*(?:(?<![\w-])-[2CDhlNuUvV]*L[\s"',]{0,40}orchagent(?![\w./-])|(?<![\w-])-S[\s"',]{0,40}[^\s"',]{0,200}orchagent(?![\w.-])|TMUX(?:_TMPDIR)?(?:["']?\]?\s{0,9}[=:]|["']\s{0,9},)[\s"'`bfru]{0,9}[^\s"']{0,200}orchagent(?![\w.-])|tmux-(?:\d|[^\w\s/])[^/\n]{0,40}/orchagent(?![\w.-]))|(?=.*["'`]orchagent["'`]).*(?:(?<![\w-])-[2CDhlNuUvV]*[LS](?![\w-])|\b(?:send-(?:keys|prefix)|(?:paste|load|set)-buffer|display-popup|run-shell|if-shell|pipe-pane|respawn-(?:pane|window)|new-(?:session|window)|split-window|kill-(?:pane|window|session|server)|attach-session|source-file|set-hook|bind-key)\b))|.*\bkitt(?:y|en)\b[\s"',]+@)"""
+
+
 def _placeholders(cfg):
     esc = lambda p: re.escape(os.path.realpath(str(p)))
-    return {"{home}": re.escape(str(Path.home())), "{git}": GIT, "{git_ro}": GIT_RO, "{state_dir}": esc(cfg.state_dir),
+    home, state = str(Path.home()), os.path.realpath(str(cfg.state_dir))
+    above, d = {re.escape(home), re.escape(os.path.realpath(home))}, state  # the folders whose CLAUDE.md the master loads
+    while d not in (os.path.realpath(home), "/"):
+        above.add(re.escape(d))
+        d = os.path.dirname(d)
+    files = [esc(p) for p in (cfg.state_dir, cfg.policy_dir, cfg.path) if p]
+    for p in (cfg.state_dir, cfg.policy_dir):  # as a program spells them: '~/.config/x', Path.home() / '.config' / 'x'
+        if Path(p).is_relative_to(home):
+            files.append(r"""(?:~/|\bhome\(\)\s*/\s*["'])""" + r"""(?:/|["']\s*/\s*["'])""".join(
+                map(re.escape, Path(p).relative_to(home).parts)))
+    return {"{orch}": _ORCH_CONTROL, "{runs_orch}": _RUNS_ORCH, "{drives}": _DRIVES, "{above}": f"(?:{'|'.join(sorted(above))})",
+            "{orch_files}": f"(?:{'|'.join(files)})", "{home}": re.escape(home), "{git}": GIT, "{git_ro}": GIT_RO, "{state_dir}": esc(cfg.state_dir),
             "{policy_dir}": esc(cfg.policy_dir), "{port}": str(cfg.port),
             "{config_path}": esc(cfg.path) if cfg.path else "(?!)"}
 
@@ -1304,8 +1338,6 @@ def _tmux_server(seg, cwd=None, top=None):
     """TMUX or TMUX_TMPDIR (they pick tmux's server without -L) set for a command that runs tmux, or exported."""
     *kept, cmd = _behind(seg) or [""]
     w = _words(cmd) or cmd.split() or [""]
-    if len(w) > 1 and "=" not in w[1] and w[1].endswith("/" + w[0]):
-        del w[1]  # the expanded words also have the command's name as a path
     if w[0] == "export":
         return not re.match(r"-[a-zA-Z]*n", (w + [""])[1]) and any(map(_TMUX_VAR.match, w[1:]))
     if w[0] in ("declare", "typeset"):
@@ -1331,7 +1363,29 @@ def _find_runs(seg, cwd=None, top=None):
     return False
 
 
+_PLAIN_READS = _READERS | {"cd", "pushd", "popd", "echo", "printf", "test", "[", "[[", ":", "true", "false", "sleep", "exit", "set",
+                           "read", "diff", "cmp", "less", "more", "find", "sort", "awk", "jq", "cut", "tr", "uniq", "tree", "du",
+                           "realpath", "readlink", "basename", "dirname", "md5sum", "sha256sum", "xxd", "nl", "pwd", "which",
+                           "type", "orch"}
+_GIT_READS = re.compile(GIT_RO + r"(?:status|diff|log|show|grep|blame|ls-files|ls-tree|rev-parse|rev-list|cat-file)(?![\w-])")
+_MASTER_FILE = re.compile(r"/(master|\.claude)(/|$)|/(CLAUDE(\.local)?\.md|orch(agent)?)$")
+
+
+def _writes(seg, cwd=None, top=None):
+    """Anything but a command that plainly only reads the files it names."""
+    w = _words(seg) or seg.split() or [""]
+    if any(_MASTER_FILE.search(os.path.normpath(os.path.join(cwd or "/", os.path.expanduser(t))))
+           for t in _redirect_targets(seg)):
+        return True
+    if w[0] == "sed":
+        return not _sed_read_only(seg)
+    if w[0] == "git":
+        return not (_GIT_READS.match(" ".join(w)) and _git_ok(w[1:]))
+    return not is_syntax(seg) and not (w[0] in _PLAIN_READS and ARGV_CHECKS.get(w[0], lambda a: True)(w[1:]))
+
+
 CHECKS = {
+    "writes": _writes,
     "delete_outside": lambda seg, cwd, top: _delete_outside(seg, cwd or "/", top),
     "sed_read_only": _sed_read_only,
     "tmux_server": _tmux_server,
@@ -1559,7 +1613,8 @@ def _braces(w, limit=64):
 
 def _expand(w, cwd):
     """A word as the shell would hand it over, for floor matching: braces, $HOME / ${HOME} / ~ / ~user / ~+
-    expanded, a glob expanded against the directory it runs in, a path normalised (`//`, `/./`, `..`)."""
+    expanded, a glob expanded against the directory it runs in, a path normalised (`//`, `/./`, `..`). What it would
+    be as a file in the current folder is added between NULs."""
     if "{" in w and len(w) <= 512:
         alts = _braces(w)
         if len(alts) > 1:
@@ -1580,8 +1635,8 @@ def _expand1(w, cwd):
     out = _expand1_shell(w, cwd)
     if len(w) < 4096 and (os.path.isabs(w) or cwd) and os.path.lexists(os.path.join(cwd or "/", w)):
         lit = _literal(os.path.join(cwd or "/", w))
-        if lit not in out.split(" "):
-            out += " " + lit
+        if lit not in out.replace("\0", "").split(" "):
+            out += "\0 " + lit + "\0"
     return out
 
 
@@ -1616,15 +1671,13 @@ def _expand1_shell(w, cwd):
         return " ".join(_literal(h) for h in hits) if hits else w  # hits are literal paths, not patterns
     if os.path.isabs(w) or (cwd and ("/" in w or w.startswith("."))):
         return _literal(os.path.join(cwd or "/", w))  # a symlink to a secret directory resolves too
-    if cwd and w and not w.startswith("-") and len(w) < 4096:
-        if len(cwd) > 1024:  # `cd a; cd a; …` thousands deep: no real folder; don't build huge paths
+    if w and not w.startswith("-") and len(w) < 4096:
+        if len(cwd or "") > 1024:  # `cd a; cd a; …` thousands deep: no real folder; don't build huge paths
             _budget["over"] = True
             return w
         # a bare name is a file in the current folder too, whether or not it exists yet (`cd ~/.claude &&
-        # tee settings.json`): the floors see both readings
-        return w + " " + os.path.normpath(os.path.join(cwd, w))  # (an existing one is resolved above)
-    if cwd is None and w and not w.startswith("-") and len(w) < 4096:
-        return w + " " + os.path.normpath(os.path.join(home, w))  # an unknown folder may be home, where secrets are
+        # tee settings.json`). An unknown folder may be home, where secrets are
+        return w + "\0 " + os.path.normpath(os.path.join(cwd or home, w)) + "\0"
     return w
 
 
@@ -1906,6 +1959,9 @@ def var_sources(segs):
                 elif inner is not None and _repo_lister(inner, src):
                     kind = ("repo", None)
                 else:
+                    home = re.fullmatch(r'"?\$(?:HOME|\{HOME\})(/[\w./-]*)?"?', val)
+                    kind = ("other", str(Path.home()) + (home.group(1) or "") if home else None)
+                if name[-1] == "+" and seen.get(name[:-1]):
                     kind = ("other", None)
                 names.append((name.rstrip("+"), kind))
                 i = end
@@ -1938,7 +1994,8 @@ def var_sources(segs):
                 names.append((name, kind))
         for name, kind in names:
             seen[name] = seen.get(name, 0) + 1
-            src[name] = kind if seen[name] == 1 else ("other", None)
+            # set twice: only the floors may use it, if it is the same text
+            src[name] = kind if seen[name] == 1 else ("other", kind[1] if kind[1] == src[name][1] else None)
     return src
 
 
@@ -2103,7 +2160,7 @@ def _subst_vars(w, vs):
         return w
     def f(m):
         k = vs.get(m.group(1) or m.group(2))
-        return k[1] if k and k[0] in ("lit", "text") else m.group(0)
+        return k[1] if k and isinstance(k[1], str) else m.group(0)
     w = _VAR_PLAIN.sub(f, w)
     m = next((m for m in _VAR_PLAIN.finditer(w)
               if isinstance(vs.get(m.group(1) or m.group(2), (None, None))[1], list)), None)
@@ -2139,7 +2196,8 @@ def _classify(rs, tool, subject, cwd, branch, top=None, parsed=True, vs=None):
         if len(words) > 256:
             _budget["over"] = True  # too many to expand: not allowed
         exp = [_expand(_subst_vars(w, vs), cwd) for w in words[:256]] + words[256:]
-        subjects.append(" ".join(exp))
+        exp = " ".join(exp)
+        subjects += [re.sub("\0[^\0]*\0", "", exp), exp.replace("\0", "")]
     for cat in ("deny", "floor", "allow"):
         if cat == "allow" and bash:
             if not parsed or not words or not _redirects_local(subject, cwd, top) or _sets_exec_var(subject) \
@@ -2169,9 +2227,12 @@ def _classify(rs, tool, subject, cwd, branch, top=None, parsed=True, vs=None):
             if r["check"]:
                 # an allow check reads the segment as written (it parses quoting itself); a floor check also
                 # looks at the unquoted and the expanded words
-                seen = [subject] if cat == "allow" else [subject] + subjects[1:3]
+                own = cat == "allow" or r["check"] == "writes"
+                seen = [subject] if own else [subject] + subjects[1:3]
+                # `cd $X; touch CLAUDE.md` is a project's, as far as anyone can tell: not home's
+                names = subjects[:3] if r["check"] == "writes" and cwd is None else subjects
                 if bash and any(CHECKS[r["check"]](x, cwd, top) for x in seen) and \
-                        (r["pattern"] is None or any(r["pattern"].search(x) for x in subjects)):
+                        (r["pattern"] is None or any(r["pattern"].search(x) for x in names)):
                     return Verdict(cat, r["name"])
                 continue
             if r["pattern"] is not None and any(r["pattern"].search(x) for x in subjects):
@@ -2294,12 +2355,9 @@ def _shell(mark, outer, place, n_cd):
     """What _ENTER, _AGAIN and _LEAVE do to where the next command runs: (folder, branch), number of cd's so far.
     `outer` holds what the open ones started with."""
     if mark is _ENTER or mark is _AGAIN:
-        outer.append((mark, place, n_cd))
+        outer.append((place, n_cd))
     elif mark is _LEAVE:
-        opened, place, before = outer.pop()
-        if opened is _AGAIN and n_cd != before:
-            place = (None, None)  # `HOME=x cd sub`: moved, but HOME or CDPATH may decide where to
-        n_cd = before
+        place, n_cd = outer.pop()
     return place, n_cd
 
 
@@ -2448,6 +2506,12 @@ def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
             is_cd, new_dir = _cd_target(seg, cur_dir)
             if is_cd:
                 n_cd += 1
+                if new_dir is None and getattr(seg, "holds", False):
+                    # `cd "$D"` into the master's folder or one above it: known, for the floors on what is there
+                    to = _subst_vars((_words(seg) or [""])[-1], vs).replace("${HOME}", "~").replace("$HOME", "~")
+                    to, state = os.path.expanduser(to), os.path.realpath(cfg.state_dir) + "/"
+                    if os.path.isabs(to) and (state.startswith(to.rstrip("/") + "/") or (to + "/").startswith(state)):
+                        new_dir = os.path.realpath(to)
                 if sub_or_pipe and not (lead_cd and n_cd == 1):
                     new_dir = None
                 cur_dir = new_dir  # None: unknown from here on

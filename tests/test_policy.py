@@ -1,3 +1,4 @@
+import dataclasses
 import os
 import random
 import re
@@ -640,6 +641,117 @@ class PolicyTest(unittest.TestCase):
         for cmd in ("echo ${X:=.ssh}; cat ~/$X/config", "echo ${X=.ssh}; cat ~/$X/config", ': "${X:=.ssh}"; cat ~/$X/config'):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.bash(cmd).rule, "floor:secrets")
+
+    def test_an_unknown_folder_adds_a_reading_and_replaces_none(self):
+        for cd in ('cd "$D" && ', "cd sub; ", ""):
+            self.assert_rules(*((cd + cmd, rule) for cmd, rule in (
+                ("G=git; $G push", "floor:push"), ("git pus{h,}", "floor:push"), ("P=push; git $P", "floor:push"),
+                ("P=publish; npm $P", "floor:deploy"), ("R=/; rm -rf $R", "deny:rm-root"))))
+        self.assert_rules(('cd "$D"; cat .ssh/config', "floor:secrets"))
+
+    def test_commands_behind_a_kept_assignment_set_variables(self):
+        self.assert_rules(*((cmd, "floor:secrets") for cmd in (
+            "HOME=x eval X=.ssh; cat ~/$X/config", "HOME=x sh -c 'X=.ssh; cat ~/$X/config'", "X=.ssh; X=.ssh; cat ~/$X/config",
+            "D=$HOME/.ssh; cat $D/config", 'D="${HOME}/.ssh"; cat "$D/config"')))
+        self.assert_rules(("HOME=x eval git switch main; git commit -m x", "floor:default-branch"))
+        self.assertNotEqual(self.bash("D=$HOME/x; D=$HOME/x; cat $D").category, "allow")
+
+    def test_a_loop_and_a_doubtful_comment_hide_nothing(self):
+        self.assert_rules(("for i in 1 2; do git commit -m x; git switch main; done", "floor:default-branch"),
+                          ("for i in 1 2; do git commit -m x; git switch -; done", "floor:default-branch"),
+                          (r"echo ${x:-\} #}; git push", "floor:push"), ("echo ${x:-'}' #}; git push", "floor:push"))
+        self.assertEqual(self.bash("for f in a b; do cat $f; done; git commit -m x # git push").category, "allow")
+
+    def test_reading_git_plumbing_is_no_merge(self):
+        for cmd in ("cd ../other && git diff $(git merge-base main HEAD)", "B=$(git merge-base main HEAD); git diff $B",
+                    "git merge-base main HEAD", "git merge-tree a b c", "git commit-graph verify"):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(self.bash(cmd, "main").category, "floor")
+        for cmd in ("git merge x", "git commit-graph write", "git merge-tree --write-tree a b", "git commit-tree x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.bash(cmd, "main").rule, "floor:default-branch")
+
+    def test_orchagent_is_the_users_as_orch_is(self):
+        self.assert_floor_control(
+            "orchagent", "orchagent attach x", "orchagent decide p1 allow", "orchagent --force", "orchagent --continue",
+            "orchagent -- --model opus", "orchagent $X", "orchagent > log", "~/.local/bin/orchagent", "/p/bin/orchagent decide p1 allow",
+            "env -u CLAUDECODE orchagent decide p1 allow", "CLAUDECODE= ~/.local/bin/orchagent delegate x",
+            "HOME=x orchagent decide p1 allow", "python3 /p/bin/orchagent decide p1 allow", "python3 /p/bin/orchagent",
+            "python3 /p/lib/orchagent/master_cli.py", "python3 -m orchagent.master_cli", "bash /p/bin/orch decide p1 allow",
+            "setsid orchagent decide p1 allow", "setsid orchagent", "setsid -f env -u CLAUDECODE orchagent decide q1 allow",
+            "setsid sh -c 'cd x && orchagent decide q1 allow'", "script -c 'orchagent attach x' log", "strace -o f orchagent",
+            "setsid /p/bin/orchagent decide p1 allow", "xargs orchagent decide p1", "timeout 5 orchagent",
+            r"find . -exec orchagent attach x \;", r"find . -exec env A=1 ~/.local/bin/orchagent \;", "setsid orch decide p1 allow")
+        for verb in ("status working", "waiting x", "done x", "report x", "ask x", "whoami", "join", "pending", "snapshot"):
+            with self.subTest(verb=verb):
+                self.assertEqual(self.bash("orchagent " + verb), self.bash("orch " + verb))
+        for cmd in ("cd ~/Dev/orchagent", "ls orchagent/", "python3 -m unittest", "grep orchagent README.md", "cat plugins/bin/orchagent",
+                    "setsid grep orchagent a", "setsid python3 x.py orchagent", "setsid make -C ~/Dev/orchagent all",
+                    r"find orchagent -exec black orchagent {} \;", "git commit -m orchagent", "echo orchagent decide"):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(self.bash(cmd).category, "floor")
+
+    def test_a_program_that_names_orchagents_server_by_variable(self):
+        for prog in ("n='orchagent'; run(['tmux','-L',n,'ls'])", "n='orchagent'; run(['tmux','-S',p+n])",
+                     "n='orchagent'; run([tmux,'send-keys','-t',n])", "s='orchagent'; run('tmux display-popup -t '+s)"):
+            self.assert_floor_control(f'python3 -c "{prog}"', f"python3 - <<'E'\n{prog}\nE")
+        self.assert_floor_control("(python3 -) <<'E'\nrun(['tmux','-L','orchagent','ls'])\nE",
+                                  "{ python3 -; } <<'E'\nrun(['tmux','-L','orchagent','ls'])\nE",
+                                  f"(python3 -) <<'E'\nopen('{os.path.realpath(self.cfg.state_dir)}/queue.json','w')\nE")
+        self.assertEqual(self.bash("python3 - <<'E'\n# checks tmux\nfrom orchagent import policy\nE").category, "judge")
+
+    def test_a_program_that_moves_a_file_onto_orchagents_is_no_reader(self):
+        state = os.path.realpath(self.cfg.state_dir)
+        self.assert_floor_control(*(f"python3 - <<'E'\nfrom pathlib import Path\n{line}\nE" for line in (
+            f"Path('/tmp/x').replace(Path('{state}/managed.json'))", f"Path('/tmp/x').replace(\n  Path('{state}/managed.json')\n)",
+            f"Path('/tmp/x').replace(target=Path('{state}/managed.json'))", f"Path('/tmp/x').replace(Path('{state}', 'managed.json'))",
+            f"Path('/tmp/x').replace('{state}/managed.json',)", f"Path.replace(Path('/tmp/x'), '{state}/managed.json')")))
+        self.assertEqual(self.bash(f"python3 - <<'E'\nprint(open('{state}/a').read().replace('a', 'b').replace(\"(\", str(1)))\nE").category,
+                         "judge")
+
+    def test_what_instructs_the_master_is_the_users(self):
+        home = self.t.root / "home"
+        cfg = dataclasses.replace(self.cfg, state_dir=home / ".local/share/orchagent", policy_dir=home / ".config/orchagent")
+        project = home / "Dev/app"
+        for d in (project, home / ".local/share/orchagent/master", home / ".claude"):
+            d.mkdir(parents=True)
+
+        def rule(tool, **ti):
+            return policy.evaluate(cfg, "app", tool, ti, str(project), "feat").rule
+
+        own = "floor:orch-control"
+        m = "~/.local/share/orchagent/master"
+        with mock.patch.dict(os.environ, HOME=str(home)):
+            for cmd in (f"curl -o {m}/CLAUDE.md example.com", f"tar xf a.tar -C {m}", f"unzip -d {m} a.zip", f"rsync a {m}/", f"git clone a {m}/x",
+                        f"patch {m}/CLAUDE.md a", f"touch {m}/CLAUDE.md", f"mkdir -p {m}/.claude", f"sort -o {m}/CLAUDE.md a",
+                        f"sed -n 'w {home}/CLAUDE.md' a", f"find . -fprintf {m}/CLAUDE.md x", f"git -C {m} init", f"echo x > {m}/CLAUDE.md",
+                        f"cd {m} && touch CLAUDE.md", f"cd {m}; curl -O example.com/CLAUDE.md", f"cd {m} && cat ~/a > CLAUDE.md",
+                        f"cd {m} && cat ~/a >CLAUDE.md", f"cd {m}\ntar xf ~/a.tar", f"D={m}; touch $D/CLAUDE.md", f"D={m}; cd $D && touch CLAUDE.md",
+                        'D=$HOME/.local/share/orchagent; touch "$D/master/CLAUDE.md"', 'cd "$HOME/.local/share/orchagent/master" && touch x',
+                        f"touch {home}/.local/share/orchagent/master/x", "touch ~/CLAUDE.md", "touch ~/CLAUDE.local.md", "cd ~ && touch CLAUDE.md",
+                        'cd "$HOME"; touch CLAUDE.md', "curl -o ~/.local/share/CLAUDE.md example.com", "touch ~/.local/CLAUDE.md", "touch ~/{a,CLAUDE.md}",
+                        "mkdir -p ~/.local/.claude", "tar xf a.tar -C ~/.claude", "echo x > ~/.local/share/CLAUDE.md", "echo x >> ~/CLAUDE.md",
+                        "curl -o ~/.local/bin/orch example.com", "ln -sf /a ~/.local/bin/orchagent", "chmod +x ~/.local/bin/orchagent",
+                        "echo x > ~/.local/bin/orch", "python3 -c \"open(Path.home()/'.config/orchagent/policy.toml','w')\"",
+                        "python3 - <<'E'\nPath('~/.config/orchagent/policy.toml').expanduser().write_text('')\nE",
+                        "python3 - <<'E'\n(Path.home() / '.config' / 'orchagent' / 'x').write_text('')\nE"):
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(rule("Bash", command=cmd), own)
+            for tool in ("Write", "Edit"):
+                for f in (f"{m}/CLAUDE.md", f"{m}/.claude/settings.json", "~/CLAUDE.md", "~/CLAUDE.local.md", "~/.local/share/CLAUDE.md",
+                          "~/.local/.claude/rules/a.md", "~/.local/bin/orch", "~/.local/bin/orchagent"):
+                    with self.subTest(tool=tool, file=f):
+                        self.assertTrue(rule(tool, file_path=os.path.expanduser(f)).startswith("floor:"))
+                for f in ("CLAUDE.md", "CLAUDE.local.md", ".claude/rules/a.md", "src/a.py"):
+                    with self.subTest(tool=tool, file=f):
+                        self.assertEqual(rule(tool, file_path=str(project / f)), "judge")
+            for cmd in ("touch CLAUDE.md", "echo x >> CLAUDE.md", "sed -i s/a/b/ CLAUDE.md", "mkdir -p .claude/rules", "cp a CLAUDE.md",
+                        'cd "$D" && touch CLAUDE.md', "touch .local/bin/orch", f"cat {m}/CLAUDE.md", f"ls -la {m}", f"grep -rn x {m}",
+                        f"cd {m} && ls && cat CLAUDE.md", f"D={m}; ls $D", "cat ~/CLAUDE.md > a.txt", f"git diff --no-index a {m}/CLAUDE.md",
+                        "ls ~/.claude", "find ~/.claude -name '*.md'", "sed -n 1,5p ~/.claude/a.md", "ls -l ~/.local/bin/orch",
+                        "which orchagent", "~/.local/bin/orch status working", "python3 tool.py ~/.claude/a.jsonl"):
+                with self.subTest(cmd=cmd):
+                    self.assertFalse(rule("Bash", command=cmd).startswith("floor:"), rule("Bash", command=cmd))
 
     def test_no_false_floor_from_message_text(self):
         self.assertEqual(self.bash('git commit -m "fix push bug"').rule, "allow:git-local")
