@@ -120,8 +120,7 @@ def update_open(cfg, item_id, fields) -> bool:
     return bool(done)
 
 
-def decide(cfg, item_id, behavior, scope, by, reason, only_open=False) -> dict:
-    """Record a decision. only_open=True refuses an item that already has one, instead of replacing it."""
+def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
     if behavior not in ("allow", "deny"):
         raise ValueError("behavior must be allow or deny")
     if scope not in ("once", "session"):
@@ -134,8 +133,9 @@ def decide(cfg, item_id, behavior, scope, by, reason, only_open=False) -> dict:
             raise ValueError(f"{item_id} is a question, not a permission request: answer it with `orch answer`")
         if item.get("status") in CLOSED_LOCALLY:
             raise ValueError(f"{item_id} was already answered in the session ({item['status']}); nothing to decide")
-        if only_open and item.get("status") not in OPEN:
-            raise ValueError(f"{item_id} was already decided")
+        if by == "judge" and item.get("status") != "pending":
+            # decided, or passed on to the user, while the offline judge was thinking: that stands
+            raise ValueError(f"{item_id} is {item.get('status')}: the judge only decides pending requests")
         if scope == "session" and item.get("rule") == "judge:unreviewed-code":
             raise ValueError(f"{item_id} approves changed code as it is now: it can only be approved once (the "
                              "next change is checked again)")
@@ -229,10 +229,12 @@ def mark_answered_in_session(cfg, session_id, prompt_text) -> list:
     return changed
 
 
-def claim_follow_up(cfg, session_id, fp, lineage=(), within=30, call=None):
+def claim_follow_up(cfg, session_id, fp, lineage=(), within=30, call=None, prompt=None, last=None):
     """The PermissionRequest that follows a PreToolUse which used a `once` approval (the user's own `ask` rule
     makes Claude Code ask anyway): that same call may use it, once, within a few seconds. When both hooks
-    carry the tool call's id, it must be the same call. Only approvals PreToolUse itself used (it applied the
+    carry the tool call's id, it must be the same call. Claude Code 2.1.355 sends none with a PermissionRequest:
+    then it must come from the same `prompt` as `last` ({item, prompt}), the approval used by the last call
+    PreToolUse let through in this session. Only approvals PreToolUse itself used (it applied the
     floor and changed-code checks) qualify, and the caller's decision output re-checks changed code."""
     ids = set(lineage) | {session_id}
     now = time.time()
@@ -241,8 +243,11 @@ def claim_follow_up(cfg, session_id, fp, lineage=(), within=30, call=None):
             continue
         if not it.get("consumed") or it.get("consumedBy") != "pre_tool_use" or it.get("followedUp"):
             continue
-        if (call or it.get("consumedCall")) and call != it.get("consumedCall"):
-            continue  # another tool call
+        if call:
+            if call != it.get("consumedCall"):
+                continue  # another tool call
+        elif not prompt or (last or {}).get("item") != it["id"] or last.get("prompt") != prompt:
+            continue
         at = store.parse_ts(it.get("consumedAt"))
         if not at or now - at > within:
             continue

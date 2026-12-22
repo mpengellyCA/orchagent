@@ -214,7 +214,7 @@ class LowerConfidenceTest(unittest.TestCase):
         with TempConfig(hold_seconds=45) as t:
             repo = self.setUp_gate(t)
             ev = {"session_id": "s1", "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "git push"},
-                  "hook_event_name": "PreToolUse"}
+                  "hook_event_name": "PreToolUse", "prompt_id": "prompt-1"}
             gate.pre_tool_use(t.cfg, ev)
             item = queue.list(t.cfg)[0]
             queue.decide(t.cfg, item["id"], "allow", "once", "user", "ship it")

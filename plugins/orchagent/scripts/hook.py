@@ -38,8 +38,7 @@ def out(obj):
 
 def _on_alarm(signum, frame):
     if _state["event"] == "PreToolUse":
-        # the floor check didn't finish: a managed session's call is asked, not let through (an ask raises a
-        # PermissionRequest, which routes it to the master)
+        # the floor check didn't finish: a managed session's call is asked or denied, not let through (_unchecked)
         if _state["managed"]:
             out(_unchecked("orchAgent couldn't check this call in time"))
         if not _state.get("holding") or _state.get("late"):

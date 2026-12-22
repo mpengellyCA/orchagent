@@ -40,9 +40,10 @@ FLOOR_OFFLINE = ("orchAgent: this needs {user}'s approval: request {id} ({rule})
                  "work; you'll get an `[orchAgent]` message when it's decided.")
 
 
-class GateKilled(Exception):
+class GateKilled(BaseException):
     """Claude Code terminated the gate mid-hold. In PermissionRequest: the human answered the dialog in the
-    session. In PreToolUse there is no dialog: the turn was interrupted or the session closed."""
+    session. In PreToolUse there is no dialog: the turn was interrupted or the session closed.
+    Not an Exception: the handlers that catch those (a failed branch lookup) must not swallow it."""
 
 
 def queued_message(item, cfg=None):
@@ -198,7 +199,8 @@ def permission_request(cfg, event, *, clock=time.monotonic, sleep=time.sleep, ju
 
     # 1. retry fast path
     hit = _claim_decision(cfg, sid, entry, fp) or \
-        queue.claim_follow_up(cfg, sid, fp, sessions.lineage(entry) - {sid}, call=event.get("tool_use_id"))
+        queue.claim_follow_up(cfg, sid, fp, sessions.lineage(entry) - {sid}, call=event.get("tool_use_id"),
+                              prompt=event.get("prompt_id"), last=sessions.live_get(cfg, sid).get("followUp"))
     if hit:
         return _decision_out(cfg, hit, claimed=True)
 
@@ -280,7 +282,9 @@ def _hold(cfg, item, entry, clock, sleep, judge, interactive, started=None, sett
         for sig, h in old.items():
             signal.signal(sig, signal.SIG_IGN if early else h)  # a second signal must not cut the notice short
         try:
-            queue._update(cfg, item["id"], lambda it: (it.pop("gatePid", None), it.pop("gateEarly", None)))
+            # only its own: a parallel identical call may be holding the same request
+            queue._update(cfg, item["id"], lambda it: it.get("gatePid") == os.getpid() and (
+                it.pop("gatePid"), it.pop("gateEarly", None)))
         except KeyError:
             pass
         if not track["delivered"] and (early or not track["killed"]):
@@ -296,6 +300,8 @@ def _notify_late_decision(cfg, item_id):
     cur = queue.get(cfg, item_id) or {}
     if cur.get("status") != "decided" or cur.get("consumed"):
         return
+    if cur.get("gatePid") and queue.pid_alive(cur["gatePid"]):
+        return  # a parallel identical call still holds it, and returns the decision itself
     try:
         from . import cli
         cli.notify_child(cfg, cur["sessionId"], cli.decision_notice(cur))
@@ -355,9 +361,10 @@ def _hold_loop(cfg, item, entry, clock, sleep, judge, interactive, track, starte
             queue.mark_prompted(cfg, cur["id"])
             return None
         if judge(cfg, cur, timeout=min(40, left - 5)) == "allow":
-            decided = queue.decide(cfg, cur["id"], "allow", "once", "judge", "offline judge: routine")
-            track["delivered"] = True
-            return _decision_out(cfg, decided)
+            cur = _judge_allows(cfg, cur)
+            if cur.get("status") == "decided":
+                return decided(cur)
+            return deny(QUEUED_OFFLINE.format(user=cfg.user_name, id=cur["id"], rule=cur.get("rule")))
         queue.mark_prompted(cfg, cur["id"])
         return None
 
@@ -369,13 +376,17 @@ def _ask_judge(cfg, item, judge, timeout):
     """The item after the offline judge has seen it. It is asked once per item: a session that keeps retrying must
     not get a new chance of a yes each time."""
     if judge(cfg, item, timeout=timeout) == "allow":
-        try:
-            return queue.decide(cfg, item["id"], "allow", "once", "judge", "offline judge: routine", only_open=True)
-        except ValueError:
-            pass  # decided or closed while the judge ran: that stands
-    else:
-        queue._update(cfg, item["id"], lambda it: it.__setitem__("judged", True))
+        return _judge_allows(cfg, item)
+    queue._update(cfg, item["id"], lambda it: it.__setitem__("judged", True))
     return queue.get(cfg, item["id"]) or item
+
+
+def _judge_allows(cfg, item):
+    """Record the judge's yes and return the item: as it is, when it was decided or escalated while the judge ran."""
+    try:
+        return queue.decide(cfg, item["id"], "allow", "once", "judge", "offline judge: routine")
+    except ValueError:
+        return queue.get(cfg, item["id"]) or item
 
 
 SCANNER = Path(__file__).resolve().parents[2] / "server" / "scanner.py"
@@ -447,10 +458,21 @@ def pre_tool_use(cfg, event, *, clock=time.monotonic, sleep=time.sleep, judge=ju
     except Exception:
         pass  # bookkeeping: a later check takes its own baseline
     v, res = _checked(cfg, event, ctx)
-    if res or v.category != "judge" or not _in_tmux(entry) or event.get("permission_mode") not in EARLY_MODES or \
-            not (tool in EARLY_TOOLS or tool.startswith("mcp__")):
-        return res
-    return _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started)
+    if not res and v.category == "judge" and _in_tmux(entry) and event.get("permission_mode") in EARLY_MODES and \
+            (tool in EARLY_TOOLS or tool.startswith("mcp__")):
+        res = _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started)
+    if not res and sessions.live_get(cfg, sid).get("followUp"):
+        sessions.live_update(cfg, sid, followUp={})  # another call goes on: the approval used before it is done with
+    return res
+
+
+def _claim_early(cfg, event, sid, entry, fp, accept=None):
+    """_claim_decision for PreToolUse. A PermissionRequest may still follow the call (see queue.claim_follow_up)."""
+    hit = _claim_decision(cfg, sid, entry, fp, accept=accept, by="pre_tool_use", call=event.get("tool_use_id"))
+    hit = hit and (queue.get(cfg, hit["id"]) or hit)
+    if hit and hit["decision"]["behavior"] == "allow":
+        sessions.live_update(cfg, sid, followUp={"item": hit["id"], "prompt": event.get("prompt_id")})
+    return hit
 
 
 def _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started):
@@ -459,15 +481,13 @@ def _decide_early(cfg, event, ctx, v, clock, sleep, judge, on_hold, started):
     fp = queue.fingerprint(tool, inp)
 
     def use():
-        hit = _claim_decision(cfg, sid, entry, fp, by="pre_tool_use", call=event.get("tool_use_id"))
-        return _ptu_decision(queue.get(cfg, hit["id"]) or hit) if hit else None
+        hit = _claim_early(cfg, event, sid, entry, fp)
+        return _ptu_decision(hit) if hit else None
 
     def settle(cur):
         # the wait was long enough for the branch, a link or the code to change: an approval of this call doesn't
         # cover what the checks would stop now
-        now, res = _checked(cfg, event, ctx)
-        if now.category == "deny":
-            res = _ptu_out("deny", f"orchAgent policy never allows this ({now.rule}). Find another way.")
+        res = _checked(cfg, event, ctx)[1]
         if res:
             return res, False
         res = use()
@@ -493,6 +513,8 @@ def _checked(cfg, event, ctx):
     branch = _branch(cwd) if tool == "Bash" else None
     v = policy.evaluate(cfg, project, tool, inp, cwd, branch)
     fp = queue.fingerprint(tool, inp)
+    if v.category == "deny" and _in_tmux(entry):  # for the others PermissionRequest says it, if Claude Code asks
+        return v, _ptu_out("deny", f"orchAgent policy never allows this ({v.rule}). Find another way.")
     if v.rule in UNFINISHED:
         # the floor check didn't finish: never let it through unchecked. Claude Code answers a PreToolUse ask
         # with its own dialog (no PermissionRequest follows), which only helps where someone sits at it
@@ -507,9 +529,8 @@ def _checked(cfg, event, ctx):
             return v, None
         review.forget_run(cfg, sid)  # an earlier clean check must not stand in for this one
         # only an approval of exactly this code (the files may have changed after it was given)
-        hit = _claim_decision(cfg, sid, entry, fp,
-                              accept=lambda h: h.get("rule") == review.RULE and review.covers(h, rv),
-                              by="pre_tool_use", call=event.get("tool_use_id"))
+        hit = _claim_early(cfg, event, sid, entry, fp,
+                           accept=lambda h: h.get("rule") == review.RULE and review.covers(h, rv))
         if hit:
             if hit["decision"]["behavior"] == "allow":
                 review.accept(cfg, hit)
@@ -538,8 +559,7 @@ def _checked(cfg, event, ctx):
         return v, None
     # only an approval given for a floor request unlocks a floor call: not a master/judge approval, and not a
     # user's approval of the same command when it wasn't a floor (the branch or a symlink changed since)
-    hit = _claim_decision(cfg, sid, entry, fp, accept=lambda h: h.get("category") == "floor",
-                          by="pre_tool_use", call=event.get("tool_use_id"))
+    hit = _claim_early(cfg, event, sid, entry, fp, accept=lambda h: h.get("category") == "floor")
     if hit:
         return v, _ptu_decision(hit)
     item = queue.find_open(cfg, sid, fp, sessions.lineage(entry))

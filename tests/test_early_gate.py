@@ -124,6 +124,13 @@ class EarlyGateTest(EarlyGateBase):
         self.assertIsNone(self.pre(self.event("ls")))
         self.assertEqual(self.items(), [])
 
+    def test_policy_deny_is_denied_at_once(self):
+        for mode in ("acceptEdits", "auto"):
+            d, why = self.verdict(self.pre(self.event("rm -rf /", mode=mode)))
+            self.assertEqual(d, "deny")
+            self.assertIn("deny:rm-root", why)
+        self.assertEqual(self.items(), [])
+
     def test_other_tools_pass(self):
         with mock.patch.object(policy, "evaluate", return_value=policy.Verdict("judge", "judge")):
             self.assertIsNone(self.pre(self.event(tool="TaskCreate")))
@@ -223,6 +230,20 @@ class OfflineTest(EarlyGateBase):
                     self.assertEqual(self.items()[-1]["decision"]["by"], "master")
         self.assertEqual(self.notices, [])
 
+    def test_the_judge_cannot_allow_what_is_escalated_while_it_runs(self):
+        def judge(cfg, item, timeout=40):
+            queue.escalate(self.cfg, item["id"], "for the user")
+            return "allow"
+        for kind in ("tmux", "background", "joined"):
+            for run in (self.pre, self.pr) if kind == "tmux" else (self.pr,):
+                with self.subTest(kind=kind, run=run.__name__):
+                    with sessions.registry(self.cfg) as reg:
+                        reg[0]["kind"] = kind
+                    out = json.dumps(run(self.event(f"touch {kind}-{run.__name__}"), judge=judge))
+                    self.assertIn('"deny"', out)
+                    self.assertNotIn('"allow"', out)
+                    self.assertEqual(self.items()[-1]["status"], "escalated")
+
     def test_hold_and_judge_fit_the_budget(self):
         self.beat(0)
         ft, calls = FakeTime(), []
@@ -294,12 +315,65 @@ class RecheckTest(EarlyGateBase):
 
 
 class OnceTest(EarlyGateBase):
+    def asked(self, cmd="touch x", prompt="prompt-1"):
+        """The PermissionRequest a user's own `ask` rule raises after PreToolUse allowed the call. Claude Code
+        2.1.355 sends no tool_use_id with it."""
+        ev = self.event(cmd, hook_event_name="PermissionRequest", prompt_id=prompt)
+        del ev["tool_use_id"]
+        return self.pr_verdict(self.pr(ev))[0]
+
+    def allowed(self, **kw):
+        ev = self.event(prompt_id="prompt-1", **kw)
+        self.assertEqual(self.verdict(self.pre(ev, ft=self.deciding()))[0], "allow")
+
     def test_follow_up_after_an_approval_in_the_hold(self):
-        self.pre(ft=self.deciding())
-        self.assertEqual(self.pr_verdict(self.pr(self.event(tool_use_id="call-2")))[0], "deny")  # another call
-        self.assertEqual(self.pr_verdict(self.pr(ft=FakeTime()))[0], "allow")
-        self.assertEqual(self.pr_verdict(self.pr())[0], "deny")  # once
+        self.allowed()
+        self.assertEqual(self.asked(), "allow")
+        self.assertEqual(len(self.items()), 1)
+        self.assertEqual(self.asked(), "deny")  # once
         self.assertEqual(len(self.items()), 2)
+
+    def test_follow_up_after_a_late_approval(self):
+        self.pre()
+        self.decide()
+        self.assertEqual(self.verdict(self.pre(self.event(prompt_id="prompt-1"), ft=FakeTime()))[0], "allow")
+        self.assertEqual(self.asked(), "allow")
+
+    def test_follow_up_needs_the_same_prompt(self):
+        self.allowed()
+        for prompt in ("prompt-2", "", None):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self.asked(prompt=prompt), "deny")
+
+    def test_follow_up_needs_a_prompt_id(self):
+        self.assertEqual(self.verdict(self.pre(ft=self.deciding()))[0], "allow")
+        self.assertEqual(self.asked(prompt=None), "deny")
+
+    def test_follow_up_is_only_for_the_last_call_let_through(self):
+        for later in ("ls", "touch y"):
+            with self.subTest(later=later):
+                self.allowed()
+                ev = self.event(later, prompt_id="prompt-1", tool_use_id="call-2")
+                self.pre(ev, ft=FakeTime() if later == "ls" else self.deciding())
+                self.assertEqual(self.asked(), "deny")
+                self.decide("deny")
+                self.pre()  # uses that denial
+
+    def test_a_refused_call_in_between_changes_nothing(self):
+        self.allowed()
+        self.assertEqual(self.verdict(self.pre(self.event("git push", prompt_id="prompt-1")))[0], "deny")
+        self.assertEqual(self.asked(), "allow")
+
+    def test_follow_up_expires(self):
+        self.allowed()
+        queue._update(self.cfg, self.items()[0]["id"],
+                      lambda it: it.update(consumedAt="2000-01-01T00:00:00+00:00"))
+        self.assertEqual(self.asked(), "deny")
+
+    def test_follow_up_with_call_ids_compares_them(self):
+        self.allowed()
+        self.assertEqual(self.pr_verdict(self.pr(self.event(prompt_id="prompt-1", tool_use_id="call-2")))[0], "deny")
+        self.assertEqual(self.pr_verdict(self.pr(self.event(prompt_id="prompt-1")))[0], "allow")
 
     def test_a_grant_used_by_a_parallel_call_is_not_used_twice(self):
         for run in (self.pre, self.pr):
@@ -356,6 +430,38 @@ class LateTest(EarlyGateBase):
         self.assertFalse(item.get("consumed"))
         self.assertEqual(self.notices, [f"[orchAgent] {item['id']} approved (once): retry it"])
 
+    def test_killed_during_the_recheck(self):
+        real, armed = subprocess.run, []
+
+        def run(argv, *a, **kw):
+            if armed and "symbolic-ref" in argv:  # the branch lookup, which catches every Exception
+                armed.clear()
+                os.kill(os.getpid(), signal.SIGTERM)
+            return real(argv, *a, **kw)
+
+        def tick(n):
+            self.decide()
+            armed.append(1)
+        with mock.patch.object(gate.subprocess, "run", side_effect=run):
+            self.assertEqual(self.verdict(self.pre(ft=FakeTime(tick)))[0], "deny")
+        item = self.items()[0]
+        self.assertFalse(item.get("consumed"))
+        self.assertEqual(self.notices, [f"[orchAgent] {item['id']} approved (once): retry it"])
+
+    def test_a_finishing_gate_leaves_a_parallel_ones_pid(self):
+        other = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+
+        def tick(n):  # an identical call starts holding the same request
+            self.beat(n)
+            queue._update(self.cfg, self.items()[0]["id"], lambda it: it.update(gatePid=other.pid))
+        real = gate.queued_message
+        with mock.patch.object(gate, "queued_message", side_effect=lambda *a: (self.decide(), real(*a))[1]):
+            self.assertEqual(self.verdict(self.pre(ft=FakeTime(tick)))[0], "deny")
+        self.assertEqual(self.items()[0]["gatePid"], other.pid)
+        self.assertEqual(self.notices, [])  # the other gate returns that decision
+
     def test_sweep_leaves_a_dead_early_gates_item_open(self):
         dead = subprocess.Popen(["true"])
         dead.wait()
@@ -379,11 +485,12 @@ class UnchangedTest(EarlyGateBase):
         self.assertEqual(self.items()[0]["status"], "prompted")
 
     def test_other_kinds_unchanged(self):
-        for kind in ("desktop", "joined"):
+        for kind in ("background", "desktop", "joined"):
             with self.subTest(kind=kind):
                 with sessions.registry(self.cfg) as reg:
                     reg[0]["kind"] = kind
                 self.assertIsNone(self.pre())
+                self.assertIsNone(self.pre(self.event("rm -rf /")))
                 self.assertEqual(self.items(), [])
 
 
