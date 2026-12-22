@@ -393,15 +393,19 @@ def cmd_launch(cfg, a):
 def _exec(cfg, a):
     """Become the Claude process of a tmux session: run the command line tmux_sessions._start left for it. The
     tmux server's environment may come from a Claude session or terminal that this one has nothing to do with."""
-    spec = cfg.state_dir / "launch" / f"{sessions.safe_id(a.key)}.json"
     try:
+        spec = cfg.state_dir / "launch" / f"{sessions.safe_id(a.key)}.json"
         argv = json.loads(spec.read_text())
-    except FileNotFoundError:
-        raise ValueError(f"nothing to start for {a.key}")
-    spec.unlink()
-    for name in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE", "KITTY_LISTEN_ON"):
-        os.environ.pop(name, None)
-    os.execvp(argv[0], argv)
+        spec.unlink()
+        sessions.record_process(cfg, a.key)
+        for name in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE", "KITTY_LISTEN_ON"):
+            os.environ.pop(name, None)
+        os.execvp(argv[0], argv)
+    except (OSError, ValueError) as e:
+        print(f"orch: could not start Claude: {e}", file=sys.stderr)
+        if sys.stdin.isatty():
+            input("Press Enter to close.")  # the pane closes with this process
+        return 1
 
 
 def cmd_service(cfg, a):

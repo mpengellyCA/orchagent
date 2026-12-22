@@ -92,7 +92,7 @@ def _adopt(cfg, key, session_id, how, launching=None):
                 if launching is not None and x.get("launchingAt") != launching:
                     return None  # claimed meanwhile (or settled by `claude agents`)
                 if x.get("sessionId") and x["sessionId"] != session_id:
-                    x.setdefault("previousIds", []).append(x["sessionId"])
+                    x["previousIds"] = [i for i in x.get("previousIds") or [] if i != session_id] + [x["sessionId"]]
                 x["sessionId"] = session_id
                 x.pop("launchingAt", None)
                 x.pop("launchingCwd", None)
@@ -110,7 +110,9 @@ def managed_entry(cfg, session_id, cwd=None):
     """The active registry entry for a CLI session id: its current id, an id it had before a resume, its
     desktop session (the id is recorded then), or, given the call's cwd, a background session launched or
     woken in that folder in the last few minutes whose id isn't known yet (it is gated from its first call,
-    not from whenever `claude agents` reports it). Else None."""
+    not from whenever `claude agents` reports it). Else None.
+
+    Only a hook passes `cwd`, for its own session: then the process it runs in is looked at too."""
     if not session_id:
         return None
     reg = store.read(_registry_path(cfg), [])
@@ -127,6 +129,9 @@ def managed_entry(cfg, session_id, cwd=None):
         if session_id in m:
             e = desk[m[session_id]]
             return _adopt(cfg, e["key"], session_id, "desktop") or e if e.get("key") else e
+    e = _in_own_process(live) if cwd else None
+    if e:
+        return _adopt(cfg, e["key"], session_id, "switched in the app") or e
     inbox = inbox_agent_entry(session_id)
     if inbox:
         return inbox
@@ -138,6 +143,46 @@ def managed_entry(cfg, session_id, cwd=None):
         if pending and pending[0].get("key") and _new_since(cfg, session_id, pending[0]["launchingAt"]):
             return _adopt(cfg, pending[0]["key"], session_id, "launch", launching=pending[0]["launchingAt"])
     return None
+
+
+def _in_own_process(entries):
+    """The entry whose tmux session's Claude process runs this hook: /clear and /resume switch the conversation, and
+    so the session id, within one process. Another Claude started from inside it is a process of its own."""
+    recorded = [e for e in entries if e.get("kind") == "tmux" and e.get("process")]
+    # a hook's parent is Claude, or a shell between them. Not further up: a nested Claude whose command line
+    # doesn't say so would be passed over, and its session taken for this one
+    pid = claude_ancestor_pid(max_depth=2) if recorded else None
+    process = {"pid": pid, "started": process_started(pid)} if pid else None
+    return next((e for e in recorded if e["process"] == process), None)
+
+
+def follow_switch(cfg, entry, session_id):
+    """For a SessionStart hook: when the user went back to an earlier conversation of this tmux session, make its
+    id the current one again. Other hooks under an earlier id may be late ones."""
+    if entry.get("kind") == "tmux" and entry.get("sessionId") != session_id and _in_own_process([entry]):
+        return _adopt(cfg, entry["key"], session_id, "switched in the app") or entry
+    return entry
+
+
+def record_process(cfg, key):
+    """Note this process as the one the session's Claude runs in (`orch _exec` becomes it). ValueError if the
+    session isn't active: its hooks would ignore it, so it would run ungated."""
+    started = process_started(os.getpid())
+    with registry(cfg) as reg:
+        e = next((x for x in reg if x.get("key") == key and x.get("status") == "active"), None)
+        if not e or not started:
+            raise ValueError(f"session {key} is not registered as active" if started else "can't read /proc")
+        e["process"] = {"pid": os.getpid(), "started": started}
+
+
+def process_started(pid):
+    """A process's start time, in clock ticks since boot (field 22 of its stat), or None. With the pid it names one
+    process: pids are reused."""
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            return int(fh.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def _new_since(cfg, session_id, t):

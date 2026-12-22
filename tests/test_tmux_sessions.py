@@ -197,9 +197,12 @@ class LaunchTest(Base):
 
     def exec_probe(self):
         """Run `orch _exec` for real on a stand-in for Claude that prints its arguments and environment."""
+        with sessions.registry(self.cfg) as reg:
+            reg.append({"key": "abc", "kind": "tmux", "sessionId": SID, "status": "active"})
         spec = self.spec("abc")
         spec.parent.mkdir(parents=True, exist_ok=True)
-        code = "import json, os, sys; print(json.dumps([sys.argv[1:], dict(os.environ)]))"
+        code = ("import json, os, sys; stat = open('/proc/self/stat').read(); "
+                "print(json.dumps([sys.argv[1:], dict(os.environ), os.getpid(), stat]))")
         spec.write_text(json.dumps([sys.executable, "-c", code, "a b", "$HOME"]))
         dirty = {"CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli", "TMUX": "x", "TMUX_PANE": "%1",
                  "KITTY_LISTEN_ON": "unix:x", "KEEP_ME": "yes"}
@@ -210,12 +213,39 @@ class LaunchTest(Base):
     def test_exec_cleans_env(self):
         r, spec = self.exec_probe()
         self.assertEqual(r.returncode, 0, r.stderr)
-        argv, env = json.loads(r.stdout)
+        argv, env, pid, proc_stat = json.loads(r.stdout)
         self.assertEqual(argv, ["a b", "$HOME"])
         for name in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE", "KITTY_LISTEN_ON"):
             self.assertNotIn(name, env)
         self.assertEqual(env["KEEP_ME"], "yes")
         self.assertFalse(spec.exists())
+        # the process the hooks will find: exec changes neither its pid nor its start time (field 22)
+        self.assertEqual(launcher.find(self.cfg, "abc")["process"],
+                         {"pid": pid, "started": int(proc_stat.rsplit(")", 1)[1].split()[19])})
+
+    def test_exec_does_not_start_claude_ungated(self):
+        def unwritable(*a, **k):
+            raise OSError("disk full")
+        for case in ("missing", "stopped", "unwritable"):
+            with self.subTest(case), sessions.registry(self.cfg) as reg:
+                reg[:] = [] if case == "missing" else [{"key": "abc", "sessionId": SID, "status":
+                                                        "stopped" if case == "stopped" else "active"}]
+            spec = self.spec("abc")
+            spec.parent.mkdir(parents=True, exist_ok=True)
+            spec.write_text(json.dumps(["claude", "the task"]))
+            keys = []
+            with self.subTest(case), mock.patch("os.execvp") as run, \
+                    mock.patch("builtins.input", side_effect=lambda *a: keys.append(a)), \
+                    mock.patch.object(sessions, "registry",
+                                      unwritable if case == "unwritable" else sessions.registry):
+                tty = mock.Mock(isatty=lambda: True)
+                with mock.patch.object(sys, "stdin", tty):
+                    code, _, err = run_cli("_exec", "abc", sid=None)
+                run.assert_not_called()
+                self.assertEqual(code, 1)
+                self.assertIn("could not start Claude", err)
+                self.assertEqual(len(keys), 1)  # the pane would close with the message otherwise
+                self.assertFalse(spec.exists())
 
     def test_exec_without_a_spec_fails(self):
         self.assertEqual(run_cli("_exec", "nope", sid=None)[0], 1)
@@ -719,6 +749,124 @@ class LifeCycleTest(SessionBase):
             self.assertIs(launcher.overview(self.cfg)[0]["running"], True)
             self.tmux.alive = False
             self.assertIs(launcher.overview(self.cfg)[0]["running"], False)
+
+
+# A stand-in for Claude: runs the hooks its JSON argument lists as its own children, as Claude Code does, and prints
+# what each answered. {"run": [program, steps]} starts another program from a shell, as the Bash tool does.
+HOOKS = """import json, os, shlex, subprocess, sys
+out = []
+for step in json.loads(sys.argv[1]):
+    if "run" in step:
+        program, steps = step["run"]
+        line = shlex.join([sys.executable, program, json.dumps(steps)]) + "; true"
+        out.append(json.loads(subprocess.run(["bash", "-c", line], capture_output=True, text=True).stdout))
+    else:
+        r = subprocess.run([sys.executable, HOOK, step["hook_event_name"]], input=json.dumps(step),
+                           capture_output=True, text=True)
+        out.append(r.stdout + r.stderr)
+print(json.dumps(out))
+"""
+
+
+class SwitchedConversationTest(SessionBase):
+    """/clear and /resume in the app give the same process another session id: it stays managed."""
+    NEW = "99999999-2222-4333-8444-555555555555"
+
+    def setUp(self):
+        super().setUp()
+        hook = SERVER_DIR.parent / "scripts" / "hook.py"
+        self.sdk = self.t.root / "sdk.py"  # a Claude whose command line doesn't say so
+        for script in (self.claude, self.sdk):
+            script.write_text(f"HOOK = {str(hook)!r}\n" + HOOKS)
+
+    def step(self, event, sid, **fields):
+        return {"hook_event_name": event, "session_id": sid, "cwd": str(self.proj), **fields}
+
+    def push(self, sid):
+        return self.step("PreToolUse", sid, tool_name="Bash", tool_input={"command": "git push --force origin main"})
+
+    def run_claude(self, *steps):
+        """Run the steps in a process started by `orch _exec`."""
+        spec = self.spec(KEY)
+        spec.parent.mkdir(parents=True, exist_ok=True)
+        spec.write_text(json.dumps([sys.executable, str(self.claude), json.dumps(steps)]))
+        r = subprocess.run([sys.executable, str(ORCH), "_exec", KEY], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_clear_keeps_it_managed_and_gated(self):
+        before, _, start, after = self.run_claude(
+            self.push(SID), self.step("SessionEnd", SID, reason="clear"),
+            self.step("SessionStart", self.NEW, source="clear"), self.push(self.NEW))
+        self.assertIn("permissionDecision", before)
+        self.assertIn("permissionDecision", after)
+        self.assertIn("orchAgent", start)  # the protocol again
+        e = self.entry()
+        self.assertEqual((e["sessionId"], e["previousIds"]), (self.NEW, [SID]))
+
+    def test_pending_mail_follows_a_clear(self):
+        self.post()
+        self.run_claude(self.step("SessionEnd", SID, reason="clear"),
+                        self.step("SessionStart", self.NEW, source="clear"))
+        self.assertEqual([m["text"] for m in mailbox.pending(self.cfg, self.NEW)], ["hello"])
+        self.assertEqual(self.pending(), [])
+        self.clock.sleep(5)
+        tmux_sessions.flush(self.cfg)  # and the session is told about it
+        self.assertEqual(self.tmux.actions, [("type", NAME, LINE)])
+
+    def test_any_first_hook_call_is_enough(self):
+        self.assertIn("permissionDecision", self.run_claude(self.push(self.NEW))[0])
+        self.assertEqual(self.entry()["sessionId"], self.NEW)
+
+    def test_resuming_the_earlier_conversation_switches_back(self):
+        self.run_claude(self.step("SessionStart", self.NEW, source="clear"), self.step("SessionEnd", self.NEW),
+                        self.step("SessionStart", SID, source="resume"), self.step("SessionEnd", self.NEW))
+        e = self.entry()
+        self.assertEqual((e["sessionId"], e["previousIds"]), (SID, [self.NEW]))
+
+    def test_the_earlier_conversation_in_another_process_does_not_switch_back(self):
+        self.run_claude(self.step("SessionStart", self.NEW, source="clear"),
+                        {"run": [str(self.claude), [self.step("SessionStart", SID, source="resume")]]})
+        self.assertEqual(self.entry()["sessionId"], self.NEW)
+
+    def test_a_claude_started_inside_it_is_not_adopted(self):
+        for program in (self.claude, self.sdk):
+            with self.subTest(program.name):
+                self.assertEqual(self.run_claude({"run": [str(program), [self.push("nested")]]}), [[""]])
+                self.assertEqual(self.entry()["sessionId"], SID)
+
+    def lookup(self, sid="other", cwd="/"):
+        return sessions.managed_entry(self.cfg, sid, cwd)
+
+    def record(self, **process):
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["process"] = {"pid": os.getpid(), "started": sessions.process_started(os.getpid()), **process}
+
+    def test_a_reused_pid_does_not_match(self):
+        with mock.patch.object(sessions, "claude_ancestor_pid", return_value=os.getpid()):
+            self.record(started=1)
+            self.assertIsNone(self.lookup())
+            self.record()
+            self.assertEqual(self.lookup()["key"], KEY)
+
+    def test_only_a_hooks_own_session_is_looked_up_by_process(self):
+        # `orch decide` run inside a managed session asks about other sessions' ids
+        self.record()
+        with mock.patch.object(sessions, "claude_ancestor_pid", return_value=os.getpid()):
+            self.assertIsNone(self.lookup(cwd=None))
+        self.assertEqual(self.entry()["sessionId"], SID)
+
+    def test_unmanaged_sessions_stay_unmanaged_without_a_process_walk(self):
+        with mock.patch.object(sessions, "claude_ancestor_pid", side_effect=AssertionError("walked")):
+            self.assertIsNone(self.lookup())  # nothing recorded
+            self.record()
+            with sessions.registry(self.cfg) as reg:
+                reg[0]["status"] = "stopped"
+            self.assertIsNone(self.lookup())
+        with sessions.registry(self.cfg) as reg:
+            reg[0]["status"] = "active"
+        with mock.patch.object(sessions, "claude_ancestor_pid", return_value=None):
+            self.assertIsNone(self.lookup())
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")

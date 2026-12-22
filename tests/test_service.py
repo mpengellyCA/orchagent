@@ -1,6 +1,7 @@
 import os
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import TempConfig
 from tests.test_cli import run_cli
@@ -91,6 +92,35 @@ class ServiceTest(unittest.TestCase):
         watch = (self.units / "orchagent-watch.service").read_text()
         self.assertIn(f"{current}/bin/orch watchd", watch)
         self.assertIn(f"Environment=ORCH_CONFIG={self.t.path}", watch)
+
+    def path_line(self, path, claude="claude"):
+        import dataclasses
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            text = service.render(dataclasses.replace(self.cfg, claude_bin=claude), "orchagent.service")
+        return [l for l in text.splitlines() if l.startswith("Environment=PATH=")][0].removeprefix(
+            "Environment=PATH=").split(":")
+
+    def test_path_adds_the_installers_directories(self):
+        home = self.t.root / "home"
+        made = {n: home / n for n in ("claude-dir", "tools", ".claude/plugins/cache/x/1.0/bin")}
+        for d in made.values():
+            d.mkdir(parents=True)
+        claude = made["claude-dir"] / "claude"
+        claude.write_text("#!/bin/sh\n")
+        claude.chmod(0o755)
+        path = ":".join(map(str, (made["tools"], "relative", "", "/no/such/dir", "/usr/bin", made["claude-dir"],
+                                  made["tools"], made[".claude/plugins/cache/x/1.0/bin"])))
+        with mock.patch.object(Path, "home", return_value=home):
+            got = self.path_line(path)
+        # not the last one: Claude Code adds folders to PATH that belong to one session or plugin version
+        self.assertEqual(got, [str(made["claude-dir"]), "/usr/local/bin", "/usr/bin", "/bin", str(made["tools"])])
+
+    def test_path_skips_what_systemd_would_misread(self):
+        dirs = [self.t.root / n for n in ("a b", "50%", 'q"q', "it's", "back\\slash", "new\nline", "caf\u00e9")]
+        for d in dirs:
+            d.mkdir()
+        self.assertEqual(self.path_line(":".join(map(str, dirs)), "no-such-claude"),
+                         ["/usr/local/bin", "/usr/bin", "/bin", str(dirs[-1])])
 
     def test_uninstall(self):
         run_cli("service", "install", sid=None)

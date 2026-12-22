@@ -118,6 +118,8 @@ def main():
         return
     cwd = data.get("cwd") or os.getcwd()
     managed = sessions.managed_entry(cfg, sid, cwd)
+    if managed and event == "SessionStart":
+        managed = sessions.follow_switch(cfg, managed, sid)
     _state["managed"] = bool(managed)
     _state["background"] = bool(managed) and managed.get("kind") == "background"
     if not managed and not cfg.in_workspace(cwd):
@@ -133,7 +135,8 @@ def main():
         if managed and managed.get("kind") != "inbox":  # the inbox agent has its own instructions
             ctx = protocol(cfg)
             mailbox.gather(cfg, sessions.lineage(managed), sid)
-            mail = mailbox.take(cfg, sid)
+            # a tmux session's mail waits for a turn: after /clear, or when it is opened to look at, none follows
+            mail = mailbox.take(cfg, sid) if managed.get("kind") != "tmux" else []
             if mail:
                 ctx += "\n\nPending messages:\n\n" + mailbox.format(cfg, mail)
             out({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}})
