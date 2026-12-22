@@ -154,7 +154,12 @@ def _join_lines(command):
     return "".join(out)
 
 
-_NO_COMMENT = (("${", "}"), ("((", "))"), ("[", "]"), ("=(", ")"))  # inside these a # may be text
+# what may hold a # that is text, unless it closes with no quote, escape or nesting in it (the second pattern); $'…' and a
+# group that may end elsewhere always may
+_HOLDS = re.compile(r"\$\{|\$\[|\(\(|\[\[|\w\[|=\(|\$'")
+_HELD = re.compile(r"""\$\{(?:[^{}'"\\`(#]|(?<!\s)#)*\}|\$?\w?\[[^\[\]'"\\`#\s]*\]|\(\([^()'"\\`#]*\)\)"""
+                   r"""|\[\[\s(?:[^\[\]'"\\`#]|"[^"\\`({]*"|'[^']*')*\]\]|=\((?:[^()'"\\`#]|"[^"\\`({]*"|'[^']*')*\)""")
+_ODD_GROUP = re.compile(r"""(^|[\s;|&(])#|\bcase\s|\$'|<<|\$\{[^}]*[()'"\\]""")
 
 
 def _lex(command):
@@ -163,7 +168,7 @@ def _lex(command):
     comment inside a group. Only a command that parses may be allowed without review."""
     out, i, q, n, ok = [], 0, None, len(command), True
     esc = -1  # just after the last backslash escape
-    bare = re.sub(r"\\.|'[^\w']*'", lambda m: "_" * len(m.group(0)), command)  # no escaped or quoted `}`
+    doubt = False  # from here on a # may be text: nothing is dropped
     while i < n:
         c = command[i]
         if q == "'":
@@ -182,9 +187,12 @@ def _lex(command):
             inner = command[i:end]
             if not _group_closed(command, i, end) or re.search(r"(^|[\s;|&(])#", inner[2:]):
                 ok = False
+            doubt = doubt or _ODD_GROUP.search(inner, 2) is not None
             out.append(inner)
             i = end
             continue
+        if not doubt and _HOLDS.match(command, i) and (q is None or command.startswith(("${", "$["), i)):
+            doubt = not _HELD.match(command, i)
         if q == '"':
             if c == '"':
                 q = None
@@ -195,7 +203,7 @@ def _lex(command):
         elif c == "#" and command[i - 1:i] == ")" and i != esc:
             ok = False  # a comment after `( … )`, text after `$( … )`
         elif c == "#" and _starts_word(command, i, esc):
-            if any(bare.rfind(a, 0, i) > bare.rfind(b, 0, i) for a, b in _NO_COMMENT):
+            if doubt:
                 ok = False  # `${x:-a #}`, `(( 1 #))`: text, and what follows on the line runs
             else:
                 j = command.find("\n", i)
@@ -837,6 +845,9 @@ def _parse(command, depth, notes):
     out, programs, moved = [], [], False
     # heredocs first, on the text as written: a body is dropped only when no line continuation is anywhere
     command, sure = _drop_text_heredocs(command or "", programs)
+    if re.search(r"(^|[\s;|&(])#.*\\\n", command):  # a backslash that ends a comment joins nothing: read it both ways
+        out += [_AGAIN, *_segments(command.replace("\\\n", "\n"), depth + 1, notes), _LEAVE]
+        notes["ok"] = False
     command, ok = _lex(_join_lines(command))
     out.extend(map(_Aside, programs))
     if re.search(r"(^|[\s;&|(`])case\s", command):
@@ -1374,7 +1385,7 @@ _MASTER_FILE = re.compile(r"/(master|\.claude)(/|$)|/(CLAUDE(\.local)?\.md|orch(
 def _writes(seg, cwd=None, top=None):
     """Anything but a command that plainly only reads the files it names."""
     w = _words(seg) or seg.split() or [""]
-    if any(_MASTER_FILE.search(os.path.normpath(os.path.join(cwd or "/", os.path.expanduser(t))))
+    if any(re.search(r"[$`*?\[{]", t) or _MASTER_FILE.search(os.path.normpath(os.path.join(cwd or "/", os.path.expanduser(t))))
            for t in _redirect_targets(seg)):
         return True
     if w[0] == "sed":
@@ -2228,7 +2239,7 @@ def _classify(rs, tool, subject, cwd, branch, top=None, parsed=True, vs=None):
                 # an allow check reads the segment as written (it parses quoting itself); a floor check also
                 # looks at the unquoted and the expanded words
                 own = cat == "allow" or r["check"] == "writes"
-                seen = [subject] if own else [subject] + subjects[1:3]
+                seen = [_subst_vars(subject, vs) if cat == "floor" else subject] if own else [subject] + subjects[1:3]
                 # `cd $X; touch CLAUDE.md` is a project's, as far as anyone can tell: not home's
                 names = subjects[:3] if r["check"] == "writes" and cwd is None else subjects
                 if bash and any(CHECKS[r["check"]](x, cwd, top) for x in seen) and \
@@ -2478,7 +2489,8 @@ def _evaluate(cfg, project, tool, tool_input, cwd, branch) -> Verdict:
         command = str((tool_input or {}).get("command", ""))
         if len(command) > MAX_COMMAND:
             return Verdict("judge", "judge:too-long")
-        segs = _segments(command, 0, notes) or [""]
+        segs = _segments(command, 0, notes)
+        segs = segs if any(segs) else [""]  # (only marks: comments)
         parsed = notes["ok"]
         if notes.get("slow"):
             segs = []  # (_in_time looks at every command)

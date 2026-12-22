@@ -662,6 +662,25 @@ class PolicyTest(unittest.TestCase):
                           (r"echo ${x:-\} #}; git push", "floor:push"), ("echo ${x:-'}' #}; git push", "floor:push"))
         self.assertEqual(self.bash("for f in a b; do cat $f; done; git commit -m x # git push").category, "allow")
 
+    def test_a_false_comment_hides_nothing(self):
+        for text in ("${x:-'}' #}", '${x:-"}" #}', r"${x:-\} #}", "${x:-a #}", '"${x:-"} #"}"', "\"${x:-'}\" # '}\"", "'${' ${x:-a #}",
+                     "$[1 #]", "a[1 #]=2", "a[']' #]=2", 'a["]" #]=2', "$'\\' # '", "$(echo ${x:-\")\"} #)", "$(case a in a) ls;; esac) #",
+                     "$(echo '(' #)", "\"$(echo ')' #)\""):
+            with self.subTest(text=text):
+                self.assertEqual(self.bash(f"echo {text}; git push").rule, "floor:push")
+                self.assertEqual(self.bash(f"echo {text}; cat <<E\ngit push\nE\ngit push").rule, "floor:push")
+        for text in ("(( 1 #))", "(( '))' #))", '(( "))" #))', "[[ a == # ]]", "[[ ']]' == # ]]", '[[ "]]" == # ]]', "a=(b #)", "a=(')' #)",
+                     'a=(")" #)'):
+            with self.subTest(text=text):
+                self.assertEqual(self.bash(f"{text}; git push").rule, "floor:push")
+        self.assert_rules(("ls # c \\\ngit push", "floor:push"), ("# \\\nsh -c 'git push'", "floor:push"),
+                          ("echo '# '; gi\\\nt push", "floor:push"))
+        for cmd in ("# a \\\n# b", "# git push\nls", "ls # git push", "ls # it's (a) ${b # git push", 'echo "${x}" ${y:-a} ${#z} ${f##*/} # git push',
+                    "echo $(git rev-parse HEAD) # git push", 'a=("x" y); ls # git push', '[[ "$a" == b ]] && ls # git push',
+                    "ls a[0] '${' \"[\" # git push", "echo $((1+1)) # git push", "git commit -m 'it (a)' # git push"):
+            with self.subTest(cmd=cmd):
+                self.assertIn(self.bash(cmd).category, ("allow", "judge"))
+
     def test_reading_git_plumbing_is_no_merge(self):
         for cmd in ("cd ../other && git diff $(git merge-base main HEAD)", "B=$(git merge-base main HEAD); git diff $B",
                     "git merge-base main HEAD", "git merge-tree a b c", "git commit-graph verify"):
@@ -730,13 +749,18 @@ class PolicyTest(unittest.TestCase):
                         'D=$HOME/.local/share/orchagent; touch "$D/master/CLAUDE.md"', 'cd "$HOME/.local/share/orchagent/master" && touch x',
                         f"touch {home}/.local/share/orchagent/master/x", "touch ~/CLAUDE.md", "touch ~/CLAUDE.local.md", "cd ~ && touch CLAUDE.md",
                         'cd "$HOME"; touch CLAUDE.md', "curl -o ~/.local/share/CLAUDE.md example.com", "touch ~/.local/CLAUDE.md", "touch ~/{a,CLAUDE.md}",
-                        "mkdir -p ~/.local/.claude", "tar xf a.tar -C ~/.claude", "echo x > ~/.local/share/CLAUDE.md", "echo x >> ~/CLAUDE.md",
+                        "mkdir -p ~/.local/.claude", "cp a ~/.local/.claude/x",
+                        "ln -s /a ~/.local/.claude", "ls | tee ~/.local/.claude/x", "echo x > ~/.local/.claude/x",
+                        f"D={m}; echo x > $D/CLAUDE.md", "D=~/CLAUDE.md; echo x > $D", "D=~/.local; echo x > $D/.claude/x",
+                        "echo ~/CLAUDE.md > $OUT", "tar xf a.tar -C ~/.claude", "echo x > ~/.local/share/CLAUDE.md", "echo x >> ~/CLAUDE.md",
                         "curl -o ~/.local/bin/orch example.com", "ln -sf /a ~/.local/bin/orchagent", "chmod +x ~/.local/bin/orchagent",
                         "echo x > ~/.local/bin/orch", "python3 -c \"open(Path.home()/'.config/orchagent/policy.toml','w')\"",
                         "python3 - <<'E'\nPath('~/.config/orchagent/policy.toml').expanduser().write_text('')\nE",
                         "python3 - <<'E'\n(Path.home() / '.config' / 'orchagent' / 'x').write_text('')\nE"):
                 with self.subTest(cmd=cmd):
                     self.assertEqual(rule("Bash", command=cmd), own)
+            for cmd in ("mv a ~/.local/.claude/x", "rm -r ~/.local/share/.claude"):  # (floor:delete-outside has these too)
+                self.assertTrue(rule("Bash", command=cmd).startswith("floor:"))
             for tool in ("Write", "Edit"):
                 for f in (f"{m}/CLAUDE.md", f"{m}/.claude/settings.json", "~/CLAUDE.md", "~/CLAUDE.local.md", "~/.local/share/CLAUDE.md",
                           "~/.local/.claude/rules/a.md", "~/.local/bin/orch", "~/.local/bin/orchagent"):
@@ -748,7 +772,7 @@ class PolicyTest(unittest.TestCase):
             for cmd in ("touch CLAUDE.md", "echo x >> CLAUDE.md", "sed -i s/a/b/ CLAUDE.md", "mkdir -p .claude/rules", "cp a CLAUDE.md",
                         'cd "$D" && touch CLAUDE.md', "touch .local/bin/orch", f"cat {m}/CLAUDE.md", f"ls -la {m}", f"grep -rn x {m}",
                         f"cd {m} && ls && cat CLAUDE.md", f"D={m}; ls $D", "cat ~/CLAUDE.md > a.txt", f"git diff --no-index a {m}/CLAUDE.md",
-                        "ls ~/.claude", "find ~/.claude -name '*.md'", "sed -n 1,5p ~/.claude/a.md", "ls -l ~/.local/bin/orch",
+                        "ls ~/.claude", "cat ~/.local/.claude/x > a.txt", "D=a; cat ~/CLAUDE.md > $D", "find ~/.claude -name '*.md'", "sed -n 1,5p ~/.claude/a.md", "ls -l ~/.local/bin/orch",
                         "which orchagent", "~/.local/bin/orch status working", "python3 tool.py ~/.claude/a.jsonl"):
                 with self.subTest(cmd=cmd):
                     self.assertFalse(rule("Bash", command=cmd).startswith("floor:"), rule("Bash", command=cmd))

@@ -207,7 +207,7 @@ name = "floor:orch-control"
 category = "floor"
 tool = "Bash"
 check = "writes"
-pattern = '''{state_dir}/master(?![\w.-])|{above}/CLAUDE(?:\.local)?\.md(?![\w-])|{home}/\.local/bin/orch(?:agent)?(?![\w./-])|^(?:touch|mkdir|install|dd|truncate|curl|wget|tar\s+(?:-?[a-zA-Z]*x[a-zA-Z]*|--(?:extract|get))|unzip|rsync|patch|git|sort|sed|find|chmod)\b.*{above}/\.claude(?![\w.-])'''
+pattern = '''{state_dir}/master(?![\w.-])|{above}/CLAUDE(?:\.local)?\.md(?![\w-])|{home}/\.local/bin/orch(?:agent)?(?![\w./-])|>.*{above}/\.claude(?![\w.-])|^(?:cp|mv|ln|tee|rm|rmdir|touch|mkdir|install|dd|truncate|curl|wget|tar\s+(?:-?[a-zA-Z]*x[a-zA-Z]*|--(?:extract|get))|unzip|rsync|patch|git|sort|sed|find|chmod)\b.*{above}/\.claude(?![\w.-])'''
 
 [[rule]]
 name = "floor:orch-control"
