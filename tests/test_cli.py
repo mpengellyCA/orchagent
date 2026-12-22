@@ -210,6 +210,11 @@ class CliTest(unittest.TestCase):
             self.assertEqual(pol.read_text(), "# mine\n")
             cfg = config.load()
             self.assertEqual((cfg.user_name, cfg.state_dir), ("carol", Path(d) / "state"))
+            # a rerun keeps the terminal settings
+            config.write_default(cfg.path, open_tabs="off", remote_control=True, push=True)
+            run_cli("setup", sid=None)
+            cfg = config.load()
+            self.assertEqual((cfg.open_tabs, cfg.remote_control, cfg.push), ("off", True, True))
 
     def test_bin_orch_runs(self):
         env = dict(os.environ, ORCH_CONFIG=str(self.t.path))

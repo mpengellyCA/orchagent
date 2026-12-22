@@ -40,7 +40,9 @@ class Config:
     stall_repeat_minutes: int = 30
     checkin_minutes: int = 20
     judge_model: str = "haiku"
-    push: bool = True
+    push: bool = False
+    open_tabs: str = "auto"  # "off": never open Kitty tabs
+    remote_control: bool = False
     path: Path | None = None
 
     def in_workspace(self, cwd: str) -> bool:
@@ -115,6 +117,10 @@ def load(path: Path | None = None) -> Config:
     try:
         gate = raw.get("gate") or {}
         notify = raw.get("notify") or {}
+        terminal = raw.get("terminal") or {}
+        open_tabs = terminal.get("open_tabs", "auto")
+        if open_tabs not in ("auto", "off"):
+            raise NotConfigured('config: terminal.open_tabs must be "auto" or "off"')
         state = _p(raw.get("state_dir") or "~/.local/share/orchagent")
         hold = _int(gate.get("hold_seconds", 45), "gate.hold_seconds")
         roots = raw.get("workspace_roots", [])
@@ -140,7 +146,9 @@ def load(path: Path | None = None) -> Config:
             stall_repeat_minutes=_int(gate.get("stall_repeat_minutes", 30), "gate.stall_repeat_minutes"),
             checkin_minutes=_int(gate.get("checkin_minutes", 20), "gate.checkin_minutes"),
             judge_model=str(gate.get("judge_model") or "haiku"),
-            push=bool(notify.get("push", True)),
+            push=bool(notify.get("push", False)),
+            open_tabs=open_tabs,
+            remote_control=bool(raw.get("remote_control", False)),
             path=path,
         )
     except NotConfigured:
@@ -159,20 +167,22 @@ def _toml_value(v):
     return json.dumps(str(v))  # a JSON string is a valid TOML basic string
 
 
-TOP = ("user_name", "workspace_roots", "trust_roots", "state_dir", "policy_dir", "port", "claude_bin")
+TOP = ("user_name", "workspace_roots", "trust_roots", "state_dir", "policy_dir", "port", "claude_bin",
+       "remote_control")
 GATE = ("hold_seconds", "interactive_hold_seconds", "presence_seconds", "master_stale_seconds", "rearm_grace_seconds",
         "stall_minutes", "stall_repeat_minutes", "checkin_minutes", "judge_model")
 NOTIFY = ("push",)
+TERMINAL = ("open_tabs",)
 
 
 def write_default(path, **overrides) -> Path:
-    """Write a config file from the defaults plus overrides (top-level or gate/notify keys)."""
+    """Write a config file from the defaults plus overrides (top-level or gate/notify/terminal keys)."""
     path = Path(path).expanduser()
     vals = {"user_name": "the user", "workspace_roots": [], "trust_roots": [], "state_dir": "~/.local/share/orchagent",
             "policy_dir": "", "port": 7420, "claude_bin": "claude",
             "hold_seconds": 45, "presence_seconds": 300, "master_stale_seconds": 120,
-            "judge_model": "haiku", "push": True}
-    unknown = set(overrides) - set(TOP + GATE + NOTIFY)
+            "judge_model": "haiku", "push": False, "open_tabs": "auto", "remote_control": False}
+    unknown = set(overrides) - set(TOP + GATE + NOTIFY + TERMINAL)
     if unknown:
         raise ValueError(f"unknown config keys: {sorted(unknown)}")
     vals.update({k: (str(v) if isinstance(v, Path) else v) for k, v in overrides.items()})
@@ -188,6 +198,8 @@ def write_default(path, **overrides) -> Path:
     lines += [f"{k} = {_toml_value(vals[k])}" for k in GATE if k in vals]
     lines.append("\n[notify]")
     lines += [f"{k} = {_toml_value(vals[k])}" for k in NOTIFY]
+    lines.append("\n[terminal]")
+    lines += [f"{k} = {_toml_value(vals[k])}" for k in TERMINAL]
     path.parent.mkdir(parents=True, exist_ok=True)
     # atomically: a hook reading it mid-write would find no config and skip the gate
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")

@@ -421,6 +421,7 @@ def cmd_setup(a):
             vals.update({k: raw[k] for k in config.TOP if k in raw})
             vals.update({k: v for k, v in (raw.get("gate") or {}).items() if k in config.GATE})
             vals.update({k: v for k, v in (raw.get("notify") or {}).items() if k in config.NOTIFY})
+            vals.update({k: v for k, v in (raw.get("terminal") or {}).items() if k in config.TERMINAL})
         except Exception:
             pass
     if a.user_name:

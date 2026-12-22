@@ -31,8 +31,32 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg.presence_seconds, 300)
         self.assertEqual(cfg.master_stale_seconds, 120)
         self.assertEqual(cfg.judge_model, "haiku")
-        self.assertTrue(cfg.push)
         self.assertEqual(cfg.policy_dir, cfg.state_dir)
+
+    def test_terminal_defaults(self):
+        cfg = config.load(self.write('user_name = "alice"\n'))
+        self.assertEqual(cfg.open_tabs, "auto")
+        self.assertIs(cfg.remote_control, False)
+        self.assertIs(cfg.push, False)
+
+    def test_terminal_values(self):
+        cfg = config.load(self.write('user_name = "alice"\nremote_control = true\n[terminal]\nopen_tabs = "off"\n'))
+        self.assertIs(cfg.remote_control, True)
+        self.assertEqual(cfg.open_tabs, "off")
+
+    def test_existing_push_true_is_kept(self):
+        cfg = config.load(self.write('user_name = "alice"\n[notify]\npush = true\n'))
+        self.assertIs(cfg.push, True)
+
+    def test_bad_open_tabs(self):
+        with self.assertRaises(config.NotConfigured):
+            config.load(self.write('user_name = "alice"\n[terminal]\nopen_tabs = "maybe"\n'))
+
+    def test_write_default_round_trip(self):
+        p = config.write_default(self.dir / "config.toml", open_tabs="off", remote_control=True)
+        cfg = config.load(p)
+        self.assertEqual(cfg.open_tabs, "off")
+        self.assertIs(cfg.remote_control, True)
 
     def test_interactive_hold_follows_hold_unless_set(self):
         cfg = config.load(self.write('user_name = "alice"\n[gate]\nhold_seconds = 10\n'))
