@@ -164,8 +164,15 @@ Design: `docs/specs/2026-12-22-tmux-kitty-sessions-design.md`.
   order could repeat it at every poll.
 - **Auto mode.** PreToolUse returns "allow" only for a call that somebody approved; an allow from a hook skips
   the classifier. `automode.HARD_DENY` mirrors the floor rules: change both together.
-- **Same call** (`gate._compare`): folder, branch, full input, a hash of the files the command names, and 24
-  hours for floor and auto items. An item that lacks one of these matches nothing.
+- **Same call** (`gate._compare`): folder, branch, full input, a digest of the files the command names, and 24
+  hours for floor and auto items. An item without a folder, or a Bash item without a branch, matches no call.
+  An approval of one filed without the digest doesn't count; the user is asked again. An open request whose
+  code, files or input changed becomes a new version (`rev`), and an allow must name it.
+- **Unreadable config**: a managed session may only read (Read, Grep, Glob on what the shipped policy allows).
+  It is found through the noted state folder, the registry's text and `ORCH_PROCESS`.
+- **A redirection before a command** is never allowed; the floors find the command behind it.
+- **The user's verbs** (`confirm.py`): the PreToolUse hook asks and writes a one-time record; under Claude the
+  command needs it. No ask rule, which would hide the hook's text.
 - **A blocked call stays the user's** in every mode, while the item is open and after a denial, so a session
   can't retry until the classifier or the master lets it through.
 - **A doubtful parse** is read a second way (`policy._readings`), for floors and denies only, instead of one
@@ -174,34 +181,61 @@ Design: `docs/specs/2026-12-22-tmux-kitty-sessions-design.md`.
   would otherwise make delegations useless. A command mixing such a part with one not plainly allowed is
   refused.
 - **A classifier that gives no verdict** files nothing. Its message is matched in full against the texts of
-  Claude Code 2.1.355; any other reason counts as a block.
+  Claude Code 2.1.356; any other reason counts as a block.
 
 ### Known limits
 
-Policy rules don't recognise every spelling. These end as `judge`: the classifier still sees them in auto mode,
-the master decides them otherwise.
+**The confirmation of the user's verbs** guards against an unmanaged session, such as the master, recording the
+user's word by mistake. It doesn't stop a process that works around it on purpose: one that writes the record
+or the queue file itself, detaches from Claude and unsets `CLAUDECODE`, or uses the record from the background
+while the prompt is open. All of these run as the user. Managed sessions are held by the floor on the verbs and
+the state folder. `orchagent -- --settings …` may replace the master's rules (not tested).
 
-- names built from pieces at run time (`$CMD push`, `git $VERB`, string joins in an interpreter);
-- script files, and text piped or redirected into a shell, other than a plain `echo` or `printf`
-  (`cat a | sh`, `bash <<< '…'`, `base64 -d | sh`);
-- interpreters started through another runner (`uv run python - <<E`), and git aliases (`git -c alias.x=push x`);
-- other ways into a terminal or socket (`socat`, `xdotool`, writing to `/dev/pts`);
+**Policy.** The floors look at the text of a command. They don't find:
 
-The other way round: a command the parser may misread is also read as plain text, comments kept and removed,
-for floor and deny rules. So one that only mentions a floor command there can be floor.
+- what a script or tool does inside (`make deploy`, `npm run deploy`, `bash scripts/push.sh`), or text typed
+  into another terminal with `tmux send-keys`;
+- commands put together while running: `bash <(echo git push)`, `cat a | sh`, `base64 -d | sh`, `$CMD push`,
+  an alias, a program that builds the word, `uv run python - <<E`;
+- release tools without a rule (`npx npm publish`, `npx semantic-release`, `npx np`, `cargo release`,
+  `mvn deploy`, `serverless deploy`, `pulumi up`, `aws s3 sync`, `ansible-playbook`, `terraform destroy`), and
+  git behind `strace` or `systemd-run`;
+- some ways to write configuration: `sponge`, unpacking an archive into the home folder, `cp bin/. ~/.local/bin/`
+  from inside the plugin folder;
+- `sh -c` scripts that build the command from their arguments, `$SUDO` with options, `trap 'rm -rf $HOME'`,
+  vercel subcommands that start like a harmless one, `firebase deploy` with `--help` in its message;
+- loopback addresses in odd spellings for browser tools, and `-X GET` inside a field of an implicit POST.
 
-Elsewhere:
+These get the normal review (the classifier in auto mode, else the master), not the user.
 
-- An approval doesn't cover code that a named script loads, `python3 -m` modules, globs, names the shell builds,
-  or programs found through `PATH`. A command naming more than 64 files can't be approved. A named file that
-  changes by itself makes the approval stale.
-- Outside auto mode, an approval of a `judge` item (not floor, not blocked) still matches by the call's text
-  alone.
+The floors also ask when it isn't needed: for a message that names such a command beside shell syntax the
+parser isn't sure of; for a Python program that reads `~/.claude/settings.json` or the master's CLAUDE.md and
+writes another file; and for a commit after a `cd` into a folder that doesn't exist yet, or after a checkout
+whose target can't be read from the command.
+
+**Approvals.**
+
+- The file check doesn't see code that a named script or module loads (a `package.json`'s main file too), what
+  is in a named folder, globs, other shell variables, or programs found through `PATH`.
+- Only the first 64 names of a command are compared by content. Further ones, and files over 8 MB, are compared
+  by inode, size and times. A command naming more than 5,000 files is refused in auto mode, even if the policy
+  allows it.
+- A named file that changes by itself makes the approval stale. A retry from another folder files a new request.
+- Outside auto mode, an approval of a `judge` item still matches by the call's text alone.
+- While an item is open, the same text is held in every folder.
 - Two parallel identical calls can both be served by one approval, when Claude Code raises a prompt after
   PreToolUse allowed one.
+- Delegations don't expire. Outside auto mode, the policy allows a call that a delegation lifts.
+
+**Elsewhere.**
+
 - A focused tab counts as looked at also when the user has walked away: no notification. A session attached by
   hand and only read, without a key or focus change, counts as not looked at.
-- A retired session that still runs has no dashboard card, so no Stop button there.
+- A tab left open keeps a finished session from closing. Old queue files are never removed.
+- A retired background session that still runs has no dashboard card, so no Stop button there.
 - A model without auto mode runs in `default`, where the master decides.
+- A session that ended before its first turn can't be reopened: retire it and launch again.
 - If `systemd-run` is missing or fails, the tmux server starts without its own scope (a warning is logged), and
   restarting the service that started it ends its sessions.
+- Not tried with a real Claude: background sessions under the plugin's hooks, a classifier outage, a
+  `systemMessage` beside Claude's own prompt, Kitty tabs in a real window.

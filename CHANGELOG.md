@@ -12,6 +12,11 @@
 - The `orchagent` command: starts the master from any folder, and runs `orch` commands from your terminal.
   `orch setup` installs it (`--no-command` to skip).
 - Config keys `[sessions] permission`, `[terminal] open_tabs` and `remote_control`.
+- `orch user-decide` and `orch user-answer`: the master records your decision or answer with them, after you
+  confirm it. They work once, for the request you were shown. This guards against the master's mistakes. It is
+  not a barrier against a process that works around it on purpose.
+- Event lines and snapshot fields for the master: `CODE_UNCHECKED`, `STALLED` for a session whose process
+  ended, `running`, `ended` and `remoteControl`.
 
 ### Changed
 
@@ -21,6 +26,15 @@
   names unchanged, for 24 hours.
 - Remote Control and push notifications are off by default.
 - The master hands all work to sessions and does none itself.
+- `orchagent` starts the master with its everyday `orch` commands allowed, so they don't stop at a prompt.
+- `orch decide` and `orch answer` are yours in your own terminal and the master's under Claude. `--by user` is
+  refused under Claude. Options can't be abbreviated. A request that changed needs `--version <n>`.
+- `orch retire` and removing a session on the dashboard end its tmux session, once it is idle and nobody is
+  attached.
+- A policy deny now applies to every session, in every mode.
+- Your `policy.toml` can't remove the deny rules, `floor:orch-control` or `floor:runs-later`.
+- Claude can't launch a session in `bypassPermissions` or `dontAsk`.
+- `orch setup` lists missing tools and the rules that stay on.
 - Requests the master handles in a tmux session are decided before Claude Code raises a prompt.
 - New floor rules: a session can't control orchAgent's tmux server or Kitty, or change what instructs the
   master.
@@ -28,23 +42,60 @@
 ### Fixed
 
 - A one-time approval serves exactly one call.
+- Trust in a parent folder no longer counts for a git repository inside it. A worktree goes by its main
+  checkout. A session that stops at the trust question is reported to you.
+- A request whose code, files or input changed while it waited is shown to you again. The request screen,
+  dashboard and `orch pending` show every field of it.
+- A changed-code check that can't finish refuses the call. It can't be approved.
+- A config that can't be read no longer switches the checks off: managed sessions can only read until it is
+  fixed. A damaged session registry is kept and rebuilt, and you are told.
+- A tmux session whose process ended with work left is reported.
+- A session doesn't inherit the variables of the Claude session that launched it.
+- `orch` says what really happened to a message, refuses a name that fits several sessions, and says when
+  nobody can be notified.
+- Time the machine was suspended doesn't count as the master being offline.
 - More spellings of commands are recognised by the policy rules.
 - Text written by sessions can't forge or hide lines in what you and the master read.
 - The dashboard hides retired sessions, and no longer waits forever for a Remote Control link.
 
 ### Upgrading from 0.2.8
 
-- **Defaults changed.** New sessions use auto mode; sessions already in the registry keep `acceptEdits`. To
-  keep the old behaviour for new ones, set `[sessions] permission = "acceptEdits"`.
-- Remote Control is now off unless `remote_control = true`. Push is off by default, but a config written by
-  0.2.8 says `push = true`: set `[notify] push = false` to stop the pushes.
-- Run `orch setup` again (it installs the `orchagent` command), then `orch service install` again. That
-  restarts the dashboard and the watcher. If you run the dashboard another way, restart it.
-- If orchAgent's tmux server runs (from a development build), restart it: `tmux -L orchagent kill-server`.
-  Conversations are kept.
-- Restart running sessions, whose hooks still have the old 10 s limit, and the master. Start the master inside
-  Kitty for tabs.
-- Approvals given before the upgrade may not count any more: you are asked again.
+Nobody has tried these steps with a real Claude. They should work. Do them in this order.
+
+1. In the old master, settle open requests and let sessions reach a stopping point.
+2. Update the plugin. Leave the old master open, but run nothing from it.
+3. If your `policy.toml` is a full copy of a shipped template, cut it down to your own changes. Delete its first
+   comment line too, or it is still read as the whole policy. See `templates/policy.local.toml` in the plugin.
+4. In the config, set `[notify] push = false` if you don't want phone notifications: a config written by 0.2.8
+   says `push = true`. To stay without auto mode, set `[sessions] permission = "acceptEdits"`.
+5. Open a **new** Claude session and have it run `orch setup`. It should print a `command:` line without
+   "not installed".
+6. In that session, run `orch service install`. `<state_dir>/current` should now point at 0.3.0. This restarts
+   the dashboard and the watcher.
+7. Only if a development build's tmux server runs: `tmux -L orchagent kill-server`.
+8. Add the two `kitty.conf` lines from the README, then restart Kitty. That closes what runs in it.
+9. Close the old master and wait 20 seconds. Sooner, `orchagent` refuses to start; don't use `--force`.
+10. Type `orchagent` in Kitty and accept the trust question. The master now runs in `<state_dir>/master`.
+    Neither `orch setup` nor `orchagent` copies the old master's project memory. Claude Code keeps it under
+    `~/.claude/projects/`, by folder: copy what you want to keep yourself.
+11. Old sessions:
+    - An idle background session should load 0.3.0 at its next message.
+    - For one in the middle of a turn, the master can use `orch send <key> --interrupt -`.
+    - Close and resume joined sessions.
+    - For tabs and auto mode, have the master retire old sessions and launch new ones. Old entries keep
+      `acceptEdits`. Retiring doesn't stop a background session.
+    - Sessions launched with Remote Control on keep it. It is off for new ones unless `remote_control = true`.
+
+Approvals given before the upgrade may not count: you are asked again.
+
+### Going back to 0.2.8
+
+This should work, but hasn't been tried.
+
+1. Stop all tmux sessions: `tmux -L orchagent kill-server`. Their conversations are kept.
+2. Settle the open `auto:*` requests first: 0.2.8 lets the master approve them.
+3. Install 0.2.8 again and run its `orch service install`.
+4. Delete `~/.local/bin/orchagent`, which then points nowhere.
 
 ## 0.2.8 (2026-12-21)
 

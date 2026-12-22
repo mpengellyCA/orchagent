@@ -27,6 +27,8 @@ Then, once on each machine:
    messages, send notifications and open tabs.
 3. Type `orchagent` in your terminal to start the master. You can also run `/orchagent:master` in a session.
 
+Setup also lists what it doesn't find of tmux, `notify-send`, `systemctl` and Kitty.
+
 For Kitty tabs, put this in `kitty.conf`, restart Kitty and start the master inside it:
 
 ```
@@ -54,6 +56,8 @@ reopens its conversation.
 | `orchagent -- --model opus` | pass options to `claude` |
 | `orchagent attach <name>` | open a managed session in this terminal (any terminal) |
 | `orchagent pending` | list what is waiting |
+| `orchagent decide <id> allow` or `deny` | decide a request yourself (`--version <n>` if it changed) |
+| `orchagent answer <id> "<text>"` | answer a question yourself |
 
 The master runs in `<state_dir>/master`; Claude Code asks once whether you trust that folder. A second master
 isn't started while one runs (`--force` overrides).
@@ -61,7 +65,8 @@ isn't started while one runs (`--force` overrides).
 ## When a session needs you
 
 That is: the master passes something on to you, a call needs your approval and the master hasn't settled it
-in a minute, a session reports that it is blocked, or the master is offline and something is waiting.
+in a minute, a session reports that it is blocked or stops at Claude Code's trust question, or the master is
+offline and something is waiting.
 
 - If you aren't looking at the session, you get one desktop notification and, with Kitty, a tab that doesn't
   take the focus.
@@ -71,7 +76,11 @@ in a minute, a session reports that it is blocked, or the master is offline and 
 The **request screen** shows the full command, the rule and the reason over the session. It opens in the tab,
 or with F8 inside the session. `a` approves once (on the last page), `d` denies with a reason, `s` goes to the
 session, `q` leaves it for later. A question takes an option number, or `t` to type. The screen ignores keys
-for its first second. You can also answer the master or use the dashboard.
+for its first second. You can also use the dashboard.
+
+Or tell the master. It records what you said with `orch user-decide` or `orch user-answer`. orchAgent then asks
+you to confirm it, in a prompt that shows the request and the words to be recorded. This guards against the
+master's mistakes. It is not a barrier against a process that works around it on purpose.
 
 ## What gets checked
 
@@ -119,6 +128,9 @@ decides what would go to the classifier.
 | `[gate] stall_repeat_minutes` | `30` | how often that is repeated |
 | `[gate] checkin_minutes` | `20` | how often the master looks at a long turn |
 | `[gate] judge_model` | `"haiku"` | decides routine requests while the master is offline |
+
+The two hold times don't apply to a call that auto mode asks you about, after it has paused. That one is held
+for about 70 seconds.
 
 ## More
 
