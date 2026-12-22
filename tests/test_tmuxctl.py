@@ -152,6 +152,14 @@ class TmuxTest(unittest.TestCase):
         self.assertEqual(len(self.systemd_run_calls()), 1)
         self.assertTrue(tmuxctl.exists("orch-t"))
 
+    def test_probe_timeout_is_not_a_rejected_option(self):
+        body = 'case "$*" in *--expand-environment*) exec sleep 30;; esac\nshift 3\nexec "$@"'
+        with self.fake_systemd_run(body), mock.patch.object(tmuxctl, "START_TIMEOUT", 0.5), \
+                self.assertLogs(tmuxctl.log, "WARNING"):
+            self.start(["sleep", "60"])
+        self.assertEqual(self.systemd_run_calls(), ["--user --scope --quiet --expand-environment=no true"])
+        self.assertTrue(tmuxctl.exists("orch-t"))
+
     def test_missing_systemd_run_starts_directly_and_warns(self):
         (self.dir / "tmux").symlink_to(shutil.which("tmux"))
         sleep = shutil.which("sleep")

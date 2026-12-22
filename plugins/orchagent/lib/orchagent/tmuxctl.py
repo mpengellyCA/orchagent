@@ -70,7 +70,7 @@ def _scope_prefix(env):
         code, out = _run([*prefix, "true"], START_TIMEOUT, env)
         if code == 0:
             return prefix, ""
-        if "expand-environment" not in out:
+        if code == TIMED_OUT or "expand-environment" not in out:  # a timeout's text quotes the command
             break
     return None, out.strip()
 
