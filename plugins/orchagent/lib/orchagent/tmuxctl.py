@@ -117,6 +117,22 @@ def attach_command(name: str, popup: list[str] | None = None) -> list[str]:
     return argv
 
 
+def show_popup(name: str, argv: list[str]) -> bool:
+    """Open a popup over a session in the terminal that used it last. False if none is attached."""
+    code, out = tmux("list-clients", "-t", _session(name), "-F", "#{client_activity} #{client_name}")
+    clients = [line.split(" ", 1) for line in out.splitlines() if " " in line] if code == 0 else []
+    if not clients:
+        return False
+    client = max(clients, key=lambda c: int(c[0]))[1]
+    command = shlex.join([*argv, "--client", client])
+    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+    # tmux answers when the popup is closed, so nobody waits for it
+    subprocess.Popen(_command(["display-popup", "-c", client, "-t", _pane(name), "-E", "-w", "90%", "-h", "70%", command]),
+                     env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    return True
+
+
 def current_session() -> str | None:
     """The session this process runs in, a popup over it included; None outside orchAgent's server. Its id is in
     $TMUX: without a target, tmux would name whichever session was used last."""

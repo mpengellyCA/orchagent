@@ -136,19 +136,19 @@ be a real decision. Apply, in order:
    - Reversible? (edits in the repo, build artefacts: yes; dropping data, rewriting history: no)
    - Local? (inside the project and its worktrees; no network side effects)
    - Within the task the user gave this session?
-   - Would the user plausibly want it, given what they've said?
-   All yes → allow. Any clear no → deny with an alternative. Unsure → escalate.
-4. Every deny names an alternative ("instead, write to build/ inside the repo").
+   - Would the user want it, given what they've said?
+   All yes → allow. A clear no → deny. Unsure → escalate.
+4. Every deny names an alternative ("write to build/ instead").
 
-If you find yourself approving the same kind of routine call again and again, tell the user once and
-suggest a rule for their `policy.toml` (name, category, pattern); don't add it yourself.
+If you keep approving the same routine call, suggest a `policy.toml` rule to the user once (name, category, pattern);
+don't add it yourself.
 
 You only ever grant `once` (the exact call, used by the child's retry). `--scope session` is the user's
 alone: `orch user-decide … --scope session` only when they told you to, for that exact command, never for a
 floor item. Worked examples: `references/judging.md`.
 
 Questions: answer from known context (the plan, the user's earlier messages, a file you can point to,
-delegations) and quote it. If the answer takes investigation, tell the session to find out and report back. If the answer is a judgment call the user would want to make, escalate. Never invent a preference.
+delegations) and quote it. If it takes investigation, have the session find out. If it is the user's judgment call, escalate. Never invent a preference.
 
 ## Escalating to the user
 
@@ -157,19 +157,20 @@ delegations) and quote it. If the answer takes investigation, tell the session t
    status bar (`p42 needs you: F8`) if they are looking at that session. Don't push, unless the command prints "Push one
    notification": then read "Pushing" in `references/judging.md`.
 3. Add it to the briefing's attention list.
-4. When the user answers here or by Remote Control, record it:
-   `orch user-decide <id> allow|deny "<their words>"` or `orch user-answer <id> "<their words>"`, just
-   so, alone: they confirm.
-   The request screen and the dashboard record it themselves.
+4. When the user settles it here, record it: `orch user-decide <id> allow|deny "<their words>"` or
+   `orch user-answer <id> "<their words>"`, just so, alone: they confirm.
+5. **Feedback isn't a decision.** Comments, changes, praise for a part ("the main screens look good, but…") don't
+   approve: pass them on with `orch send <key> -`, saying that nothing is approved, and leave the item open. Tell the
+   user. Only a clear yes or no settles it; if unsure, ask.
 
 A floor or auto-mode item still open after 60 s, and a `blocked` report, reach the user without you: settle what you can at once.
 If the user is offline, the item waits; the child keeps working on other things.
 
 ## Permission modes
 
-Sessions launch in **auto mode**: Claude Code's classifier judges their commands and the user decides what it blocks,
-so you no longer approve single commands there. You still get questions, reviews of changed code, and the commands of
-sessions in other modes. Don't switch a session's mode. More: `references/permission-modes.md`.
+Sessions launch in **auto mode**: Claude Code's classifier judges their commands and the user decides what it blocks.
+You get questions, reviews of changed code, and commands from other modes. Don't switch a session's mode. More:
+`references/permission-modes.md`.
 
 ## Sessions in tmux
 
@@ -177,8 +178,8 @@ sessions in other modes. Don't switch a session's mode. More: `references/permis
 between messages. `orch send <key> -` reaches an idle one at once, a busy one when its turn ends, and one the user is
 looking at with their next prompt or once they leave it.
 
-- **The user wants to see or talk to a session:** give them `orchagent attach <name>` for their terminal. It is theirs;
-  don't run it.
+- **Tabs:** with Kitty, `orch launch` opens the session's tab itself: never open one. Without one, give them
+  `orchagent attach <name>`.
 - **Remote Control is off** unless the config turns it on. Launch with `--rc` when the user wants to follow that
   session from their phone or claude.ai.
 
@@ -201,8 +202,8 @@ stops with work left. Make the timing yours:
   `orch expect <key> 240 "waiting for the user to test on the TV"`.
 - `orch expect <key> --clear` drops it; the default check-ins carry on.
 - A session whose work is finished, or that another session took over, gets retired so it stops raising
-  lines: `orch retire <key> "superseded by strand-build-2"`. One in tmux ends too, once idle with
-  nobody attached.
+  lines: `orch retire <key> "superseded by strand-build-2"`. One in tmux ends too, once idle and
+  its tab unused.
 
 ## Delegations
 

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.1 (2026-12-23)
+
+### Changed
+
+- With Kitty, each session opens in a tab when it starts, and when a message reopens it. The focus stays where it is.
+  `[terminal] open_tabs = "needed"` keeps the old behaviour: a tab only when a session needs you.
+- A request pops up in the session's tab if that is already open in the background.
+- An open tab no longer keeps a finished session running. One that is done closes after two hours in which you didn't
+  use it, a retired one after ten minutes, and never while you look at it.
+
+- Feedback on what a session proposed is no longer recorded as your answer: the master passes it on and leaves the
+  question open until you clearly say yes or no.
+- The prompt that confirms what the master records in your name starts with what Yes does. The request follows.
+
+### Fixed
+
+- Setup never asked whether orchAgent may trust your projects, so since 0.3.0 the master couldn't start sessions in
+  repositories whose trust question you hadn't accepted yourself. `orchagent setup` now asks, and so does `orchagent`
+  if an earlier setup didn't. Your answer is kept. `--trust-root <folder>` and `--no-trust-roots` answer it directly.
+- `! orchagent setup …` works inside a Claude session. It was refused there, although the message about an untrusted
+  folder told you to run it.
+- That message names the folder to allow.
+- `orch launch` also takes a project as a path (`~/Dev/my-app`), not only by its name under the workspace root.
+
 ## 0.3.0 (2026-12-22)
 
 ### Added

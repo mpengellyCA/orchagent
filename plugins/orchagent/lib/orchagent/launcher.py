@@ -20,7 +20,7 @@ PERMS = ("auto", "acceptEdits", "plan", "default", "manual", "dontAsk")
 DEFAULT_PERMISSION = config.Config.session_permission
 NOT_TRUSTED = ("Nothing was started: Claude Code doesn't trust {folder} yet, and a session orchAgent starts can't answer "
                "its trust question.{git} In a terminal, run `cd {quoted} && claude` once and accept it. Or let orchAgent trust "
-               "folders under a parent you choose: `orchagent setup --trust-root <folder>` (e.g. ~/Dev). Then retry.")
+               "folders under a parent you choose: `orchagent setup --trust-root {parent}`. Then retry.")
 _agents_cache = {"t": 0, "v": []}
 
 PREAMBLE = """[orchAgent] {user} launched this session from orchAgent Mission Control. You are a MANAGED session.
@@ -69,6 +69,18 @@ def project_dir(cfg, project) -> Path:
         if root in d.parents and d.is_dir():
             return d
     raise ValueError(f"no such project: {project}")
+
+
+def project_name(cfg, project) -> str:
+    """A project given as a path (absolute, or from ~) by its name: the path under its workspace root."""
+    if not str(project or "").startswith(("/", "~")):
+        return project
+    d = Path(os.path.expanduser(project)).resolve()
+    for root in cfg.workspace_roots:
+        root = Path(root).resolve()
+        if root in d.parents and d.is_dir():
+            return str(d.relative_to(root))
+    raise ValueError(f"no such project: {project} (a folder under {', '.join(map(str, cfg.workspace_roots))})")
 
 
 def _claude_json() -> Path:
@@ -144,6 +156,22 @@ def may_trust(cfg, directory) -> bool:
         if r not in ("/", home) and (p == r or p.startswith(r.rstrip("/") + "/")):
             return True
     return False
+
+
+def untrusted_roots(cfg) -> list:
+    """The workspace roots that could be trust roots and aren't: where a launch may be refused."""
+    home = os.path.realpath(str(Path.home()))
+    out = []
+    for r in cfg.workspace_roots:
+        real = os.path.realpath(str(r))
+        if real != "/" and real != home and not home.startswith(real + "/") and not may_trust(cfg, real):
+            out.append(str(r))
+    return out
+
+
+def _trust_parent(cfg, folder):
+    """The root to suggest for this folder: its workspace root if that can be one, else the folder itself."""
+    return next((r for r in untrusted_roots(cfg) if Path(os.path.realpath(r)) in (folder, *folder.parents)), folder)
 
 
 def ensure_trusted(cfg, directory) -> bool:
@@ -297,11 +325,12 @@ def launch(cfg, project, prompt, name=None, permission=None, model=None, rc=None
 
 def new_entry(cfg, project, prompt, name, permission, model, rc, kind) -> dict:
     """A registry entry for a session about to start (not registered yet). NotTrusted if it can't run there."""
+    project = project_name(cfg, project)
     cwd = project_dir(cfg, project)
     if not ensure_trusted(cfg, cwd):
         folder = trust_folder(cwd)
         raise NotTrusted(NOT_TRUSTED.format(
-            folder=folder, quoted=shlex.quote(str(folder)),
+            folder=folder, quoted=shlex.quote(str(folder)), parent=shlex.quote(str(_trust_parent(cfg, folder))),
             git=" Trust in a parent folder doesn't cover a git repository inside it." if (folder / ".git").exists() else ""))
     permission = permission if permission in PERMS else cfg.session_permission
     name = re.sub(r"[^\w .:-]", "", (name or f"{Path(project).name} task"))[:60] or "orchAgent task"

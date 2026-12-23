@@ -18,7 +18,8 @@ judge_model          = "haiku"               # offline fallback judge
 push = false                                 # the master sends push notifications through the Claude app
 
 [terminal]
-open_tabs = "auto"                           # "auto" or "off": open a Kitty tab for a session
+open_tabs = "auto"                           # "auto": each session opens in a Kitty tab. "needed": only one that
+                                             # needs you. "off": none
 
 [sessions]
 permission = "auto"                          # "auto": Claude Code's auto mode checks ordinary calls, and you decide

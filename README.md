@@ -11,7 +11,7 @@ Version 0.3.0. Linux only (systemd user services). GPL-3.0.
 - Claude Code and Python 3.11 or later.
 - tmux, recommended. Without it, sessions run with `claude --bg`.
 - `notify-send`, for desktop notifications.
-- Kitty, optional, so that a session can open in a tab when it needs you.
+- Kitty, optional, so that each session opens in a tab.
 
 ## Install
 
@@ -44,8 +44,9 @@ to have it managed too.
 
 Sessions that orchAgent starts run in its own tmux server and keep running between messages. A message
 reaches an idle session at once and a busy one when its turn ends. While you are looking at a session,
-nothing is typed into it. A session that reported done and was idle for two hours is closed; the next message
-reopens its conversation.
+nothing is typed into it. With Kitty, each session opens in a tab of its own, which doesn't take the focus. You
+can close the tab: the session goes on. A session that reported done and wasn't used for two hours is closed, and
+so is its tab; the next message reopens it.
 
 `orch` is on the `PATH` only inside Claude Code. In your terminal, use `orchagent`:
 
@@ -68,8 +69,7 @@ That is: the master passes something on to you, a call needs your approval and t
 in a minute, a session reports that it is blocked or stops at Claude Code's trust question, or the master is
 offline and something is waiting.
 
-- If you aren't looking at the session, you get one desktop notification and, with Kitty, a tab that doesn't
-  take the focus.
+- If you aren't looking at the session, you get one desktop notification, and the request opens in its Kitty tab.
 - If you are looking at it, its status bar says `p42 needs you: F8`. If you leave it undone for a minute, you
   get a notification.
 
@@ -79,7 +79,8 @@ session, `q` leaves it for later. A question takes an option number, or `t` to t
 for its first second. You can also use the dashboard.
 
 Or tell the master. It records what you said with `orch user-decide` or `orch user-answer`. orchAgent then asks
-you to confirm it, in a prompt that shows the request and the words to be recorded. This guards against the
+you to confirm it, in a prompt that says what Yes does and shows the request. Feedback isn't recorded as a decision:
+the master passes it on, and the request stays open until you say yes or no. The prompt guards against the
 master's mistakes. It is not a barrier against a process that works around it on purpose.
 
 ## What gets checked
@@ -110,14 +111,14 @@ decides what would go to the classifier.
 |---|---|---|
 | `user_name` | your login name | how sessions refer to you |
 | `workspace_roots` | `["~/Projects"]` | sessions under these report live state |
-| `trust_roots` | `[]` | folders under these may be marked trusted in Claude Code |
+| `trust_roots` | `[]` | folders under these are marked trusted in Claude Code when a session is started there; `orchagent setup` asks |
 | `state_dir` | `~/.local/share/orchagent` | orchAgent's state |
 | `policy_dir` | `state_dir` | holds `policy.toml` and `delegations.json` |
 | `port` | `7420` | dashboard port |
 | `claude_bin` | `claude` | the Claude Code program |
 | `remote_control` | `false` | launched sessions turn on Remote Control (`orch launch --rc` for one) |
 | `[sessions] permission` | `"auto"` | or `"acceptEdits"`: the master decides commands |
-| `[terminal] open_tabs` | `"auto"` | or `"off"`: never open Kitty tabs |
+| `[terminal] open_tabs` | `"auto"` | each session opens in a Kitty tab; `"needed"`: only one that needs you; `"off"`: none |
 | `[notify] push` | `false` | the master also sends push notifications through the Claude app |
 | `[gate] hold_seconds` | `45` | how long a request waits for the master |
 | `[gate] interactive_hold_seconds` | `hold_seconds` | the same, in a session you sit at |

@@ -400,6 +400,28 @@ class TmuxTest(unittest.TestCase):
         wait_for(out.exists)
         self.assertEqual(out.read_bytes(), b"\x1b")
 
+    def test_show_popup(self):
+        """Over a session in a terminal that is attached, in the background: it runs there, and nobody waits for it."""
+        self.start(["cat"])
+        out = self.dir / "popup.txt"
+        script = [sys.executable, "-c", f"import sys, time; open({str(out)!r}, 'w').write(repr(sys.argv[1:])); time.sleep(3)", "a #{x} b"]
+        self.assertFalse(tmuxctl.show_popup("orch-t", script))  # no terminal
+        fd, slave = pty.openpty()
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith("TMUX")}, "TERM": "xterm-256color"}
+        p = subprocess.Popen(tmuxctl.attach_command("orch-t"), stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True)
+        os.close(slave)
+        self.addCleanup(os.close, fd)
+        self.addCleanup(p.wait, 10)
+        self.addCleanup(tmuxctl.kill, "orch-t")
+        wait_for(lambda: tmuxctl.attached("orch-t"))
+        client = tmuxctl.tmux("list-clients", "-F", "#{client_name}")[1].strip()
+        start = time.monotonic()
+        self.assertTrue(tmuxctl.show_popup("orch-t", script))
+        self.assertLess(time.monotonic() - start, 2)
+        wait_for(lambda: out.exists() and out.read_text())
+        self.assertEqual(out.read_text(), repr(["a #{x} b", "--client", client]))
+        self.assertFalse(tmuxctl.presence("orch-t").focused)
+
     def test_focus(self):
         """tmux 3.8 flags a client as focused when it attaches, before any focus event. A tab opened in the background
         must not pass for one the user looks at."""

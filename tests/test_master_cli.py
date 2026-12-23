@@ -165,7 +165,7 @@ class StartTest(Base):
         self.assertIn("no earlier master conversation", r.stdout)
 
     def test_refuses_inside_claude(self):
-        for args in ((), ("--continue",), ("setup",), ("--help",)):
+        for args in ((), ("--continue",), ("--help",)):
             r = self.run_cmd(*args, env={"CLAUDECODE": "1"})
             self.assertEqual(r.returncode, 1, args)
             self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
@@ -182,7 +182,7 @@ class StartTest(Base):
 
     def test_refuses_under_claude_without_its_variable(self):
         under = self.stand_in()
-        for args in ((), ("--continue",), ("--force",), ("setup",), ("delegate", "--list"), ("attach", "x"), ("watch",),
+        for args in ((), ("--continue",), ("--force",), ("delegate", "--list"), ("attach", "x"), ("watch",),
                      ("--help",)):
             r = self.run_cmd(*args, under=under)
             self.assertEqual(r.returncode, 1, (args, r.stdout, r.stderr))
@@ -190,6 +190,13 @@ class StartTest(Base):
             self.assertIn("your own terminal", r.stderr)
         self.assertEqual(self.calls(), [])
         self.assertFalse(self.folder.exists())
+
+    def test_setup_works_inside_claude(self):
+        """The message about an untrusted folder says to run it, and the user may type it there with `!`."""
+        for env, under in (({"CLAUDECODE": "1"}, ()), ({}, self.stand_in())):
+            r = self.run_cmd("setup", "--trust-root", str(self.root / "Projects"), "--no-command", under=under, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(config.load(self.t.path).trust_roots, [self.root / "Projects"])
 
     def test_a_session_may_use_its_own_commands(self):
         under = self.stand_in()

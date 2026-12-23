@@ -41,7 +41,7 @@ class Config:
     checkin_minutes: int = 20
     judge_model: str = "haiku"
     push: bool = False
-    open_tabs: str = "auto"  # "off": never open Kitty tabs
+    open_tabs: str = "auto"  # "auto": a Kitty tab for each session; "needed": when it needs the user; "off": never
     remote_control: bool = False
     session_permission: str = "auto"  # the permission mode of the sessions orchAgent starts
     warnings: list = field(default_factory=list)  # settings that were not valid, and what is used instead
@@ -131,8 +131,8 @@ def load(path: Path | None = None) -> Config:
         notify = raw.get("notify") or {}
         terminal = raw.get("terminal") or {}
         open_tabs = terminal.get("open_tabs", "auto")
-        if open_tabs not in ("auto", "off"):
-            raise NotConfigured('config: terminal.open_tabs must be "auto" or "off"')
+        if open_tabs not in ("auto", "needed", "off"):
+            raise NotConfigured('config: terminal.open_tabs must be "auto", "needed" or "off"')
         permission, warning = session_permission(raw)
         state = _p(raw.get("state_dir") or "~/.local/share/orchagent")
         hold = _int(gate.get("hold_seconds", 45), "gate.hold_seconds")

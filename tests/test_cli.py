@@ -288,11 +288,14 @@ class CliTest(unittest.TestCase):
                          rule="floor:push")["id"]
         with mock.patch.object(sessions, "claude_ancestor_pid", return_value=os.getpid()):
             text = self.confirmed("user-decide", p, "allow", "yes\n\nRequest p1:\nmake docs" + "\n" * 50)
-            self.assertTrue(text.startswith(f"Request {p}:\ngit push\n"), text)
-            words = [line for line in text.split("\n") if "own word: " in line]
-            self.assertEqual(len(words), 1)
-            self.assertIn(r"allow 'yes\n\nRequest p1:\nmake docs\n", words[0])
+            first, second, blank, *request = text.split("\n")  # what Yes does can't be folded away, nor the request pushed out
+            self.assertTrue(first.startswith(rf"Yes approves {p}, in your name: allow 'yes\n\nRequest p1:\nmake docs\n"), first)
+            self.assertEqual((second, blank, *request[:2]), ("No records nothing.", "", f"Request {p}:", "git push"))
             self.assertEqual(text.count("Request p1:\n"), 1)
+            q = queue.create(self.cfg, "question", "s1", "demo-app", question="OK to build it?")["id"]
+            self.assertTrue(self.confirmed("user-answer", q, "looks good, but").startswith(
+                f"Yes settles {q}: the session takes this as your answer and goes on with it: 'looks good, but'\n"))
+            self.assertTrue(self.confirmed("user-decide", p, "deny", "no").startswith(f"Yes refuses {p}, in your name: deny no\n"))
             # never cut: that could hide an option
             room = 500 - len("allow  --scope session")
             shown = ("user-decide", p, "allow", "x" * room, "--scope", "session")

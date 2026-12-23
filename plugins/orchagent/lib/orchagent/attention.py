@@ -266,11 +266,15 @@ def _bring(cfg, now, fresh, before, there, state):
     changed = False
     for key, group in groups.items():
         e = group[0].entry
-        # no tab for what they saw and left, nor for a session that has ended
+        # nothing over the session for what they saw and left, nor for one that has ended
+        p = there.get(key, NOBODY)
         if e.get("kind") == "tmux" and e.get("status") == "active" and key not in state["tabs"] and \
-                not there.get(key, NOBODY).attached and any(n.key not in before["seen"] and not n.key.startswith("ended:") for n in group):
+                any(n.key not in before["seen"] and not n.key.startswith("ended:") for n in group):
             try:
-                if kitty.open_tab(cfg, e):
+                if p.attached:  # its tab is open in the background: the request goes on top there
+                    if p.known and not p.popup and cfg.open_tabs != "off" and any(queue._ID.match(n.key) for n in group):
+                        tmuxctl.show_popup(e["tmux"], [str(kitty.PLUGIN_ROOT / "bin" / "orch"), "request"])
+                elif kitty.open_tab(cfg, e):
                     state["tabs"][key], changed = now, True
             except Exception as ex:
                 log.warning("tab for %s: %r", key, ex)

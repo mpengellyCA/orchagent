@@ -44,6 +44,13 @@ def _words(rest):
     return one_line(shlex.join(rest))
 
 
+def _does(verb, item_id, rest):
+    if verb == "user-answer":
+        return f"Yes settles {item_id}: the session takes this as your answer and goes on with it:"
+    done = {"allow": "Yes approves", "deny": "Yes refuses"}.get(rest[0], "Yes records your decision on")
+    return f"{done} {item_id}, in your name:"
+
+
 def forget(cfg):
     path = _path(cfg)
     if path:
@@ -62,8 +69,8 @@ def ask(cfg, event):
     if not item or len(words) > MAX_WORDS:
         return None
     from .request_screen import plain
-    text = (f"Request {item_id}:\n{plain(item)}\n\nThis records as {cfg.user_name}'s own word: {words}\n"
-            "Confirm it only if that is what you decided.")
+    # what Yes does comes first: Claude Code folds a long text, and the words are one line of limited length
+    text = f"{_does(verb, item_id, rest)} {words}\nNo records nothing.\n\nRequest {item_id}:\n{plain(item)}"
     store.write(path, {"session": event.get("session_id"), "verb": verb, "id": item_id, "rev": item.get("rev", 0),
                        "args": rest, "at": time.time()})
     return text
