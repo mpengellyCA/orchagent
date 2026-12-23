@@ -12,8 +12,8 @@ description: Use when the user says "join orchAgent", "let orchAgent manage this
    you can (otherwise tell the user the hint).
 3. Run `orch status "<what this session is doing now>"`.
 4. Load the `orchagent:managed-session` skill and follow it from now on.
-5. If `orch join` printed a `Permission mode:` warning, include it. Then tell the user in one line that the session is managed: questions and permission prompts now go to the
-   master first, and messages arrive at turn boundaries.
+5. If `orch join` printed a `Permission mode:` line, pass it on. Then tell the user in one line that the session is managed: questions and permission prompts now go to the
+   master first (in auto mode, what it blocks goes to the user), and messages arrive at turn boundaries.
 
 If `orch` says orchAgent isn't set up, use the `orchagent:setup` skill first.
 

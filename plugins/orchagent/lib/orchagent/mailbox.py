@@ -16,6 +16,11 @@ def post(cfg, session_id, text, sender="user", kind="message"):
         return dict(m)
 
 
+def delivered(cfg, session_id):
+    """What the session was given, the last hundred or so."""
+    return [m for m in store.read(_path(cfg, session_id), []) if m.get("delivered")]
+
+
 def take(cfg, session_id):
     """Undelivered messages for a session, marked delivered."""
     p = _path(cfg, session_id)

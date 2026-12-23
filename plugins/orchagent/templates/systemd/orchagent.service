@@ -6,6 +6,7 @@ After=network.target
 Type=simple
 Environment=ORCH_CONFIG={config}
 Environment=PYTHONUNBUFFERED=1
+Environment=PATH={path}
 ExecStart={python} {current}/server/server.py
 Restart=on-failure
 RestartSec=3

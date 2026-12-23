@@ -1,7 +1,5 @@
-"""Managed sessions run in default mode so the gate (and so the master) answers their prompts. Auto mode's
-classifier only trusts the human's own words, so its blocks are reported to the master instead; the master can
-interrupt a session's current step to redirect it."""
-import inspect
+"""The permission mode of managed sessions is recorded, and what auto mode blocks is reported (see test_auto_mode); the
+master can interrupt a session's current step to redirect it."""
 import json
 import os
 import subprocess
@@ -40,11 +38,6 @@ class ModesTest(unittest.TestCase):
     def manage(self):
         sessions.register(self.cfg, "s1", "task", str(self.proj), "joined")
 
-    def test_launch_defaults_to_accept_edits(self):
-        # edits in the project need no approval; commands still reach the gate. Never auto (see module doc).
-        self.assertEqual(inspect.signature(launcher.launch_bg).parameters["permission"].default, "acceptEdits")
-        self.assertEqual(launcher.DEFAULT_PERMISSION, "acceptEdits")
-
     def test_permission_mode_recorded_and_in_snapshot(self):
         self.manage()
         self.hook("UserPromptSubmit", {"prompt": "hi", "permission_mode": "auto"})
@@ -53,7 +46,7 @@ class ModesTest(unittest.TestCase):
         self.assertEqual(snap[0]["permissionMode"], "auto")
         self.assertIn("desktopId", snap[0])
 
-    def test_permission_denied_reported_to_master(self):
+    def test_permission_denied_goes_to_the_user(self):
         self.manage()
         w = events.Watcher(self.cfg)
         w.poll()
@@ -61,7 +54,7 @@ class ModesTest(unittest.TestCase):
                                              "permission_mode": "auto", "reason": "classifier: device change"})
         self.assertEqual(out, "")  # never asks for a retry: the classifier's call stands
         items = queue.list(self.cfg)
-        self.assertEqual([(i["type"], i["status"]) for i in items], [("permission", "blocked_auto")])
+        self.assertEqual([(i["type"], i["status"]) for i in items], [("permission", "escalated")])
         lines = w.poll()
         self.assertTrue(any(l.startswith(f"BLOCKED_AUTO {items[0]['id']} ") for l in lines), lines)
 

@@ -3,7 +3,7 @@ import json
 import os
 import subprocess
 
-from . import policy
+from . import policy, sessions
 
 PROMPT = """You are the offline permission judge for orchAgent. A Claude Code session working on project
 "{project}" asks to run a tool call that the policy could not classify. The supervising master session
@@ -33,7 +33,7 @@ def run(cfg, item, timeout=40):
         delegations="\n".join(f"- {d['rule']}" for d in delegs) or "(none)",
         id=item.get("id"), tool=item.get("tool"),
         input=json.dumps(item.get("input") or {}, ensure_ascii=False)[:4000])
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"))}
+    env = sessions.without_claude(os.environ)
     env["ORCH_JUDGE"] = "1"
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     try:

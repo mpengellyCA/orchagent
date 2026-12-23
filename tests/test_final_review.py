@@ -220,7 +220,7 @@ class DecisionScopeTest(unittest.TestCase):
             it = queue.create(t.cfg, "permission", "s1", "demo-app", tool="Bash", input={"command": "pytest"},
                               category="judge", rule=review.RULE, reviewHashes={"a.py": "h1"}, reviewRepo="/r")
             queue.decide(t.cfg, it["id"], "allow", "once", "master", "looked at a.py")
-            self.assertFalse(queue.update_open(t.cfg, it["id"], {"reviewHashes": {"a.py": "h2"}}))
+            self.assertFalse(queue.revise(t.cfg, it["id"], "different now", reviewHashes={"a.py": "h2"}))
             queue._update(t.cfg, it["id"], lambda x: x.update(reviewHashes={"a.py": "h2"}))  # a racing writer
             item = queue.get(t.cfg, it["id"])
             self.assertFalse(review.covers(item, {"common": "/r", "hashes": {"a.py": "h2"}}))

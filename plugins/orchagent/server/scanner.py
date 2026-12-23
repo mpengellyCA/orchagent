@@ -430,6 +430,14 @@ def project_for_cwd(cwd, projects):
     return best
 
 
+def master_record():
+    try:
+        d = json.loads((DATA / "master.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
 def main():
     t0 = time.time()
     if CFG is None:
@@ -464,8 +472,7 @@ def main():
         cands = [pr["lastTouched"], pr["lastSession"], (pr["git"] or {}).get("lastCommit", {}) and pr["git"]["lastCommit"]["date"]]
         pr["lastActivity"] = max((c for c in cands if c), default=None,
                                  key=lambda c: dt.datetime.fromisoformat(c.replace("Z", "+00:00")).timestamp())
-    master_cfg = json.loads((DATA / "master.json").read_text()) if (DATA / "master.json").exists() else {}
-    mid = master_cfg.get("desktopId")
+    mid = master_record().get("desktopId")
     everyone = dev_sessions + other_sessions
     by_id = {s["id"]: s for s in everyone}
     comms = []

@@ -1,5 +1,6 @@
 """`orch`: the command line for managed sessions (child commands) and the master (master commands)."""
 import argparse
+import functools
 import json
 import os
 import shutil
@@ -8,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, mailbox, policy, queue, sessions, store
+from . import config, confirm, mailbox, policy, queue, sessions, store
 
 NOT_SET_UP = "orchAgent isn't set up on this machine: run `orch setup`"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -45,7 +46,7 @@ def queue_relay(cfg, entry, text, kind="notice", title=None):
     """Queue a desktop-relay request: the master delivers it with send_message."""
     with store.locked(_requests_path(cfg), []) as reqs:
         r = {"id": "r" + os.urandom(4).hex(), "kind": kind, "sessionId": entry.get("desktopId") or entry.get("sessionId"),
-             "project": entry.get("project"), "title": title or text[:60], "text": text, "status": "queued",
+             "project": entry.get("project"), "title": title or store.cut(text, 60), "text": text, "status": "queued",
              "createdAt": store.now()}
         reqs.append(r)
         return r
@@ -53,10 +54,13 @@ def queue_relay(cfg, entry, text, kind="notice", title=None):
 
 def notify_child(cfg, session_id, text):
     """Deliver an orchAgent notice to a child: mailbox always; desktop children also get a relay request;
-    an idle background child is woken with it."""
+    an idle background child is woken with it; for a tmux child, launcher.message decides."""
     entry = sessions.managed_entry(cfg, session_id) or {}
     # a queue item keeps the id it was filed under; a resumed session has moved on to a new one
     session_id = entry.get("sessionId") or session_id
+    if entry.get("kind") == "tmux":
+        from . import launcher
+        return launcher.message(cfg, entry["key"], text, kind="notice")
     if entry.get("kind") == "background" and sessions.live_get(cfg, session_id).get("state") in ("idle", "ended", None):
         try:
             from . import launcher
@@ -71,32 +75,37 @@ def notify_child(cfg, session_id, text):
     return {"delivery": "mailbox"}
 
 
-def apply_decision(cfg, item_id, behavior, scope, by, reason):
-    item = queue.decide(cfg, item_id, behavior, scope, by, reason)
-    if behavior == "allow":
-        text = f"[orchAgent] {item_id} approved ({scope}): retry it"
-    else:
-        text = f"[orchAgent] {item_id} denied: {reason}"
+def apply_decision(cfg, item_id, behavior, scope, by, reason, shown=None, rev=None):
+    item = queue.decide(cfg, item_id, behavior, scope, by, reason, shown, rev)
     gate_pid = item.get("gatePid")
     if gate_pid and queue.pid_alive(gate_pid):
-        return item  # the gate holding this request returns the decision itself; no retry notice needed
-    if item.get("sessionId"):
-        notify_child(cfg, item["sessionId"], text)
-    return item
+        return {**item, "delivery": "its call waited for this and goes on"}  # no retry notice needed
+    return {**item, **_told(cfg, item, decision_notice(item))}
+
+
+def _told(cfg, item, text):
+    """How the session was told."""
+    if not item.get("sessionId"):
+        return {"delivery": "no session to tell"}
+    return {"delivery": (notify_child(cfg, item["sessionId"], text) or {}).get("delivery")}
 
 
 def decision_notice(item):
+    from .request_screen import one_line
     d = item["decision"]
     if d["behavior"] == "allow":
-        return f"[orchAgent] {item['id']} approved ({d['scope']}): retry it"
+        text = f"[orchAgent] {item['id']} approved ({d['scope']}): retry the same call"
+        if item.get("cwd"):  # an approval holds only there
+            text += f" from {one_line(item['cwd'])}"
+            if item.get("tool") == "Bash" and item.get("branch"):
+                text += f" on branch {one_line(item['branch'])}"
+        return text
     return f"[orchAgent] {item['id']} denied: {d.get('reason')}"
 
 
-def apply_answer(cfg, item_id, text, by):
-    item = queue.answer(cfg, item_id, text, by)
-    if item.get("sessionId"):
-        notify_child(cfg, item["sessionId"], f"[orchAgent] Answer to {item_id}: {text}")
-    return item
+def apply_answer(cfg, item_id, text, by, shown=None):
+    item = queue.answer(cfg, item_id, text, by, shown)
+    return {**item, **_told(cfg, item, f"[orchAgent] Answer to {item_id}: {text}")}
 
 
 # ---------------------------------------------------------------- child commands
@@ -107,11 +116,11 @@ def cmd_report(cfg, a):
     text = _text(a.text, verb) if verb != "report" else _text(["-"] if not a.text else a.text, verb)
     cwd = os.getcwd()
     with store.locked(cfg.state_dir / "live" / f"{sid}.json", {}) as d:
-        d.setdefault("reports", []).append({"ts": store.now(), "kind": verb, "text": text[:4000 if verb == "report" else 500]})
+        d.setdefault("reports", []).append({"ts": store.now(), "kind": verb, "text": store.cut(text, 4000 if verb == "report" else 500)})
         d["reports"] = d["reports"][-30:]
         if verb in REPORT_STATE:
             d["orchState"] = REPORT_STATE[verb]
-            d["orchStatus"] = text[:500]
+            d["orchStatus"] = store.cut(text, 500)
         d.update({"sessionId": sid, "orchStatusAt": store.now(), "updatedAt": store.now(),
                   "cwd": d.get("cwd") or cwd})
     print(f"orchAgent: {verb} recorded for session {sid[:8]}")
@@ -137,10 +146,12 @@ def cmd_join(cfg, a):
     print(f"orchAgent: session {sid[:8]} is now managed as '{name}'. Messages from {cfg.user_name} and the "
           f"master arrive at turn boundaries.\nTitle hint: rename this session to \"{title}\"")
     mode = sessions.live_get(cfg, sid).get("permissionMode")
-    if mode in ("auto", "bypassPermissions", "dontAsk"):
-        print(f"Permission mode: {mode}. The master can't approve prompts in this mode (auto's classifier "
-              f"ignores relayed approval). Tell {cfg.user_name} in one line; the master will switch it to "
-              f"acceptEdits.")
+    if mode == "auto":
+        print(f"Permission mode: auto. What auto mode blocks goes to {cfg.user_name}, not to the master. When it is "
+              "approved, retry the same call.")
+    elif mode in ("bypassPermissions", "dontAsk"):
+        print(f"Permission mode: {mode}. Claude Code raises no prompts in this mode, so the master can't approve any. "
+              f"Tell {cfg.user_name} in one line.")
 
 
 def cmd_leave(cfg, a):
@@ -157,19 +168,56 @@ def cmd_whoami(cfg, a):
 
 # ---------------------------------------------------------------- master commands
 
+def _by(a):
+    """Whose decision it is. What Claude runs is the master's, unless it uses the verb that Claude Code asks the user
+    to confirm: the master's folder allows `orch decide` and `orch answer` without a prompt."""
+    if a.cmd in confirm.VERBS:
+        return "user"
+    if not sessions.in_claude():
+        return a.by or "user"
+    if a.by == "user":
+        raise ValueError(f"Claude can't record the user's own decision with --by user. When they told you theirs, use "
+                         f"`orch user-{a.cmd}` without --by: Claude Code asks them to confirm it")
+    return "master"
+
+
+def _confirmed(cfg, a):
+    """For the user's verbs under Claude: the version they were asked about, or ValueError. None: nothing to check."""
+    return confirm.use(cfg, a.argv) if a.cmd in confirm.VERBS and sessions.in_claude() else None
+
+
 def cmd_decide(cfg, a):
+    by = _by(a)
+    asked = _confirmed(cfg, a)
+    # not the version they saw: no approval, and queue.decide says which one it takes
+    rev = a.version if asked in (None, a.version or 0) else -1
     reason = " ".join(a.reason).strip()
     if a.action == "escalate":
-        item = queue.escalate(cfg, a.id, reason or "needs the user")
-        print(f"{a.id}: escalated. Push one notification to {cfg.user_name} with the id, project and question.")
+        queue.escalate(cfg, a.id, reason or "needs the user", by="master")
+        print(f"{a.id}: escalated. " + (
+            f"Push one notification to {cfg.user_name} with the id, project and question." if cfg.push else
+            _cannot_notify(cfg) or f"orchAgent is notifying {cfg.user_name}: don't send a notification yourself."))
         return
-    item = apply_decision(cfg, a.id, a.action, a.scope, a.by, reason)
-    print(f"{a.id}: {a.action} ({a.scope}, by {a.by}); {item.get('project') or ''} child notified")
+    item = apply_decision(cfg, a.id, a.action, a.scope, by, reason, rev=rev)
+    print(f"{a.id}: {a.action} ({a.scope}, by {by}); {item.get('project') or ''} session: {item['delivery']}")
+
+
+def _cannot_notify(cfg):
+    """Why the user won't hear of an escalation, or None."""
+    from . import events, kitty
+    if not events.held(cfg, ".producer.lock"):
+        why = "the watcher isn't running (`orch service install`)"
+    elif not shutil.which(os.environ.get("ORCH_NOTIFY_SEND") or "notify-send") and not kitty.available(cfg):
+        why = "there is neither notify-send nor a Kitty it can open tabs in"
+    else:
+        return None
+    return f"orchAgent can't notify {cfg.user_name}: {why}. It is on the dashboard and in `orchagent pending`: tell them here."
 
 
 def cmd_answer(cfg, a):
-    apply_answer(cfg, a.id, " ".join(a.text).strip(), a.by)
-    print(f"{a.id}: answered")
+    _confirmed(cfg, a)
+    item = apply_answer(cfg, a.id, " ".join(a.text).strip(), _by(a))
+    print(f"{a.id}: answered; session: {item['delivery']}")
 
 
 def cmd_delegate(cfg, a):
@@ -207,10 +255,12 @@ def _age(ts):
 
 
 def _what(it):
+    """What the item is about, and the rest of the tool's input."""
     if it.get("type") == "question":
-        return it.get("question", "")
+        return it.get("question", ""), {}
     inp = it.get("input") or {}
-    return f"{it.get('tool')}: {inp.get('command') or inp.get('file_path') or json.dumps(inp)[:100]}"
+    main = next((k for k in ("command", "file_path") if inp.get(k)), None)
+    return f"{it.get('tool')}: {inp[main] if main else json.dumps(inp)}", {k: v for k, v in inp.items() if main and k != main}
 
 
 def cmd_pending(cfg, a):
@@ -218,13 +268,35 @@ def cmd_pending(cfg, a):
     if not items:
         print("nothing pending")
         return
+    from .request_screen import one_line, shortened
     for it in items:
-        what = " ".join(_what(it).split())[:100]
-        print(f"{it['id']:<6} {it['status']:<9} {_age(it.get('createdAt')):>4}  {it.get('project') or '-'}  "
-              f"[{it.get('rule') or it.get('type')}]  {what}")
+        def said(text, prose=False):
+            line = shortened(text, 4000, prose)
+            whole = line == shortened(text, 10 ** 9, prose)
+            return line if whole else f"{line} (cut; full text: {cfg.state_dir / 'queue' / it['id']}.json)"
+
+        what, rest = _what(it)
+        what = said(what, it.get("type") == "question")
+        print(f"{it['id']:<6} {it['status']:<9} {_age(it.get('createdAt')):>4}  {one_line(it.get('project') or '-')}  "
+              f"[{one_line(it.get('rule') or it.get('type'))}]  {what}")
+        for k, v in rest.items():
+            print(f"         - {one_line(k)}: {said(v if isinstance(v, str) else json.dumps(v))}")
+        for name in ("cwd", "branch") if it.get("type") == "permission" else ():
+            if it.get(name):
+                print(f"         {'Folder' if name == 'cwd' else 'Branch'}: {one_line(it[name])}")
+        if it.get("category") == "auto" or it.get("rev"):
+            print(f"         {'version %s: ' % it['rev'] if it.get('rev') else ''}{shortened((it.get('escalation') or {}).get('why') or '', 400, prose=True)}")
+        if it.get("recommend"):
+            print(f"         recommended: {shortened(it['recommend'], 4000, prose=True)}")
         for r in it.get("review") or []:  # what the changed-code scan flagged, for the master to read
             where = f"{r.get('file')}:{r['line']}" if r.get("line") else r.get("file")
-            print(f"         {where}  {r.get('why')}  | {' '.join(str(r.get('text') or '').split())[:90]}")
+            text = (r.get("text") or "") + ("…" if r.get("length") else "")  # `length`: only its beginning was kept
+            print(f"         {one_line(where)}  {one_line(r.get('why'))}  | {shortened(text, 90)}")
+        left_out = it.get("reviewLeftOut") or {}
+        if left_out:
+            named = ", ".join(f"{one_line(file)} {count}" for file, count in list(left_out.items())[:3])
+            print(f"         {sum(left_out.values())} more flagged line(s) not listed: {named}"
+                  + (f" and {len(left_out) - 3} more file(s)" if len(left_out) > 3 else ""))
 
 
 def _git(cwd, *args):
@@ -240,6 +312,7 @@ def current_branch(cwd):
 
 
 def snapshot(cfg):
+    from . import tmuxctl
     open_items = queue.list(cfg, "open")
     out = []
     for e in sessions.active_entries(cfg):
@@ -259,6 +332,9 @@ def snapshot(cfg):
             "ahead": int(ahead) if ahead and ahead.isdigit() else None,
             "dirty": None if status is None else bool(status),
             "permissionMode": live.get("permissionMode"),
+            # (a session closed after its work is done isn't running either: a message reopens it)
+            "running": tmuxctl.exists(e["tmux"]) if e.get("kind") == "tmux" else None,
+            "ended": (e.get("ended") or {}).get("how"), "remoteControl": bool(e.get("rc")),
             "desktopId": e.get("desktopId") or sessions.desktop_id_for(sid),
             "idleFor": int(time.time() - last) if last else None,
         })
@@ -310,11 +386,17 @@ def _managed(cfg, key):
     if not key:
         raise ValueError("no session given")
     sessions.resolve_desktop(cfg)  # a desktop session launched from the dashboard: record its id first
-    e = launcher.find(cfg, key) or next((x for x in sessions.active_entries(cfg)
-                                         if key in (x.get("project"), x.get("name"), x.get("sessionId"))), None)
-    if not e:
-        raise ValueError(f"no managed session {key}")
-    return e
+    e = launcher.find(cfg, key)
+    if e:
+        return e
+    for field in ("sessionId", "name", "project"):
+        found = [x for x in sessions.active_entries(cfg) if x.get(field) == key]
+        if len(found) > 1:
+            raise ValueError(f"{key} is the {field} of {len(found)} sessions. Say which, by key:\n" + "\n".join(
+                f"  {x.get('key')}  {x.get('name')} ({x.get('project')})" for x in found))
+        if found:
+            return found[0]
+    raise ValueError(f"no managed session {key}")
 
 
 def _started(e):
@@ -340,8 +422,8 @@ def cmd_expect(cfg, a):
 
 
 def cmd_retire(cfg, a):
-    """Master: stop overseeing a session whose work is finished or was taken over by another session. It only
-    updates the registry; the session itself is never stopped, and it can join again."""
+    """Master: stop overseeing a session whose work is finished or was taken over by another session. One in orchAgent's
+    tmux is ended, once it is idle and nobody is attached; others go on, and can join again."""
     e = _managed(cfg, a.key)
     reason = " ".join(a.reason).strip()
     if not reason:
@@ -351,15 +433,19 @@ def cmd_retire(cfg, a):
             # by key: entries with no session id yet all have sessionId None
             if x.get("key") == e.get("key") if e.get("key") else x.get("sessionId") == e["sessionId"]:
                 x["status"] = "retired"
+                x["closing"] = x.get("kind") == "tmux"
+                sessions.release(cfg, x)
                 x.setdefault("history", []).append({"ts": store.now(), "event": "retired", "reason": reason})
-    if e.get("sessionId"):
-        sessions.live_update(cfg, e["sessionId"], managed=False)
     print(f"{e.get('name')}: retired ({reason}); no more oversight lines for it")
+    if e.get("kind") == "tmux":
+        from . import tmux_sessions
+        print("its session has ended" if tmux_sessions.close_released(cfg, e["key"]) else
+              "it is busy, or somebody is attached: it ends as soon as it is idle and nobody is")
 
 
 def cmd_send(cfg, a):
-    """Master: message a managed session. Background sessions are woken (or, with --interrupt, stopped
-    mid-turn and resumed with the message). Desktop sessions get it in their mailbox; to interrupt one, the
+    """Master: message a managed session. tmux sessions are told to read it once idle (with --interrupt, at
+    once). Background sessions are woken (or, with --interrupt, stopped mid-turn and resumed with it). Desktop sessions get it in their mailbox; to interrupt one, the
     master uses the app's stop_session, then send_message."""
     from . import launcher
     text = sys.stdin.read() if a.text == ["-"] or not a.text else " ".join(a.text)
@@ -367,7 +453,7 @@ def cmd_send(cfg, a):
     if not text:
         raise ValueError("empty message")
     e = _started(_managed(cfg, a.key))
-    if e.get("kind") == "background":
+    if sessions.unattended(e):
         out = launcher.message(cfg, e["key"], text, kind="message", sender="master", interrupt=a.interrupt)
     else:
         mailbox.post(cfg, e["sessionId"], text, sender="master")
@@ -378,13 +464,81 @@ def cmd_send(cfg, a):
 
 def cmd_launch(cfg, a):
     from . import launcher
+    if a.permission in ("bypassPermissions", "dontAsk") and sessions.in_claude():
+        raise ValueError(f"Claude can't launch a session in {a.permission}: its requests would reach nobody. Leave "
+                         "--permission out, or ask the user to run it with `orchagent launch` in their own terminal")
     try:
-        e = launcher.launch_bg(cfg, a.project, " ".join(a.task), name=a.name,
-                               permission=a.permission or launcher.DEFAULT_PERMISSION, model=a.model)
+        e = launcher.launch(cfg, a.project, " ".join(a.task), name=a.name,
+                            permission=a.permission, model=a.model, rc=a.rc)
     except launcher.NotTrusted as ex:
         print(str(ex), file=sys.stderr)
         return 3
-    print(json.dumps({k: e.get(k) for k in ("key", "id", "sessionId", "name", "project", "cwd")}, indent=1))
+    print(json.dumps({k: e.get(k) for k in ("key", "id", "tmux", "sessionId", "name", "project", "cwd")}, indent=1))
+
+
+def cmd_attach(cfg, a):
+    """The user: open a session in this terminal, with --request showing what it needs on top."""
+    from . import launcher, tmux_sessions, tmuxctl
+    e = _managed(cfg, a.key)
+    if e.get("kind") == "background":
+        if not e.get("id"):
+            raise ValueError(f"{e.get('name') or a.key} hasn't started yet")
+        argv = [launcher._claude(cfg), "attach", e["id"]]
+    elif e.get("kind") == "tmux":
+        if not tmux_sessions.reopen(cfg, e["key"], with_line=False):
+            raise ValueError(f"couldn't reopen {e.get('name')}: its conversation can't be found, or is open in "
+                             "another terminal")
+        popup = None
+        if a.request:
+            from . import request_screen
+            if request_screen.items_for(cfg, e):
+                popup = [str(PLUGIN_ROOT / "bin" / "orch"), "request"]
+        argv = tmuxctl.attach_command(e["tmux"], popup)
+    else:
+        raise ValueError(f"{e.get('name') or a.key} is a {e.get('kind')} session: orchAgent can't open it here, only "
+                         "where it was started")
+    env = {k: v for k, v in launcher.env().items() if k not in ("TMUX", "TMUX_PANE")}
+    try:
+        os.execvpe(argv[0], argv, env)
+    except OSError as ex:
+        raise ValueError(f"could not run {argv[0]}: {ex}") from None
+
+
+def cmd_request(cfg, a):
+    """The user, with F8 in a session: what it needs from them."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise CliError("orch request: it is answered with keys, so it needs a terminal")
+    from . import request_screen, tmuxctl
+    name = tmuxctl.current_session()
+    e = next((x for x in sessions.active_entries(cfg) if name and x.get("tmux") == name), None)
+    try:
+        with request_screen.terminal() as term, request_screen.over(name, a.client, term):
+            if e:
+                return request_screen.run(cfg, e, term)
+            request_screen.notice(term, "This isn't a session that orchAgent manages: press F8 inside one.")
+    except EOFError:  # the terminal was closed
+        pass
+    return 1
+
+
+def _exec(cfg, a):
+    """Become the Claude process of a tmux session: run the command line tmux_sessions._start left for it. The
+    tmux server's environment may come from a Claude session or terminal that this one has nothing to do with."""
+    try:
+        spec = cfg.state_dir / "launch" / f"{sessions.safe_id(a.key)}.json"
+        argv = json.loads(spec.read_text())
+        spec.unlink()
+        sessions.record_process(cfg, a.key)
+        # its hooks tell by this that it is managed when neither the config nor the registry can say so
+        os.environ["ORCH_PROCESS"] = f"{os.getpid()} {sessions.process_started(os.getpid())}"
+        env = {k: v for k, v in sessions.without_claude(os.environ).items()
+               if k not in ("TMUX", "TMUX_PANE", "KITTY_LISTEN_ON")}
+        os.execvpe(argv[0], argv, env)
+    except (OSError, ValueError) as e:
+        print(f"orch: could not start Claude: {e}", file=sys.stderr)
+        if sys.stdin.isatty():
+            input("Press Enter to close.")  # the pane closes with this process
+        return 1
 
 
 def cmd_service(cfg, a):
@@ -421,8 +575,13 @@ def cmd_setup(a):
             vals.update({k: raw[k] for k in config.TOP if k in raw})
             vals.update({k: v for k, v in (raw.get("gate") or {}).items() if k in config.GATE})
             vals.update({k: v for k, v in (raw.get("notify") or {}).items() if k in config.NOTIFY})
+            vals.update({k: v for k, v in (raw.get("terminal") or {}).items() if k in config.TERMINAL})
+            vals["permission"], warning = config.session_permission(raw)
+            if warning:
+                print(f"orch: {warning}", file=sys.stderr)
         except Exception:
             pass
+    old_state = config._p(vals["state_dir"]) if vals.get("state_dir") else None
     if a.user_name:
         vals["user_name"] = a.user_name
     if a.workspace:
@@ -453,17 +612,33 @@ def cmd_setup(a):
     if cfg.trust_roots:
         print(f"  trust roots: {', '.join(map(str, cfg.trust_roots))} (background sessions launched in a folder "
               "under these are marked trusted in Claude Code)")
+    if not a.no_command:
+        from . import master_cli
+        print(master_cli.install_command(cfg, old_state))
+    from . import kitty
+    for missing, what in (
+            (not shutil.which("tmux"), "tmux: sessions run in it, where you can open and answer them; without it they run in the "
+                                       "background"),
+            (not shutil.which(os.environ.get("ORCH_NOTIFY_SEND") or "notify-send"), "notify-send: desktop notifications when you are needed"),
+            (not shutil.which(os.environ.get("ORCH_SYSTEMCTL") or "systemctl"), "systemctl: keeps the dashboard and the watcher running "
+                                                                                "(`orch service install`)"),
+            (cfg.open_tabs != "off" and not shutil.which("kitty") and not kitty.available(cfg), "Kitty: tabs that open by themselves with a session that needs you")):
+        if missing:
+            print(f"  not found: {what}")
+    if policy.kept(cfg):
+        print(f"  note: {policy.kept_text(cfg)}")
     if policy.is_legacy_copy(pol):
-        print(f"  note: {pol} is an edited copy of an older template, so it is still the whole policy and new\n"
-              f"  shipped rules don't apply. To get them, keep only your changes in it (see\n"
+        print(f"  note: {pol} is an edited copy of an older template, so it is still the whole policy and other\n"
+              f"  new shipped rules don't apply. To get them, keep only your changes in it (see\n"
               f"  {PLUGIN_ROOT / 'templates' / 'policy.local.toml'}); the shipped rules then layer underneath.")
 
 
 # ---------------------------------------------------------------- parser
 
-def parser():
-    p = argparse.ArgumentParser(prog="orch", description="orchAgent: Mission Control for Claude Code sessions.")
-    sub = p.add_subparsers(dest="cmd")
+def parser(prog="orch"):
+    exact = functools.partial(argparse.ArgumentParser, allow_abbrev=False)
+    p = exact(prog=prog, description="orchAgent: Mission Control for Claude Code sessions.")
+    sub = p.add_subparsers(dest="cmd", parser_class=exact)
     for verb, help in (("status", "what you're doing now"), ("waiting", "something is pending, work continues"),
                        ("blocked", "fully stopped"), ("done", "a milestone is finished, with numbers"),
                        ("report", "a long report; `orch report -` reads stdin")):
@@ -480,16 +655,24 @@ def parser():
     sub.add_parser("leave", help="stop being managed")
     sub.add_parser("whoami", help="this session's id and managed state")
 
-    s = sub.add_parser("decide", help="master: decide or escalate a queued item")
-    s.add_argument("id")
-    s.add_argument("action", choices=("allow", "deny", "escalate"))
-    s.add_argument("--scope", choices=("once", "session"), default="once")
-    s.add_argument("--by", choices=("master", "user"), default="master")
-    s.add_argument("reason", nargs="*")
-    s = sub.add_parser("answer", help="master: answer a queued question")
-    s.add_argument("id")
-    s.add_argument("text", nargs="+")
-    s.add_argument("--by", choices=("master", "user"), default="master")
+    by = "whose it is: the master's when Claude runs this, else yours"
+    for verb, help in (("decide", "decide or escalate a queued item"),
+                       ("user-decide", "master: record what the user decided; Claude Code asks them to confirm")):
+        s = sub.add_parser(verb, help=help)
+        s.add_argument("id")
+        s.add_argument("action", choices=("allow", "deny", "escalate"))
+        s.add_argument("--scope", choices=("once", "session"), default="once")
+        if verb == "decide":
+            s.add_argument("--by", choices=("master", "user"), help=by)
+        s.add_argument("--version", type=int, help="which version of a request that changed (see orch pending) is approved")
+        s.add_argument("reason", nargs="*")
+    for verb, help in (("answer", "answer a queued question"),
+                       ("user-answer", "master: record the user's answer; Claude Code asks them to confirm")):
+        s = sub.add_parser(verb, help=help)
+        s.add_argument("id")
+        s.add_argument("text", nargs="+")
+        if verb == "answer":
+            s.add_argument("--by", choices=("master", "user"), help=by)
     s = sub.add_parser("delegate", help="master: record, list or revoke a per-project delegation")
     s.add_argument("project", nargs="?")
     s.add_argument("rule", nargs="*")
@@ -511,19 +694,27 @@ def parser():
     s.add_argument("minutes", type=int, nargs="?")
     s.add_argument("what", nargs="*")
     s.add_argument("--clear", action="store_true")
-    s = sub.add_parser("retire", help="master: stop overseeing a finished or superseded session (never stops it)")
+    s = sub.add_parser("retire", help="master: stop overseeing a finished or superseded session; one in tmux ends once idle")
     s.add_argument("key")
     s.add_argument("reason", nargs="*")
     s = sub.add_parser("send", help="master: message a managed session (briefed text; '-' reads stdin)")
     s.add_argument("key", help="registry key, project or session name")
     s.add_argument("text", nargs="*")
     s.add_argument("--interrupt", action="store_true", help="stop its current step first (redirecting work)")
-    s = sub.add_parser("launch", help="master: launch a managed background session")
+    s = sub.add_parser("launch", help="master: launch a managed session (in tmux if installed)")
     s.add_argument("project")
     s.add_argument("task", nargs="+")
     s.add_argument("--name")
-    s.add_argument("--permission", default=None, help="permission mode (default: acceptEdits)")
+    s.add_argument("--permission", default=None,
+                   help="permission mode (default: the config's [sessions] permission, auto)")
     s.add_argument("--model")
+    s.add_argument("--rc", action="store_true", default=None, help="turn on Remote Control (default: the "
+                   "config's remote_control)")
+    s = sub.add_parser("attach", help="you: open a managed session in this terminal")
+    s.add_argument("key", help="registry key, project or session name")
+    s.add_argument("--request", action="store_true", help="with what it needs from you on top")
+    s = sub.add_parser("request", help="you: answer what this session needs (F8 inside it)")
+    s.add_argument("--client", help="the tmux client it opens in")
     sub.add_parser("snapshot", help="master: compact JSON state of every managed session")
     s = sub.add_parser("service", help="install, remove or check the dashboard's systemd user units")
     s.add_argument("action", choices=("install", "uninstall", "status"))
@@ -536,19 +727,26 @@ def parser():
     s.add_argument("--state-dir")
     s.add_argument("--policy-dir")
     s.add_argument("--port", type=int)
+    s.add_argument("--no-command", action="store_true", help="don't install the `orchagent` command in ~/.local/bin")
     return p
 
 
 COMMANDS = {"status": cmd_report, "waiting": cmd_report, "blocked": cmd_report, "done": cmd_report,
             "report": cmd_report, "ask": cmd_ask, "join": cmd_join, "leave": cmd_leave, "whoami": cmd_whoami,
-            "decide": cmd_decide, "answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending, "watch": cmd_watch, "watchd": cmd_watchd,
+            "decide": cmd_decide, "answer": cmd_answer, "user-decide": cmd_decide, "user-answer": cmd_answer, "delegate": cmd_delegate, "pending": cmd_pending, "watch": cmd_watch, "watchd": cmd_watchd,
             "relay": cmd_relay, "launch": cmd_launch, "send": cmd_send, "expect": cmd_expect, "retire": cmd_retire, "service": cmd_service,
-            "snapshot": cmd_snapshot}
+            "attach": cmd_attach, "request": cmd_request, "snapshot": cmd_snapshot, "_exec": _exec}
 
 
-def main(argv=None):
-    p = parser()
-    a = p.parse_args(sys.argv[1:] if argv is None else argv)
+def main(argv=None, prog="orch"):
+    """`prog`: how it was called, by a session as `orch` or by the user as `orchagent`."""
+    p = parser(prog)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["_exec"] and len(argv) == 2:  # internal, so not in the parser's help
+        a = argparse.Namespace(cmd="_exec", key=argv[1])
+    else:
+        a = p.parse_args(argv)
+        a.argv = list(argv)
     if not a.cmd:
         p.print_help()
         return 0
@@ -561,10 +759,13 @@ def main(argv=None):
         except config.NotConfigured:
             print(NOT_SET_UP, file=sys.stderr)
             return 2
+        if a.cmd not in ("_exec", "attach", "request"):  # those have a screen of their own
+            for warning in cfg.warnings:
+                print(f"{prog}: {warning}", file=sys.stderr)
         return COMMANDS[a.cmd](cfg, a) or 0
     except CliError as e:
         print(str(e), file=sys.stderr)
         return 2
     except (ValueError, KeyError) as e:
-        print(f"orch {a.cmd}: {e.args[0] if e.args else e}", file=sys.stderr)
+        print(f"{prog} {a.cmd}: {e.args[0] if e.args else e}", file=sys.stderr)
         return 1

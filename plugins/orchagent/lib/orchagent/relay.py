@@ -27,7 +27,8 @@ LAUNCH_NOTE = """Launch a desktop session for this request ({user} asked for it 
   1. start_session: initiation "user_asked", context "fresh", cwd = the cwd below, title = name (or a short title from the task),
      prompt = the message below exactly, background = one line saying {user} launched it from orchAgent Mission Control for that project,
      permission_mode = the permission below (if it is at or below yours), model only if one is given.
-  2. Run: orch relay mark <id> launched <the new local_ session id>
+  2. Run: orch relay mark <id> launched <the new local_ session id>"""
+LAUNCH_RC_STEP = """
   3. When that session has finished its first turn, call set_remote_control(session_id, true) for it."""
 
 
@@ -74,7 +75,7 @@ def show(cfg, rid) -> dict:
         from . import launcher
         out.update({"cwd": str(launcher.project_dir(cfg, r["project"])), "name": r.get("name"),
                     "permission": r.get("permission"), "model": r.get("model"),
-                    "how": LAUNCH_NOTE.format(user=cfg.user_name)})
+                    "how": LAUNCH_NOTE.format(user=cfg.user_name) + (LAUNCH_RC_STEP if cfg.remote_control else "")})
     return out
 
 
@@ -89,7 +90,8 @@ def mark(cfg, rid, outcome, detail, sent=None) -> str:
             r.update({"status": "delivered", "delivery": "launched", "desktopId": detail, "deliveredAt": store.now()})
             entry = {"key": detail.replace("local_", "")[:10], "id": detail, "desktopId": detail, "sessionId": None,
                      "name": r.get("name") or r.get("title"), "project": r["project"], "cwd": cwd,
-                     "kind": "desktop", "permission": r.get("permission"), "model": r.get("model"), "rc": True,
+                     "kind": "desktop", "permission": r.get("permission"), "model": r.get("model"),
+                     "rc": cfg.remote_control,
                      "prompt": (r.get("text") or "")[:4000], "createdAt": store.now(), "status": "active",
                      "link": f"claude://claude.ai/epitaxy/{detail}"}
         else:

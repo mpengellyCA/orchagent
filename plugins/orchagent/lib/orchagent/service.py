@@ -4,6 +4,7 @@ The units point at <state_dir>/current, a symlink to the running plugin root: ${
 on every plugin update. `orch service install` sets the link; the SessionStart hook only repairs it when it dangles.
 """
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -18,7 +19,11 @@ def unit_dir() -> Path:
 
 def systemctl(*args):
     exe = os.environ.get("ORCH_SYSTEMCTL") or "systemctl"
-    r = subprocess.run([exe, "--user", *args], capture_output=True, text=True)
+    try:
+        r = subprocess.run([exe, "--user", *args], capture_output=True, text=True)
+    except OSError as e:
+        return 127, (f"can't run {exe} ({e.strerror}). Without systemd, keep `orch watchd` and the dashboard "
+                     "(server/server.py) running yourself.")
     return r.returncode, (r.stdout + r.stderr).strip()
 
 
@@ -60,14 +65,25 @@ def heal_current(cfg, root=PLUGIN_ROOT, cache_root=CACHE_ROOT) -> bool:
     return True
 
 
+def _unit_path(cfg) -> str:
+    """PATH for the units: Claude's folder and the system's first, then the installing user's own, for the tools
+    that sessions started from the dashboard need."""
+    dirs = [str(Path(shutil.which(cfg.claude_bin) or cfg.claude_bin).parent), "/usr/local/bin", "/usr/bin", "/bin"]
+    # what Claude Code adds to PATH belongs to one session or plugin version
+    temporary = str(Path.home() / ".claude") + "/"
+    dirs += [d for d in os.environ.get("PATH", "").split(os.pathsep)
+             if os.path.isdir(d) and not d.startswith(temporary)]
+    # in Environment=, systemd splits at spaces and reads %, quotes and backslashes
+    return os.pathsep.join(d for d in dict.fromkeys(dirs)
+                           if os.path.isabs(d) and d.isprintable() and not re.search(r"""[\s%"'\\]""", d))
+
+
 def render(cfg, name) -> str:
     text = (PLUGIN_ROOT / "templates" / "systemd" / name).read_text()
     python = shutil.which("python3") or "/usr/bin/python3"
     config_path = cfg.path or Path.home() / ".config" / "orchagent" / "config.toml"
-    path = os.pathsep.join(dict.fromkeys([str(Path(shutil.which(cfg.claude_bin) or cfg.claude_bin).parent),
-                                          "/usr/local/bin", "/usr/bin", "/bin"]))
     return (text.replace("{python}", python).replace("{current}", str(Path(cfg.state_dir) / "current"))
-            .replace("{config}", str(Path(config_path).resolve())).replace("{path}", path))
+            .replace("{config}", str(Path(config_path).resolve())).replace("{path}", _unit_path(cfg)))
 
 
 def install(cfg):

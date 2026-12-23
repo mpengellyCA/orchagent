@@ -20,6 +20,18 @@ from orchagent import relay as orch_relay  # noqa: E402
 WEB = HERE / "web"
 CFG = DATA = INBOX = INSIGHTS = OVERRIDES = None
 PORT = 7420
+def with_view(item):
+    """An open item with all of it as text (request_screen.plain). Without it the dashboard doesn't let it be approved."""
+    from orchagent import request_screen
+    if item.get("status") not in queue.OPEN:
+        return item
+    try:
+        return {**item, "view": request_screen.plain(item)}
+    except Exception as e:
+        print(f"{item.get('id')}: can't be shown: {e!r}", flush=True)
+        return item
+
+
 class BadRequest(Exception):
     pass
 
@@ -139,7 +151,7 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/managed":
             return self.send(200, launcher.overview(CFG))
         if u.path == "/api/queue":
-            return self.send(200, queue.list(CFG, (q.get("status") or [None])[0] or None))
+            return self.send(200, [with_view(i) for i in queue.list(CFG, (q.get("status") or [None])[0] or None)])
         if u.path == "/api/delegations":
             return self.send(200, policy.list_delegations(CFG))
         if u.path == "/api/config":
@@ -187,7 +199,8 @@ class H(BaseHTTPRequestHandler):
                     return self.send(400, {"error": "the dashboard decides; escalation is the master's"})
                 item = cli.apply_decision(CFG, item_id, behavior, b.get("scope") or "once", "user",
                                           (b.get("reason") or "").strip() or ("approved on the dashboard"
-                                                                              if behavior == "allow" else "denied on the dashboard"))
+                                                                              if behavior == "allow" else "denied on the dashboard"),
+                                          rev=b.get("rev"))
             elif action == "answer":
                 text = (b.get("text") or "").strip()
                 if not text:
@@ -195,6 +208,8 @@ class H(BaseHTTPRequestHandler):
                 item = cli.apply_answer(CFG, item_id, text, "user")
             else:
                 return self.send(400, {"error": "bad action"})
+        except queue.Changed:  # its own text is for the master
+            return self.send(400, {"error": f"{item_id} changed since this page showed it: read it again"})
         except (ValueError, KeyError) as ex:
             return self.send(400, {"error": str(ex.args[0] if ex.args else ex)})
         return self.send(200, item)
@@ -231,13 +246,13 @@ class H(BaseHTTPRequestHandler):
                 with store.requests() as reqs:
                     r = {"id": uuid.uuid4().hex[:10], "ts": now(), "kind": "launch_desktop", "sessionId": None,
                          "title": (b.get("name") or project)[:60], "project": project, "text": prompt[:8000],
-                         "name": (b.get("name") or "")[:60], "permission": b.get("permission") or launcher.DEFAULT_PERMISSION,
+                         "name": (b.get("name") or "")[:60], "permission": b.get("permission") or "acceptEdits",
                          "model": b.get("model") or None, "status": "queued"}
                     reqs.append(r)
                 return self.send(200, {"queued": r})
             try:
-                e = launcher.launch_bg(CFG, project, prompt, b.get("name"), b.get("permission") or launcher.DEFAULT_PERMISSION,
-                                       b.get("model") or None, b.get("rc", True) is not False)
+                e = launcher.launch(CFG, project, prompt, b.get("name"), b.get("permission"),
+                                    b.get("model") or None, b.get("rc"))
             except Exception as ex:
                 return self.send(400, {"error": str(ex)})
             return self.send(200, e)
@@ -365,7 +380,7 @@ if __name__ == "__main__":
     try:
         cfg = config.load()
     except config.NotConfigured as e:
-        sys.exit(f"orchAgent isn't set up on this machine: run `orch setup` ({e})")
+        sys.exit(f"orchAgent isn't set up on this machine: run `orchagent setup` ({e})")
     httpd = make_server(cfg)
     print(f"orchAgent Mission Control on http://127.0.0.1:{PORT}", flush=True)
     httpd.serve_forever()

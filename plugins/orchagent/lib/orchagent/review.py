@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 import time
+from collections import Counter
 
 from . import policy, sessions, store
 
@@ -30,9 +31,9 @@ RUNNER_RULES = {"allow:tests", "allow:build", "allow:dev-deps"}
 
 
 def runs_code(v):
-    """Does a command the gate may let through (allowed, or for the master/judge) run a test or build? Any of
-    its segments may (`cd x && pytest`, `pytest | tee log`)."""
-    return v.category in ("allow", "judge") and bool(RUNNER_RULES & ({v.rule} | set(v.allows)))
+    """Does a command that may run, at once or when it is approved, run a test or build? Any of its segments may
+    (`cd x && pytest`, `pytest && git push`)."""
+    return v.category in ("allow", "judge", "floor") and bool(RUNNER_RULES & ({v.rule} | set(v.allows)))
 
 
 def runner_only(v):
@@ -42,6 +43,10 @@ def runner_only(v):
     return v.category == "allow" and rules <= RUNNER_RULES | {"allow:nav", "allow:shell-syntax"}
 RULE = "judge:unreviewed-code"
 BUDGET = 3.0            # seconds for one check; past it the run goes to the master
+MAX_LINE = 2000         # characters kept of a flagged line
+MAX_REPORT = 64 * 1024  # bytes of flagged lines kept for one run
+MAX_NAME = 200          # characters of a script or file name in a reason
+MAX_ENTRIES, FILE_ENTRIES = 200, 5  # flagged lines listed for one repo, and for one file in it
 MAX_TEXT = 2_000_000    # bytes of added code to scan
 MAX_COMMANDS = 40       # changed command lines to evaluate
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -163,10 +168,15 @@ def _repo(path):
 def _entry_review(cfg, entry):
     """The entry's review state, read fresh from the registry (another hook may have updated it)."""
     key = (entry or {}).get("key")
-    for e in store.read(sessions._registry_path(cfg), []):
+    for e in sessions.entries(cfg):
         if e.get("key") == key:
             return e.get("review") or {}
     return {}
+
+
+def _lost(cfg, entry):
+    """Was this session's entry rebuilt without what it had reviewed? Then its first look at a repo is no baseline."""
+    return any(e.get("reviewLost") for e in sessions.entries(cfg) if e.get("key") == (entry or {}).get("key"))
 
 
 def _save(cfg, entry, common, base=None, ok=None, seen=None):
@@ -177,6 +187,7 @@ def _save(cfg, entry, common, base=None, ok=None, seen=None):
         for x in reg:
             if x.get("key") == key:
                 r = x.setdefault("review", {}).setdefault(common, {})
+                new = base and not r.get("base")
                 if base and not r.get("base"):
                     r["base"] = base
                     r.setdefault("since", time.time())
@@ -186,6 +197,8 @@ def _save(cfg, entry, common, base=None, ok=None, seen=None):
                     r.setdefault("ok", {}).update(ok)
                     if len(r["ok"]) > 2000:  # keep the newest
                         r["ok"] = dict(list(r["ok"].items())[-2000:])
+                if new:  # for a registry that is lost (sessions._from_live)
+                    sessions.live_update(cfg, x.get("sessionId"), reviewBases=sessions.for_live(x)["review"])
 
 
 def note(cfg, sid, entry, cwd, tool, inp):
@@ -208,7 +221,7 @@ def note(cfg, sid, entry, cwd, tool, inp):
         if not r:
             continue
         common, top, head = r
-        if common not in _entry_review(cfg, entry):
+        if common not in _entry_review(cfg, entry) and not _lost(cfg, entry):
             _save(cfg, entry, common, base=head)
         tops.append(top)
         changed["reviewTops"] = tops[-50:]
@@ -297,9 +310,51 @@ def _scripts(text):
         return None
 
 
+def _name(name):
+    """A name for a reason: the session chose it, so its length too."""
+    return name if len(name) <= MAX_NAME else f"{name[:MAX_NAME]}[{len(name) - MAX_NAME} more characters cut]"
+
+
+def _tail(name, size=60):
+    """A path for the summary; its end says the most."""
+    return name if len(name) <= size else "..." + name[3 - size:]
+
+
+def _flagged(path, line, why, text):
+    """A line of the report; `length` is there when its text was cut."""
+    text = text.strip()
+    return {"file": path, "line": line, "why": why, "text": text[:MAX_LINE],
+            **({"length": len(text)} if len(text) > MAX_LINE else {})}
+
+
+def _listed(report):
+    """The flagged lines to list, in their order. Harmless ones must not push others out, so first comes a line for
+    each reason, then for each file, then for each reason in each file; then up to FILE_ENTRIES a file."""
+    chosen = set()
+    for key in (lambda r: r["why"], lambda r: r["file"], lambda r: (r["file"], r["why"])):
+        have = {key(report[i]) for i in chosen}
+        for i, r in enumerate(report):
+            if key(r) not in have and len(chosen) < MAX_ENTRIES:
+                have.add(key(r))
+                chosen.add(i)
+    per = Counter(report[i]["file"] for i in chosen)
+    for i, r in enumerate(report):
+        if i not in chosen and per[r["file"]] < FILE_ENTRIES and len(chosen) < MAX_ENTRIES:
+            per[r["file"]] += 1
+            chosen.add(i)
+    return [report[i] for i in sorted(chosen)]
+
+
+def _reasons(report):
+    """The different reasons in a report, shortened for the summary."""
+    whys = {r["why"].split(" (")[0] for r in report}
+    return sorted({w if w.startswith(("floor:", "deny:")) else w.split(":")[0] for w in whys})
+
+
 def check(cfg, entry, cwd, project=None, branch=None):
     """None when the code this run would execute passes the guards; else a dict with what was flagged
-    (report), the content hashes an approval would cover (hashes) and the repo (common)."""
+    (report), the content hashes an approval would cover (hashes), the repo (common), and the commit that an approval
+    makes the starting point there, if that was lost (baselines). Only "incomplete", why, if the check didn't finish."""
     deadline = time.monotonic() + BUDGET
     left = lambda: deadline - time.monotonic()  # noqa: E731
     r = _repo(cwd) if cwd and os.path.isdir(cwd) else None
@@ -309,7 +364,10 @@ def check(cfg, entry, cwd, project=None, branch=None):
     state = _entry_review(cfg, entry).get(common) or {}
     base = state.get("base")
     started = time.time()
-    if not base:
+    lost = not base and _lost(cfg, entry)
+    if lost:
+        base = head
+    elif not base:
         _save(cfg, entry, common, base=head)  # first sight: what's committed now is the starting point
         base = head
     since = state.get("seen") or state.get("since") or started  # changes after this time count
@@ -317,8 +375,11 @@ def check(cfg, entry, cwd, project=None, branch=None):
     report, hashes, clean = [], {}, {}
 
     def flag(path, why, line=None, text=""):
-        report.append({"file": path, "line": line, "why": why, "text": text.strip()[:160]})
+        report.append(_flagged(path, line, why, text))
 
+    if lost:
+        flag(".", "it isn't known what this session had changed before orchAgent's list of sessions was rebuilt: read what "
+                  "it committed. An approval makes this commit the starting point")
     try:
         names = _git(top, "diff", "--name-only", "-z", "--no-renames", base, "--", timeout=left()).decode(
             "utf-8", "surrogateescape").split("\0")
@@ -345,7 +406,7 @@ def check(cfg, entry, cwd, project=None, branch=None):
         outside = sorted({os.path.relpath(p, top) for p in found.split("\0") if p and changed_since(p)} - known)
         if len(outside) > MAX_IGNORED:
             flag(outside[0], f"{len(outside)} files changed outside git's view (an install?), e.g. "
-                             + ", ".join(outside[:3]))
+                             + ", ".join(map(_name, outside[:3])))
             # an approval covers exactly these files as they are (not a later batch)
             dig = hashlib.sha1()
             for o in outside:
@@ -422,7 +483,7 @@ def check(cfg, entry, cwd, project=None, branch=None):
                         break
                     v = policy.evaluate(cfg, project, "Bash", {"command": cmd}, top, branch)
                     if v.category != "allow":
-                        flag(n, f"script {k}: not allowed as a command ({v.rule})", None, cmd)
+                        flag(n, f"script {_name(k)}: not allowed as a command ({v.rule})", None, cmd)
             for ln, t in lines:
                 if left() <= 0:
                     raise TimeoutError
@@ -464,22 +525,23 @@ def check(cfg, entry, cwd, project=None, branch=None):
                         break
             if len(report) == before:
                 clean[n] = hashes.pop(n)
+        incomplete = None
     except (subprocess.TimeoutExpired, TimeoutError):
-        flag(".", "couldn't check the changed code in time")
+        incomplete = "it took too long"
     except Exception as e:
-        flag(".", f"couldn't check the changed code ({type(e).__name__})")
-    if clean:
+        incomplete = type(e).__name__
+    if clean:  # also of a check that didn't finish: each of these was read to its end, and the next check has less to do
         _save(cfg, entry, common, ok=clean)
+    if incomplete:
+        return {"incomplete": incomplete}
     if not report:
         _save(cfg, entry, common, seen=started)  # everything changed before this was checked
         return None
-    shown, per = [], {}
-    for r in report:  # up to 5 lines a file, so every flagged file is listed (an approval covers them all)
-        per[r["file"]] = per.get(r["file"], 0) + 1
-        if per[r["file"]] <= 5:
-            shown.append(r)
-    return {"report": shown[:200], "flagged": len(report), "files": sorted(per), "hashes": hashes,
-            "common": common, "at": started}
+    shown = _listed(report)
+    left_out = Counter(r["file"] for r in report) - Counter(r["file"] for r in shown)
+    return {"report": shown, "leftOut": dict(left_out), "flagged": len(report), "hashes": hashes,
+            "files": sorted({r["file"] for r in report}), "reasons": _reasons(report), "common": common, "at": started,
+            "baselines": {common: head} if lost else {}}
 
 
 RUN_CODE = re.compile(r"\.(py|pyx|js|mjs|cjs|jsx|ts|tsx|mts|cts|rb|php|go|rs|java|kt|scala|sh|bash|zsh|pl|"
@@ -587,35 +649,52 @@ def run_targets(cfg, cwd, command, project=None, branch=None):
 
 
 def check_run(cfg, entry, cwd, command, project=None, branch=None):
-    """check() for every place this command's runs execute code (see run_targets), merged."""
+    """check() for every place this command's runs execute code (see run_targets), merged. One that doesn't finish is
+    tried once more, if the hook has the time (its watchdog waits 8 s)."""
+    began = time.monotonic()
+    rv = _check_run(cfg, entry, cwd, command, project, branch)
+    if rv and "incomplete" in rv and time.monotonic() - began <= BUDGET + 1:
+        rv = _check_run(cfg, entry, cwd, command, project, branch)
+    return rv
+
+
+def _check_run(cfg, entry, cwd, command, project, branch):
     try:
         others, outside, unknown = run_targets(cfg, cwd, command, project, branch)
     except Exception as e:
-        others, outside, unknown = [], [], [f"({type(e).__name__})"]
+        return {"incomplete": type(e).__name__}
     rv = check(cfg, entry, cwd, project, branch)
+    if rv and "incomplete" in rv:
+        return rv
     extra = []
     for d in others:
         sub = check(cfg, entry, d, project, branch)
+        if sub and "incomplete" in sub:
+            return sub
         if sub:
             rel = os.path.relpath(_repo(d)[1], (_repo(cwd) or (None, cwd))[1]) if cwd else d
             for r in sub["report"]:
                 extra.append(dict(r, file=f"{rel}/{r['file']}"))
-            rv = rv or {"report": [], "flagged": 0, "files": [], "hashes": {}, "common": sub["common"],
-                        "at": sub["at"]}
+            rv = rv or {"report": [], "leftOut": {}, "flagged": 0, "files": [], "reasons": [], "hashes": {},
+                        "common": sub["common"], "at": sub["at"], "baselines": {}}
+            rv["baselines"].update(sub["baselines"])
+            rv["files"] = rv["files"] + [f"{rel}/{f}" for f in sub["files"]]
+            rv["reasons"] = rv["reasons"] + sub["reasons"]
             rv["hashes"].update({f"{rel}/{k}": v for k, v in sub["hashes"].items()})
+            rv["leftOut"].update({f"{rel}/{k}": n for k, n in sub["leftOut"].items()})
             rv["flagged"] += sub["flagged"]
     for pl in outside:
         extra.append({"file": pl, "line": None, "why": "a run executes code outside any git repo (can't be "
                       "checked against a baseline)", "text": ""})
     for seg in unknown:
-        extra.append({"file": ".", "line": None, "why": "a run in a folder that can't be known (cd $X)",
-                      "text": seg[:160]})
+        extra.append(_flagged(".", None, "a run in a folder that can't be known (cd $X)", seg))
     if not extra:
-        return rv
+        return rv and {**rv, "report": _shortened(rv["report"])}
     r0 = _repo(cwd) if cwd and os.path.isdir(cwd) else None
-    rv = rv or {"report": [], "flagged": 0, "files": [], "hashes": {}, "common": r0[0] if r0 else None,
-                "at": time.time()}
-    rv["report"] = rv["report"] + extra
+    rv = rv or {"report": [], "leftOut": {}, "flagged": 0, "files": [], "reasons": [], "hashes": {},
+                "common": r0[0] if r0 else None, "at": time.time(), "baselines": {}}
+    rv["report"] = _shortened(rv["report"] + extra)
+    rv["reasons"] = sorted({*rv["reasons"], *_reasons(extra)})
     rv["flagged"] += len(extra)
     rv["files"] = sorted(set(rv.get("files") or []) | {x["file"] for x in extra})
     for pl in outside:
@@ -625,6 +704,23 @@ def check_run(cfg, entry, cwd, command, project=None, branch=None):
     for seg in unknown:
         rv["hashes"]["@unknown-run:" + seg[:200]] = whole
     return rv
+
+
+def _shortened(report):
+    """The report with its texts cut to MAX_REPORT bytes together, the longest first: long lines take no space from
+    the others, and no line is dropped."""
+    texts = [r["text"].encode("utf-8", "surrogatepass") for r in report]
+    out, left = list(report), MAX_REPORT
+    for n, i in enumerate(sorted(range(len(report)), key=lambda i: len(texts[i]))):
+        text, size = texts[i], min(len(texts[i]), left // (len(report) - n))
+        if size < len(text):
+            while size and text[size] & 0xC0 == 0x80:  # not inside a character
+                size -= 1
+            r = report[i]
+            out[i] = {**r, "text": text[:size].decode("utf-8", "surrogatepass"),
+                      "length": r.get("length", len(r["text"]))}
+        left -= size
+    return out
 
 
 def started(cfg, sid, cwd, fp, call_id=None):
@@ -673,6 +769,8 @@ def accept(cfg, item):
     if any(v is None for v in approved.values()):
         hashes = {}  # something couldn't be fingerprinted (too large): nothing is remembered as reviewed
     entry = sessions.managed_entry(cfg, item.get("sessionId"))
+    for repo, head in ((item.get("decision") or {}).get("reviewBaselines") or {}).items() if entry else ():
+        _save(cfg, entry, repo, base=head, seen=at)
     if common and entry and (hashes or at):
         # files outside git's view that changed before the check were part of what was approved
         _save(cfg, entry, common, ok=hashes, seen=at)
@@ -680,17 +778,28 @@ def accept(cfg, item):
 
 def covers(item, rv):
     """Does an approval given for `item` cover the code as it is now (rv: a fresh check, None when clean)?
-    Only if every file flagged now was approved with exactly this content."""
+    Only if every file flagged now was approved with exactly this content, on the same lost baselines. A check that
+    didn't finish doesn't say what the code is: nothing covers it."""
     if rv is None:
         return True
+    baselines = rv.get("baselines") or {}
+    if "incomplete" in rv or rv.get("report") and not (rv["hashes"] or baselines) or \
+            baselines and baselines != (item.get("decision") or {}).get("reviewBaselines"):
+        return False
     approved, common, _ = _decided(item)
     return common == rv["common"] and all(v is not None and approved.get(k) == v for k, v in rv["hashes"].items())
 
 
 def summary(rv):
-    """One line for the queue item and the master."""
+    """One line for the queue item and the master: the reasons first, as readers cut it. The ones the session can't
+    word itself come before script names."""
     files = rv.get("files") or sorted({r["file"] for r in rv["report"]})
-    whys = sorted({r["why"].split(" (")[0].split(":")[0] for r in rv["report"]})
-    named = ", ".join(files[:12]) + (f" and {len(files) - 12} more file(s): see orch pending" if len(files) > 12
-                                     else "")
-    return f"{rv['flagged']} flagged line(s) in {len(files)} file(s) ({named}): {'; '.join(whys[:5])}"
+    whys = sorted(rv.get("reasons") or _reasons(rv["report"]),
+                  key=lambda w: (not w.startswith(("floor:", "deny:")), w.startswith("script ")))
+    text = "; ".join(w if len(w) <= 60 else w[:57] + "..." for w in whys[:5]) + (f" and {len(whys) - 5} more reason(s)" if len(whys) > 5 else "")
+    unlisted = set(files) - {r["file"] for r in rv["report"]}
+    if unlisted:
+        text += f"; {len(unlisted)} flagged file(s) are not listed"
+    named = ", ".join(map(_tail, files[:12])) + (f" and {len(files) - 12} more file(s): see `orchagent pending`"
+                                                 if len(files) > 12 else "")
+    return f"{rv['flagged']} flagged line(s) in {len(files)} file(s): {text} ({named})"

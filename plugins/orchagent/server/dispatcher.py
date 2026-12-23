@@ -18,7 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import store  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
-from orchagent import config  # noqa: E402
+from orchagent import automode, config, sessions  # noqa: E402
 
 MODEL = os.environ.get("ORCH_MODEL")  # unset = the CLI's default model
 MAX_PARALLEL = int(os.environ.get("ORCH_PARALLEL", "2"))
@@ -114,7 +114,7 @@ def build_cmd(m, approved, resume_id):
     if MODEL:
         cmd += ["--model", MODEL]
     if approved:
-        cmd += ["--permission-mode", "auto", "--max-budget-usd", BUDGET_APPROVED,
+        cmd += ["--permission-mode", "auto", *automode.args("auto"), "--max-budget-usd", BUDGET_APPROVED,
                 "--append-system-prompt", SYSTEM + APPROVED_RULES]
     else:
         cmd += ["--permission-mode", "dontAsk", "--max-budget-usd", BUDGET_READ,
@@ -175,7 +175,7 @@ def attempt(mid, cmd, prompt, approved=False):
     LOGS.mkdir(parents=True, exist_ok=True)
     log = open(LOGS / f"{mid}.log", "a")
     log.write(f"\n=== {store.now()} {' '.join(c if len(c) < 80 else c[:77] + '…' for c in cmd)}\n")
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"))}
+    env = sessions.without_claude(os.environ)
     # its hooks inherit this: the gate treats the run as orchAgent's inbox agent (floors in every mode; in the
     # read-only mode only read-only commands and its own state files)
     env["ORCH_INBOX_AGENT"] = "approved" if approved else "read-only"

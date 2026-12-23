@@ -40,7 +40,11 @@ class Config:
     stall_repeat_minutes: int = 30
     checkin_minutes: int = 20
     judge_model: str = "haiku"
-    push: bool = True
+    push: bool = False
+    open_tabs: str = "auto"  # "off": never open Kitty tabs
+    remote_control: bool = False
+    session_permission: str = "auto"  # the permission mode of the sessions orchAgent starts
+    warnings: list = field(default_factory=list)  # settings that were not valid, and what is used instead
     path: Path | None = None
 
     def in_workspace(self, cwd: str) -> bool:
@@ -104,6 +108,16 @@ def _int(v, name):
     return v
 
 
+def session_permission(raw):
+    """([sessions] permission, a warning or None). A bad value doesn't make the config invalid: without a config the hooks
+    don't check anything."""
+    table = raw.get("sessions", {})
+    v = table.get("permission", "auto") if isinstance(table, dict) else table
+    if v in ("auto", "acceptEdits") and isinstance(table, dict):
+        return v, None
+    return "auto", f'config: sessions.permission must be "auto" or "acceptEdits", not {v!r}; "auto" is used'
+
+
 def load(path: Path | None = None) -> Config:
     path = Path(path) if path else default_path()
     try:
@@ -115,6 +129,11 @@ def load(path: Path | None = None) -> Config:
     try:
         gate = raw.get("gate") or {}
         notify = raw.get("notify") or {}
+        terminal = raw.get("terminal") or {}
+        open_tabs = terminal.get("open_tabs", "auto")
+        if open_tabs not in ("auto", "off"):
+            raise NotConfigured('config: terminal.open_tabs must be "auto" or "off"')
+        permission, warning = session_permission(raw)
         state = _p(raw.get("state_dir") or "~/.local/share/orchagent")
         hold = _int(gate.get("hold_seconds", 45), "gate.hold_seconds")
         roots = raw.get("workspace_roots", [])
@@ -140,13 +159,48 @@ def load(path: Path | None = None) -> Config:
             stall_repeat_minutes=_int(gate.get("stall_repeat_minutes", 30), "gate.stall_repeat_minutes"),
             checkin_minutes=_int(gate.get("checkin_minutes", 20), "gate.checkin_minutes"),
             judge_model=str(gate.get("judge_model") or "haiku"),
-            push=bool(notify.get("push", True)),
+            push=bool(notify.get("push", False)),
+            open_tabs=open_tabs,
+            remote_control=bool(raw.get("remote_control", False)),
+            session_permission=permission,
+            warnings=[warning] if warning else [],
             path=path,
         )
     except NotConfigured:
         raise
     except Exception as e:  # wrong types anywhere
         raise NotConfigured(f"config at {path} is invalid: {e}")
+
+
+def _state_note(path) -> Path:
+    return path.with_name(f".{path.name}.state")
+
+
+def last_state(path=None) -> Path:
+    """The state folder of the config when it could last be read (see note_state)."""
+    try:
+        noted = Path(_state_note(path or default_path()).read_text())
+        if noted.is_absolute():
+            return noted
+    except (OSError, ValueError):
+        pass
+    return default_state()
+
+
+def default_state() -> Path:
+    return _p("~/.local/share/orchagent")
+
+
+def note_state(cfg):
+    """Keep the state folder beside the config, if it isn't the default: when the config can't be read, the hooks still
+    find out which sessions are managed. OSError if it can't be written."""
+    if last_state(cfg.path) != cfg.state_dir:
+        tmp = cfg.path.with_name(f".{cfg.path.name}.{os.getpid()}.state")
+        try:
+            tmp.write_text(str(cfg.state_dir))
+            tmp.replace(_state_note(cfg.path))
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def _toml_value(v):
@@ -159,20 +213,24 @@ def _toml_value(v):
     return json.dumps(str(v))  # a JSON string is a valid TOML basic string
 
 
-TOP = ("user_name", "workspace_roots", "trust_roots", "state_dir", "policy_dir", "port", "claude_bin")
+TOP = ("user_name", "workspace_roots", "trust_roots", "state_dir", "policy_dir", "port", "claude_bin",
+       "remote_control")
 GATE = ("hold_seconds", "interactive_hold_seconds", "presence_seconds", "master_stale_seconds", "rearm_grace_seconds",
         "stall_minutes", "stall_repeat_minutes", "checkin_minutes", "judge_model")
 NOTIFY = ("push",)
+TERMINAL = ("open_tabs",)
+SESSIONS = ("permission",)
 
 
 def write_default(path, **overrides) -> Path:
-    """Write a config file from the defaults plus overrides (top-level or gate/notify keys)."""
+    """Write a config file from the defaults plus overrides (top-level or gate/notify/terminal/sessions keys)."""
     path = Path(path).expanduser()
     vals = {"user_name": "the user", "workspace_roots": [], "trust_roots": [], "state_dir": "~/.local/share/orchagent",
             "policy_dir": "", "port": 7420, "claude_bin": "claude",
             "hold_seconds": 45, "presence_seconds": 300, "master_stale_seconds": 120,
-            "judge_model": "haiku", "push": True}
-    unknown = set(overrides) - set(TOP + GATE + NOTIFY)
+            "judge_model": "haiku", "push": False, "open_tabs": "auto", "remote_control": False,
+            "permission": "auto"}
+    unknown = set(overrides) - set(TOP + GATE + NOTIFY + TERMINAL + SESSIONS)
     if unknown:
         raise ValueError(f"unknown config keys: {sorted(unknown)}")
     vals.update({k: (str(v) if isinstance(v, Path) else v) for k, v in overrides.items()})
@@ -182,12 +240,16 @@ def write_default(path, **overrides) -> Path:
     if isinstance(vals["trust_roots"], (str, Path)):
         vals["trust_roots"] = [vals["trust_roots"]]
     vals["trust_roots"] = [str(r) for r in vals["trust_roots"]]
-    lines = ["# orchAgent configuration (written by `orch setup`)."]
+    lines = ["# orchAgent configuration (written by `orchagent setup`)."]
     lines += [f"{k} = {_toml_value(vals[k])}" for k in TOP]
     lines.append("\n[gate]")
     lines += [f"{k} = {_toml_value(vals[k])}" for k in GATE if k in vals]
     lines.append("\n[notify]")
     lines += [f"{k} = {_toml_value(vals[k])}" for k in NOTIFY]
+    lines.append("\n[terminal]")
+    lines += [f"{k} = {_toml_value(vals[k])}" for k in TERMINAL]
+    lines.append("\n[sessions]")
+    lines += [f"{k} = {_toml_value(vals[k])}" for k in SESSIONS]
     path.parent.mkdir(parents=True, exist_ok=True)
     # atomically: a hook reading it mid-write would find no config and skip the gate
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")

@@ -8,6 +8,8 @@ import re
 from . import store
 
 OPEN = ("pending", "escalated")
+# only the user approves these. "auto": Claude Code's auto mode blocked the call, or asked about it
+USER_ONLY = ("floor", "auto")
 CLOSED_LOCALLY = ("answered_locally", "answered_in_session", "prompted")
 _ID = re.compile(r"^[pq]\d+$")
 
@@ -50,7 +52,20 @@ def fingerprint(tool: str, tool_input: dict) -> str:
     else:
         inp = {k: v for k, v in (tool_input or {}).items() if k not in VOLATILE}
     canon = json.dumps({"tool": tool, "input": _norm(inp)}, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha1(canon.encode()).hexdigest()
+    return hashlib.sha1(canon.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def same_input(tool, a, b) -> bool:
+    """Is it the same input in full, as the user saw it? The fingerprint is looser. Only what can't change what a Bash
+    call does is left out: its description, and its timeout, which can only end it sooner. run_in_background counts: such
+    a call outlives the turn, and has no time limit."""
+    def seen(inp):
+        inp = dict(inp or {})
+        if tool == "Bash":
+            inp = {k: v for k, v in inp.items() if k not in ("description", "timeout")
+                   and not (k in ("run_in_background", "dangerouslyDisableSandbox") and not v)}
+        return json.dumps(inp, sort_keys=True)
+    return seen(a) == seen(b)
 
 
 def _next_id(cfg, prefix):
@@ -80,6 +95,12 @@ def get(cfg, item_id):
     return store.read(p, None)
 
 
+def exists(cfg, item_id) -> bool:
+    """Is there a file for it, readable or not?"""
+    p = _path(cfg, item_id)
+    return bool(p) and p.exists()
+
+
 def list_items(cfg, status=None):
     d = _dir(cfg)
     if not d.exists():
@@ -105,22 +126,49 @@ def _update(cfg, item_id, fn):
         return dict(item)
 
 
-def update_open(cfg, item_id, fields) -> bool:
-    """Update an item only while it is still open (atomically): False once it has been decided or closed."""
+class Changed(ValueError):
+    """The item is no longer the open one that was shown to the user."""
+
+
+def _check_shown(item, shown):
+    """An answer given on the request screen covers only what was on it. `status` is checked by itself; the other
+    fields are a holding gate's own notes."""
+    if item.get("status") not in OPEN:
+        raise Changed(f"{item['id']} is no longer open ({item.get('status')})")
+    own = ("status", "gatePid", "gateEarly", "judged")
+    if any(item.get(k) != shown.get(k) for k in (item.keys() | shown.keys()) - set(own)):
+        raise Changed(f"{item['id']} changed since it was shown: read it again")
+
+
+def revise(cfg, item_id, why, **fields) -> bool:
+    """What an open item's call would do has changed: say so on it, and count up its `rev`. Then an approval of what it was
+    before is refused (see decide). False when it is no longer open. Without `why` nothing changed: the fields are only
+    filled in."""
     done = []
 
     def apply(item):
-        if item.get("status") in OPEN:
-            item.update(fields)
+        if item.get("status") in OPEN and not why:
+            item.update({**fields, **item})
             done.append(True)
-    try:
-        _update(cfg, item_id, apply)
-    except KeyError:
-        return False
+        elif item.get("status") in OPEN:
+            item.update(fields, rev=item.get("rev", 0) + 1)
+            escalation = item.setdefault("escalation", {"why": "", "by": "gate", "at": store.now()})
+            if why not in escalation["why"]:
+                escalation["why"] = f"{why}. {escalation['why']}".strip()
+            done.append(True)
+    _update(cfg, item_id, apply)
     return bool(done)
 
 
-def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
+def _from_blocked_auto(item):
+    """Before 0.3.0 a call that auto mode blocked had a status of its own, and the policy's category."""
+    if item.get("status") == "blocked_auto" and item.get("category") != "floor":
+        item["category"] = "auto"
+
+
+def decide(cfg, item_id, behavior, scope, by, reason, shown=None, rev=None) -> dict:
+    """`shown`: the item as the user saw it. Changed is raised unless it is still open and the same. Who has only seen its
+    text gives its `rev`: an approval needs that of an item that was revised."""
     if behavior not in ("allow", "deny"):
         raise ValueError("behavior must be allow or deny")
     if scope not in ("once", "session"):
@@ -129,10 +177,19 @@ def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
         raise ValueError("only the user can grant session scope; the master and the judge grant once")
 
     def apply(item):
+        if shown is not None:
+            _check_shown(item, shown)
+        elif behavior == "allow" and (rev or 0) != item.get("rev", 0):
+            raise Changed(f"tell {cfg.user_name} what changed and ask again: {item_id} is no longer what it was when it was "
+                          f"filed (orch pending shows it). Then approve what it is now, with --version {item.get('rev', 0)}")
+        _from_blocked_auto(item)
         if item.get("type") != "permission":
             raise ValueError(f"{item_id} is a question, not a permission request: answer it with `orch answer`")
         if item.get("status") in CLOSED_LOCALLY:
             raise ValueError(f"{item_id} was already answered in the session ({item['status']}); nothing to decide")
+        if by == "judge" and item.get("status") != "pending":
+            # decided, or passed on to the user, while the offline judge was thinking: that stands
+            raise ValueError(f"{item_id} is {item.get('status')}: the judge only decides pending requests")
         if scope == "session" and item.get("rule") == "judge:unreviewed-code":
             raise ValueError(f"{item_id} approves changed code as it is now: it can only be approved once (the "
                              "next change is checked again)")
@@ -147,6 +204,11 @@ def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
         if behavior == "allow" and item.get("category") == "floor" and by != "user":
             raise ValueError(f"{item_id} is a floor item ({item.get('rule')}): only the user can approve it "
                              "(or a delegation that lifts that floor category)")
+        if behavior == "allow" and item.get("category") == "auto" and by != "user":
+            raise ValueError(f"{item_id} was stopped by Claude Code's auto mode: only the user can approve it, and no "
+                             "delegation covers it. You can deny it, with advice for the session")
+        if scope == "session" and item.get("category") == "auto":
+            raise ValueError(f"{item_id} was stopped by Claude Code's auto mode: it can only be decided once")
         if scope == "session" and item.get("category") == "floor":
             raise ValueError(f"{item_id} is a floor item ({item.get('rule')}); session scope never covers the floor")
         if scope == "session" and item.get("type") != "permission":
@@ -158,6 +220,7 @@ def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
             item["decision"]["reviewHashes"] = dict(item.get("reviewHashes") or {})
             item["decision"]["reviewRepo"] = item.get("reviewRepo")
             item["decision"]["reviewAt"] = item.get("reviewAt")
+            item["decision"]["reviewBaselines"] = item.get("reviewBaselines") or {}
 
     item = _update(cfg, item_id, apply)
     _log(cfg, "decided", id=item_id, behavior=behavior, scope=scope, by=by, reason=reason,
@@ -165,19 +228,35 @@ def decide(cfg, item_id, behavior, scope, by, reason) -> dict:
     return item
 
 
-def escalate(cfg, item_id, why) -> dict:
+def escalate(cfg, item_id, why, by="gate") -> dict:
+    """Pass an item on to the user. `by`: "master" decided that; the "gate" does it with every floor and auto
+    item, which the master may still settle. A settled item stays as it is; ValueError tells the master so."""
     def apply(item):
-        if item.get("status") in OPEN:
-            item["status"] = "escalated"
-        item["escalation"] = {"why": why, "at": store.now()}
+        if item.get("status") not in (*OPEN, "blocked_auto"):
+            if by == "master":
+                status = str(item.get("status")).replace("_", " ")
+                raise ValueError(f"{item_id} was already {status}: there is nothing to escalate, and the user is not "
+                                 "notified")
+            return
+        _from_blocked_auto(item)
+        item["status"] = "escalated"
+        before = (item.get("escalation") or {}).get("why")
+        # what auto mode said counts, and what has changed
+        both = f"{why} ({before})" if before and (item.get("category") == "auto" or item.get("rev")) else why
+        item["escalation"] = {"why": both, "by": by, "at": store.now()}
 
     item = _update(cfg, item_id, apply)
-    _log(cfg, "escalated", id=item_id, why=why, sessionId=item.get("sessionId"))
+    if item.get("status") != "escalated":
+        return item
+    _log(cfg, "escalated", id=item_id, why=why, by=by, sessionId=item.get("sessionId"))
     return item
 
 
-def answer(cfg, item_id, text, by) -> dict:
+def answer(cfg, item_id, text, by, shown=None) -> dict:
+    """`shown`: as for decide."""
     def apply(item):
+        if shown is not None:
+            _check_shown(item, shown)
         if item.get("type") != "question":
             raise ValueError(f"{item_id} is a permission request, not a question: decide it with `orch decide`")
         if item.get("status") in CLOSED_LOCALLY:
@@ -226,11 +305,14 @@ def mark_answered_in_session(cfg, session_id, prompt_text) -> list:
     return changed
 
 
-def claim_follow_up(cfg, session_id, fp, lineage=(), within=30, call=None):
+def claim_follow_up(cfg, session_id, fp, lineage=(), within=30, call=None, prompt=None, last=None, accept=None):
     """The PermissionRequest that follows a PreToolUse which used a `once` approval (the user's own `ask` rule
     makes Claude Code ask anyway): that same call may use it, once, within a few seconds. When both hooks
-    carry the tool call's id, it must be the same call. Only approvals PreToolUse itself used (it applied the
-    floor and changed-code checks) qualify, and the caller's decision output re-checks changed code."""
+    carry the tool call's id, it must be the same call. Claude Code 2.1.355 sends none with a PermissionRequest:
+    then it must come from the same `prompt` as `last` ({item, prompt}), the approval used by the last call
+    PreToolUse let through in this session. Only approvals PreToolUse itself used (it applied the
+    floor and changed-code checks) qualify, and the caller's decision output re-checks changed code. `accept`: a
+    further test of the item."""
     ids = set(lineage) | {session_id}
     now = time.time()
     for it in reversed(list_items(cfg, "decided")):
@@ -238,8 +320,13 @@ def claim_follow_up(cfg, session_id, fp, lineage=(), within=30, call=None):
             continue
         if not it.get("consumed") or it.get("consumedBy") != "pre_tool_use" or it.get("followedUp"):
             continue
-        if (call or it.get("consumedCall")) and call != it.get("consumedCall"):
-            continue  # another tool call
+        if accept and not accept(it):
+            continue
+        if call:
+            if call != it.get("consumedCall"):
+                continue  # another tool call
+        elif not prompt or (last or {}).get("item") != it["id"] or last.get("prompt") != prompt:
+            continue
         at = store.parse_ts(it.get("consumedAt"))
         if not at or now - at > within:
             continue
@@ -255,32 +342,47 @@ def claim_follow_up(cfg, session_id, fp, lineage=(), within=30, call=None):
     return None
 
 
-def find_decision(cfg, session_id, fp, lineage=()):
+def find_decision(cfg, session_id, fp, lineage=(), accept=None):
     """A decided permission for this session and fingerprint that still applies: an unconsumed `once`
     decision or a `session` grant. Newest wins.
 
     `lineage` holds the session's earlier ids (a resumed session has a new id): an unconsumed `once` decision
     filed under one of them still applies, since the retry it was granted for arrives under the new id.
-    A `session` grant stays with the exact id it was given to."""
+    A `session` grant stays with the exact id it was given to. `accept`: a further test of the item. An approval that
+    fails it is passed over; a denial that does ends the search, as nothing older may outdo it."""
     for it in reversed(list_items(cfg, "decided")):
         if it.get("type") != "permission" or it.get("fingerprint") != fp:
             continue
         d = it.get("decision") or {}
         if it.get("sessionId") == session_id:
-            if d.get("scope") == "session" or not it.get("consumed"):
-                return it
-        elif it.get("sessionId") in lineage and d.get("scope") == "once" and not it.get("consumed"):
+            applies = d.get("scope") == "session" or not it.get("consumed")
+        else:
+            applies = it.get("sessionId") in lineage and d.get("scope") == "once" and not it.get("consumed")
+        if applies and (not accept or accept(it)):
             return it
+        if applies and d.get("behavior") != "allow":
+            return None
     return None
 
 
-def find_open(cfg, session_id, fp, lineage=()):
+def find_open(cfg, session_id, fp, lineage=(), category=None, accept=None):
+    """`category`: only an item of this one. A call can have one for the user and one for the master. `accept`: a further
+    test of the item."""
     ids = {session_id, *lineage}
     for it in list_items(cfg):
         if (it.get("status") in OPEN and it.get("sessionId") in ids
-                and it.get("type") == "permission" and it.get("fingerprint") == fp):
+                and it.get("type") == "permission" and it.get("fingerprint") == fp
+                and category in (None, it.get("category")) and (not accept or accept(it))):
             return it
     return None
+
+
+def newest(cfg, session_id, fp, lineage=(), category=None, accept=None):
+    """The latest permission item for this call, whatever became of it."""
+    ids = {session_id, *lineage}
+    return next((it for it in reversed(list_items(cfg)) if it.get("sessionId") in ids and it.get("type") == "permission"
+                 and it.get("fingerprint") == fp and category in (None, it.get("category"))
+                 and (not accept or accept(it))), None)
 
 
 def pid_alive(pid) -> bool:
@@ -310,14 +412,19 @@ def mark_answered_locally(cfg, item_id, why="the user answered the permission di
 
 
 def sweep_dead_gates(cfg, session_id=None) -> list:
-    """Open permission items whose holding gate process died (killed by a local answer) → answered_locally."""
+    """Open permission items whose holding gate process died (killed by a local answer) → answered_locally. One
+    held in PreToolUse had no dialog to answer: it stays open, without its gate."""
     out = []
     for it in list_items(cfg, "open"):
         if it.get("type") != "permission" or not it.get("gatePid"):
             continue
         if session_id and it.get("sessionId") != session_id:
             continue
-        if not pid_alive(it["gatePid"]) and mark_answered_locally(cfg, it["id"]):
+        if pid_alive(it["gatePid"]):
+            continue
+        if it.get("gateEarly"):
+            _update(cfg, it["id"], lambda item, pid=it["gatePid"]: item.get("gatePid") == pid and item.pop("gatePid"))
+        elif mark_answered_locally(cfg, it["id"]):
             out.append(it["id"])
     return out
 
@@ -341,15 +448,6 @@ def claim(cfg, item_id, by=None, call=None) -> bool:
 
     _update(cfg, item_id, apply)
     return bool(won)
-
-
-def consume(cfg, item_id):
-    def apply(item):
-        if (item.get("decision") or {}).get("scope") == "once":
-            item["consumed"] = True
-            item["consumedAt"] = store.now()
-
-    return _update(cfg, item_id, apply)
 
 
 list = list_items  # noqa: A001  (the planned public name)

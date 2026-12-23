@@ -1,10 +1,11 @@
-# orchAgent configuration. `orch setup` writes ~/.config/orchagent/config.toml from this.
+# orchAgent configuration. `orchagent setup` writes ~/.config/orchagent/config.toml from this.
 user_name       = "alice"                    # how sessions refer to you
 workspace_roots = ["~/Projects"]             # sessions under these report live state
 state_dir       = "~/.local/share/orchagent"
 policy_dir      = ""                         # default: state_dir; point at a private synced folder to share policy
 port            = 7420
 claude_bin      = "claude"
+remote_control  = false                      # sessions orchAgent launches turn on Remote Control
 
 [gate]
 hold_seconds         = 45                    # how long a permission request waits for the master
@@ -14,4 +15,11 @@ master_stale_seconds = 120                   # master heartbeat older than this 
 judge_model          = "haiku"               # offline fallback judge
 
 [notify]
-push = true                                  # the master sends push notifications through the Claude app
+push = false                                 # the master sends push notifications through the Claude app
+
+[terminal]
+open_tabs = "auto"                           # "auto" or "off": open a Kitty tab for a session
+
+[sessions]
+permission = "auto"                          # "auto": Claude Code's auto mode checks ordinary calls, and you decide
+                                             # what it blocks. "acceptEdits": the master decides commands

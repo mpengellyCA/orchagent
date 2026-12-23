@@ -145,3 +145,98 @@ M9 (pid reuse), M10 (more global-config paths), M11 (dev runs repoint `current`)
   - `orch watch` is now only the master's follower. It prints new stream lines from a cursor (`.watch-cursor`: byte offset plus inode) and writes the master heartbeat. `--resume` continues from the cursor and is used when re-arming the Monitor tool. `--check` reports whether a follower is running.
 - `master_alive` gives a dead follower pid 20 s of grace (`gate.rearm_grace_seconds`), so a re-arm doesn't count as the master going offline.
 - `orch service install` now also restarts the units, so a plugin update takes effect.
+
+## 0.3.0: tmux sessions, auto mode (2026-12-22)
+
+Design: `docs/specs/2026-12-22-tmux-kitty-sessions-design.md`.
+
+### Decisions
+
+- **Processes.** `orch watchd` delivers waiting mail, notifies, opens tabs and closes idle sessions, in one
+  thread beside its loop (`attention.Background`). `orch watch` only records Kitty's socket (`kitty.json`,
+  0600) and the master's Claude process (`master.json`).
+- **Typing.** Only the fixed line `[orchAgent] You have a message.` is typed; the hook attaches the mail. A
+  long paste arrives wrapped and loses the prefix, and a wrapped line isn't submitted.
+- **Looking at a session** (`tmuxctl.presence`): focused, with input since attaching, or marked by the focus
+  hooks or the request screen. tmux flags every new client as focused. `tmux.conf` is read when the server
+  starts, so a change needs a server restart.
+- **Once.** `attention.json` is written before anything is sent: a crash loses one notification, the other
+  order could repeat it at every poll.
+- **Auto mode.** PreToolUse returns "allow" only for a call that somebody approved; an allow from a hook skips
+  the classifier. `automode.HARD_DENY` mirrors the floor rules: change both together.
+- **Same call** (`gate._compare`): folder, branch, full input, a digest of the files the command names, and 24
+  hours for floor and auto items. An item without a folder, or a Bash item without a branch, matches no call.
+  An approval of one filed without the digest doesn't count; the user is asked again. An open request whose
+  code, files or input changed becomes a new version (`rev`), and an allow must name it.
+- **Unreadable config**: a managed session may only read (Read, Grep, Glob on what the shipped policy allows).
+  It is found through the noted state folder, the registry's text and `ORCH_PROCESS`.
+- **A redirection before a command** is never allowed; the floors find the command behind it.
+- **The user's verbs** (`confirm.py`): the PreToolUse hook asks and writes a one-time record; under Claude the
+  command needs it. No ask rule, which would hide the hook's text.
+- **A blocked call stays the user's** in every mode, while the item is open and after a denial, so a session
+  can't retry until the classifier or the master lets it through.
+- **A doubtful parse** is read a second way (`policy._readings`), for floors and denies only, instead of one
+  special case per spelling.
+- **A delegation in auto mode** makes the call the master's, and its approval returns "allow": `hard_deny`
+  would otherwise make delegations useless. A command mixing such a part with one not plainly allowed is
+  refused.
+- **A classifier that gives no verdict** files nothing. Its message is matched in full against the texts of
+  Claude Code 2.1.356; any other reason counts as a block.
+
+### Known limits
+
+**The confirmation of the user's verbs** guards against an unmanaged session, such as the master, recording the
+user's word by mistake. It doesn't stop a process that works around it on purpose: one that writes the record
+or the queue file itself, detaches from Claude and unsets `CLAUDECODE`, or uses the record from the background
+while the prompt is open. All of these run as the user. Managed sessions are held by the floor on the verbs and
+the state folder. `orchagent -- --settings …` may replace the master's rules (not tested).
+
+**Policy.** The floors look at the text of a command. They don't find:
+
+- what a script or tool does inside (`make deploy`, `npm run deploy`, `bash scripts/push.sh`), or text typed
+  into another terminal with `tmux send-keys`;
+- commands put together while running: `bash <(echo git push)`, `cat a | sh`, `base64 -d | sh`, `$CMD push`,
+  an alias, a program that builds the word, `uv run python - <<E`;
+- release tools without a rule (`npx npm publish`, `npx semantic-release`, `npx np`, `cargo release`,
+  `mvn deploy`, `serverless deploy`, `pulumi up`, `aws s3 sync`, `ansible-playbook`, `terraform destroy`), and
+  git behind `strace` or `systemd-run`;
+- some ways to write configuration: `sponge`, unpacking an archive into the home folder, `cp bin/. ~/.local/bin/`
+  from inside the plugin folder;
+- `sh -c` scripts that build the command from their arguments, `$SUDO` with options, `trap 'rm -rf $HOME'`,
+  vercel subcommands that start like a harmless one, `firebase deploy` with `--help` in its message;
+- loopback addresses in odd spellings for browser tools, and `-X GET` inside a field of an implicit POST.
+
+These get the normal review (the classifier in auto mode, else the master), not the user.
+
+The floors also ask when it isn't needed: for a message that names such a command beside shell syntax the
+parser isn't sure of; for a Python program that reads `~/.claude/settings.json` or the master's CLAUDE.md and
+writes another file; and for a commit after a `cd` into a folder that doesn't exist yet, or after a checkout
+whose target can't be read from the command. An MCP call that only mentions the dashboard's address in its text
+(a note about `localhost:7420`) is asked about too.
+
+**Approvals.**
+
+- The file check doesn't see code that a named script or module loads (a `package.json`'s main file too), what
+  is in a named folder, globs, other shell variables, or programs found through `PATH`.
+- Only the first 64 names of a command are compared by content. Further ones, and files over 8 MB, are compared
+  by inode, size and times. A command naming more than 5,000 files is refused in auto mode, even if the policy
+  allows it.
+- A named file that changes by itself makes the approval stale. A retry from another folder files a new request.
+- Outside auto mode, an approval of a `judge` item still matches by the call's text alone.
+- While an item is open, the same text is held in every folder.
+- Two parallel identical calls can both be served by one approval, when Claude Code raises a prompt after
+  PreToolUse allowed one.
+- Delegations don't expire. Outside auto mode, the policy allows a call that a delegation lifts.
+
+**Elsewhere.**
+
+- A focused tab counts as looked at also when the user has walked away: no notification. A session attached by
+  hand and only read, without a key or focus change, counts as not looked at.
+- A tab left open keeps a finished session from closing. Old queue files are never removed.
+- A retired background session that still runs has no dashboard card, so no Stop button there.
+- A model without auto mode runs in `default`, where the master decides.
+- A session that ended before its first turn can't be reopened: retire it and launch again.
+- If `systemd-run` is missing or fails, the tmux server starts without its own scope (a warning is logged), and
+  restarting the service that started it ends its sessions.
+- Not tried with a real Claude: background sessions under the plugin's hooks, a classifier outage, a
+  `systemMessage` beside Claude's own prompt, Kitty tabs in a real window.

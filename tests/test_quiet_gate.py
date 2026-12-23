@@ -5,13 +5,17 @@ read-only (`H=…; git show $H:f | sed -n 1,80p`, `cat`, `grep`, `docker ps`, it
 parser split `2>&1` on the `&`, mangled `R=../dir` into a command and split inside `$( … )`; the allow list
 covered almost no read-only tools; and a user's copy of the policy never received new shipped rules.
 """
+import json
 import os
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
 from tests.helpers import TempConfig
-from orchagent import policy
+from orchagent import automode, policy
+
+PLUGIN = Path(__file__).resolve().parent.parent / "plugins" / "orchagent"
 
 
 class QuietGateTest(unittest.TestCase):
@@ -327,6 +331,66 @@ class LayeredPolicyTest(unittest.TestCase):
         r = policy.evaluate(self.cfg, None, "Read", {"file_path": str(Path.home() / ".ssh/id_rsa")}, "/", None)
         self.assertEqual(r.rule, "floor:secrets")
 
+    PROTECTED = {"orch decide p1 allow": "floor:orch-control", "tmux -L orchagent send-keys -t x a": "floor:orch-control",
+                 "kitty @ send-text hi": "floor:orch-control"}
+
+    def protected(self):
+        for cmd, rule in self.PROTECTED.items():
+            self.assertEqual(self.bash(cmd), rule, cmd)
+        for path, rule in ((self.user, "floor:orch-control"), (self.repo / ".git/hooks/pre-commit", "floor:runs-later")):
+            self.assertEqual(policy.evaluate(self.cfg, "demo-app", "Write", {"file_path": str(path)}, str(self.repo),
+                                             "feat").rule, rule)
+        deny = [r["name"] for r in policy.rules_from(self.cfg, policy.TEMPLATE) if r["category"] == "deny"]
+        self.assertLessEqual(set(deny), {r["name"] for r in policy.rules(self.cfg) if r["category"] == "deny"})
+
+    def test_a_user_file_never_removes_the_rules_that_hold_a_session(self):
+        names = ["floor:orch-control", "floor:runs-later", *(
+            r["name"] for r in policy.rules_from(self.cfg, policy.TEMPLATE) if r["category"] == "deny")]
+        files = {
+            "disabled": "".join(f'[[rule]]\nname = "{n}"\ndisabled = true\n' for n in names),
+            "replaced": "".join(f'[[rule]]\nname = "{n}"\ncategory = "allow"\ntool = "{tool}"\npattern = "^nothing$"\n'
+                                for n in names for tool in ("Bash", "Edit|Write|MultiEdit|NotebookEdit")),
+            "an old copy": policy.LEGACY_HEADER + '\n[[rule]]\nname = "allow:x"\ncategory = "allow"\npattern = "^x$"\n'}
+        for name, text in files.items():
+            with self.subTest(name):
+                self.user.write_text(text)
+                self.protected()
+                self.assertEqual(policy.kept(self.cfg), sorted(set(names)))
+        self.user.write_text('[[rule]]\nname = "floor:push"\ndisabled = true\n')
+        self.assertEqual(policy.kept(self.cfg), [])
+        self.assertEqual(self.bash("git push"), "judge")  # the others are the user's to remove
+
+    def test_an_edited_copy_of_the_0_2_8_template_keeps_them_and_an_untouched_one_is_ignored(self):
+        old = subprocess.run(["git", "show", "1df73d0:plugins/orchagent/templates/policy.default.toml"],
+                             capture_output=True, text=True, cwd=Path(__file__).resolve().parent.parent)
+        if old.returncode != 0:
+            self.skipTest("no git history")
+        self.user.write_text(old.stdout)
+        self.assertEqual(policy.rules(self.cfg), policy.rules_from(self.cfg, policy.TEMPLATE))
+        self.user.write_text(old.stdout + "\n# mine\n")
+        self.protected()
+
+    def test_rules_of_one_name_and_tool_replace_the_shipped_ones_together(self):
+        self.user.write_text("".join(f'[[rule]]\nname = "allow:tests"\ncategory = "allow"\ntool = "Bash"\npattern = "^{t} x$"\n'
+                                     for t in ("aa", "bb")))
+        self.assertEqual([self.bash(c) for c in ("aa x", "bb x", "pytest -q")], ["allow:tests", "allow:tests", "judge"])
+
+    def test_an_mcp_call_to_the_dashboard_is_floor(self):
+        port = self.cfg.port
+
+        def rule(**inp):
+            return policy.evaluate(self.cfg, "demo-app", "mcp__browser__navigate", inp, str(self.repo), "feat").rule
+        for inp in ({"url": f"http://127.0.0.1:{port}/api/queue/p1/decide"}, {"url": f"http://LOCALHOST:{port}"},
+                    {"a": [{"b": f"see http://[::1]:{port}/"}]}, {"host": "localhost", "port": port},
+                    {"port": str(port), "host": "127.0.0.1"}):
+            self.assertEqual(rule(**inp), "floor:orch-control", inp)
+        for inp in ({"url": f"http://127.0.0.1:{port}1"}, {"url": f"https://example.com:{port}"}, {"n": port}, {},
+                    {"url": "http://localhost:3000"}):
+            self.assertEqual(rule(**inp), "judge", inp)
+        self.user.write_text('[[rule]]\nname = "allow:mcp"\ncategory = "allow"\ntool = "mcp__browser__.*"\npattern = "^/tmp/"\n')
+        self.assertEqual(rule(path="/tmp/x"), "allow:mcp")
+        self.assertEqual(rule(path="/tmp/x", url=f"http://localhost:{port}"), "floor:orch-control")
+
     def test_disable_a_shipped_rule(self):
         self.user.write_text('[[rule]]\nname = "allow:docker-read"\ndisabled = true\n')
         self.assertEqual(self.bash("docker ps"), "judge")
@@ -352,6 +416,32 @@ class LayeredPolicyTest(unittest.TestCase):
         stub = policy.TEMPLATE.parent / "policy.local.toml"
         self.user.write_text(stub.read_text())
         self.assertEqual(policy.rules(self.cfg), policy.rules_from(self.cfg, policy.TEMPLATE))
+
+
+class DispatcherTest(unittest.TestCase):
+    def test_the_approved_inbox_agent_runs_with_the_standing_rules(self):
+        code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import dispatcher; "
+                "from orchagent import config; dispatcher.init(config.load()); "
+                "print(json.dumps([dispatcher.build_cmd({'text': 'x'}, a, None) for a in (True, False)]))")
+        with TempConfig():
+            r = subprocess.run([sys.executable, "-c", code, str(PLUGIN / "server")], capture_output=True, text=True, timeout=30)
+        approved, read_only = json.loads(r.stdout)
+        self.assertEqual(json.loads(approved[approved.index("--settings") + 1]), automode.settings())
+        self.assertNotIn("--settings", read_only)
+
+
+class ScannerTest(unittest.TestCase):
+    def test_a_damaged_master_record(self):
+        sys.path.insert(0, str(PLUGIN / "server"))
+        self.addCleanup(sys.path.remove, str(PLUGIN / "server"))
+        import scanner
+        with TempConfig() as t:
+            scanner.init(t.cfg)
+            t.cfg.state_dir.mkdir(exist_ok=True)
+            for text, record in ((None, {}), ("{bad", {}), ("[1]", {}), ('{"desktopId": "d"}', {"desktopId": "d"})):
+                if text:
+                    (t.cfg.state_dir / "master.json").write_text(text)
+                self.assertEqual(scanner.master_record(), record)
 
 
 if __name__ == "__main__":

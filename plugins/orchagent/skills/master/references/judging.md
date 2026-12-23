@@ -34,11 +34,12 @@ Each example: the request, its category, the call, and why. Project names are il
 
 - `APPROVAL p40 demo-app Bash: git push origin feat/login (floor:push)`, no delegation → escalate:
   "p40 demo-app: push feat/login to origin?" With a delegation "pushes to feat/* are fine" that lifts
-  `push`, policy already allowed it and you never see it.
-- `APPROVAL p41 demo-app Bash: sudo pacman -S jq (floor:sudo)` → escalate, and suggest in the push that
+  `push`, policy already allowed it and you never see it. Not in auto mode: there the call reaches you as
+  `APPROVAL … (delegated:d3)`. Check that it is what the delegation covers, then `orch decide <id> allow`.
+- `APPROVAL p41 demo-app Bash: sudo pacman -S jq (floor:sudo)` → escalate, and suggest in the reason that
   a user-space install may do ("p41 demo-app: sudo pacman -S jq? (alternative: a local binary)").
 - A child that waits overnight on a floor item is the failure this system exists to prevent: escalate
-  promptly so the user can answer from their phone, and make sure the child has other work meanwhile.
+  promptly so the user can answer, and make sure the child has other work meanwhile.
 
 ## Questions
 
@@ -46,3 +47,16 @@ Each example: the request, its category, the call, and why. Project names are il
   without services" → `orch answer q7 "sqlite (per the plan: tests run without external services)"`.
 - `ASK q8 demo-app: Should the API return 404 or 410 for deleted items?` and nothing in context decides it
   → escalate; it's a product call.
+
+## Changed code (`judge:unreviewed-code`)
+
+Your approval covers the flagged files as they are now. A later change to them is checked again, and reaches you as a
+new request if it is flagged. An open request whose code, files or input changed is announced again with its version:
+read it again, and approve it with `orch decide <id> allow --version <n>`.
+
+## Pushing (only with `[notify] push = true`)
+
+`orch decide <id> escalate` prints "Push one notification" when the user wants phone pushes as well as orchAgent's own
+notifications. Use the app's push tool: `<id> <project>: <one-line question>`. Batch: at most one push every 2 minutes;
+collect items that arrive meanwhile into the next push. `--urgent` asks and floor items blocking a session's only
+remaining work may go at once.

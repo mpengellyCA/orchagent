@@ -53,6 +53,7 @@ class ServerQueueApiTest(unittest.TestCase):
         code, items = self.call("GET", "/api/queue?status=open")
         self.assertEqual(code, 200)
         self.assertEqual([i["id"] for i in items], [p["id"]])
+        self.assertIn("touch x", items[0]["view"])
 
     def test_decide_endpoint_by_user_allows_session_scope(self):
         p = self.perm()
@@ -61,7 +62,7 @@ class ServerQueueApiTest(unittest.TestCase):
         self.assertEqual(code, 200)
         d = queue.get(self.cfg, p["id"])["decision"]
         self.assertEqual((d["behavior"], d["scope"], d["by"]), ("allow", "session", "user"))
-        self.assertEqual(mailbox.pending(self.cfg, "s1")[-1]["text"], f"[orchAgent] {p['id']} approved (session): retry it")
+        self.assertEqual(mailbox.pending(self.cfg, "s1")[-1]["text"], f"[orchAgent] {p['id']} approved (session): retry the same call")
 
     def test_decide_endpoint_floor_session_scope_rejected_400(self):
         p = self.perm("floor", "floor:push", "git push")
@@ -69,6 +70,16 @@ class ServerQueueApiTest(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn("floor", body["error"])
         self.assertEqual(queue.get(self.cfg, p["id"])["status"], "pending")
+
+    def test_a_click_on_an_older_version_is_refused(self):
+        p = self.perm("floor", "floor:push", "git push")
+        queue.revise(self.cfg, p["id"], "a file it names has changed since")
+        url = f"/api/queue/{p['id']}/decide"
+        for body in ({}, {"rev": 0}):
+            code, r = self.call("POST", url, {"behavior": "allow", "scope": "once", **body})
+            self.assertEqual(code, 400)
+            self.assertIn("read it again", r["error"])
+        self.assertEqual(self.call("POST", url, {"behavior": "allow", "scope": "once", "rev": 1})[0], 200)
 
     def test_answer_endpoint_posts_mail(self):
         q = queue.create(self.cfg, "question", "s1", "demo-app", question="A or B?")

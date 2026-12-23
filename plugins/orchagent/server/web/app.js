@@ -627,12 +627,13 @@ const ORCH_STATE = { working: ["good", "Working"], done: ["info", "Done"], block
 async function loadManaged() { MANAGED = await fetch("/api/managed").then((r) => r.json()).catch(() => []); }
 function managedState(e) {
   const lv = e.live || {}, a = e.agent || {};
-  if (e.status === "stopped") return "idle";
+  if (e.status === "stopped" || (e.kind === "tmux" && !e.running)) return "idle";
   if (lv.state === "needs_input") return "needs_input";
   if (lv.state === "busy" || a.status === "busy") return "working";
   if (lv.state === "ended" || (!a.pid && e.kind === "background")) return "idle";
   return "open";
 }
+const ownsProcess = (e) => e.kind === "background" || e.kind === "tmux"; // orchAgent started it and can stop it
 function renderManaged() {
   const el = $("#managedGrid"); if (!el) return;
   $("#managedCard").hidden = !MANAGED.length && !SREQ.some((r) => r.kind === "launch_desktop" && r.status === "queued");
@@ -644,18 +645,19 @@ function renderManaged() {
     const st = managedState(e), lv = e.live || {}, os = lv.orchState && ORCH_STATE[lv.orchState];
     const fam = projFamily(e.project);
     return `<div class="livecard mcard" data-mkey="${esc(e.key)}">
-      <div class="row">${pill(st)}<span class="muted small">${e.kind === "background" ? "background" : e.kind === "desktop" ? "desktop" : "joined"} · ${ago(lv.updatedAt || e.createdAt)}</span></div>
+      <div class="row">${pill(st)}<span class="muted small">${["background", "tmux", "desktop"].includes(e.kind) ? e.kind : "joined"} · ${ago(lv.updatedAt || e.createdAt)}</span></div>
       <div class="title">${esc(e.name)}</div>
-      <div class="muted small"><a href="#" class="fam" data-proj="${esc(e.project || "")}"><i style="background:${famColor(fam)}"></i>${esc(e.project || e.cwd)}</a> · ${esc(e.permission || "")}${e.model ? ` · ${esc(e.model)}` : ""}${e.pendingMail ? ` · <b>${e.pendingMail} message${e.pendingMail > 1 ? "s" : ""} queued</b>` : ""}</div>
+      <div class="muted small"><a href="#" class="fam" data-proj="${esc(e.project || "")}"><i style="background:${famColor(fam)}"></i>${esc(e.project || e.cwd)}</a> · ${esc(e.permission || "")}${e.autoOff ? ` · <b>auto mode isn't active: the master decides its calls</b>` : ""}${e.model ? ` · ${esc(e.model)}` : ""}${e.pendingMail ? ` · <b>${e.pendingMail} message${e.pendingMail > 1 ? "s" : ""} queued</b>` : ""}</div>
       ${lv.tool && st === "working" ? `<div class="snip">⚙ ${esc(lv.tool)}</div>` : ""}
       ${lv.needs && st === "needs_input" ? `<div class="snip">⏳ ${esc(lv.needs)}</div>` : ""}
       ${lv.orchStatus ? `<div class="orch"><span class="sev ${os ? os[0] : "info"}" style="width:8px;height:8px;display:inline-block;margin-right:6px"></span><b>${os ? os[1] : "Status"}</b> · ${esc(lv.orchStatus)} <span class="tert">${ago(lv.orchStatusAt)}</span></div>` : `<div class="snip tert">No report yet${e.prompt ? `. Task: ${esc(e.prompt.slice(0, 140))}` : ""}</div>`}
       <div class="btns">
-        ${e.rcUrl ? `<a class="rc" href="${esc(e.rcUrl)}" target="_blank" rel="noopener">📱 Remote Control ↗</a>` : e.kind === "background" && e.rc && e.status !== "stopped" ? `<span class="pill"><span class="spinner"></span>getting Remote Control link…</span>` : ""}
+        ${e.rcUrl ? `<a class="rc" href="${esc(e.rcUrl)}" target="_blank" rel="noopener">📱 Remote Control ↗</a>` : e.rcPending ? `<span class="pill"><span class="spinner"></span>getting Remote Control link…</span>` : ""}
         ${e.link ? `<a class="rc" href="${esc(e.link)}">Open in app ↗</a>` : ""}
         ${e.status !== "stopped" ? `<button class="ghost small" data-mact="message" data-key="${esc(e.key)}">✉ Message</button>
         <button class="ghost small" data-mact="pause_report" data-key="${esc(e.key)}">⏸ Pause &amp; report</button>` : ""}
-        ${e.kind === "background" && e.status !== "stopped" ? `<button class="ghost small danger" data-mact="stop" data-key="${esc(e.key)}">■ Stop</button>` : ""}
+        ${e.kind === "tmux" ? `<code>orchagent attach ${esc(e.key)}</code>` : ""}
+        ${ownsProcess(e) && e.status !== "stopped" ? `<button class="ghost small danger" data-mact="stop" data-key="${esc(e.key)}">■ Stop</button>` : ""}
         ${e.status === "stopped" || st === "idle" ? `<button class="ghost small" data-mact="forget" data-key="${esc(e.key)}">Remove</button>` : ""}
       </div></div>`;
   }).join("");
@@ -664,7 +666,7 @@ async function managedAction(key, act) {
   const e = MANAGED.find((x) => x.key === key);
   let body = {};
   if (act === "message") {
-    const text = prompt(`Message to “${e.name}”. ${e.kind === "background" ? "A busy session gets it when its current turn ends; an idle one is resumed with it." : "It's delivered at the next turn boundary."}`);
+    const text = prompt(`Message to “${e.name}”. ${e.kind === "background" ? "A busy session gets it when its current turn ends; an idle one is resumed with it." : e.kind === "tmux" ? "A busy session gets it when its current turn ends; an idle one right away, unless someone is attached to it." : "It's delivered at the next turn boundary."}`);
     if (!text || !text.trim()) return; body = { text: text.trim(), kind: "message" };
   }
   if (act === "pause_report") body = { kind: "pause_report" };
@@ -703,7 +705,7 @@ $("#lGo").onclick = async () => {
   const r = await fetch("/api/launch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const out = await r.json();
   if (!r.ok) { $("#lMsg").textContent = "⚠ " + (out.error || "failed"); $("#lGo").disabled = false; return; }
-  $("#lMsg").textContent = out.queued ? "Queued. The orchAgent master session will launch it." : `Started (${out.id}). The Remote Control link appears on its card in a few seconds.`;
+  $("#lMsg").textContent = out.queued ? "Queued. The orchAgent master session will launch it." : `Started (${out.id || out.key}).${out.rc ? " The Remote Control link appears on its card in a few seconds." : ""}`;
   $("#lPrompt").value = ""; $("#lName").value = "";
   await loadRequests(); await loadManaged(); renderManaged(); switchTab("overview");
   setTimeout(() => ($("#launchModal").hidden = true), 1600);
@@ -836,19 +838,24 @@ async function postJSON(url, body) {
   if (!r.ok) throw new Error(d.error || r.statusText);
   return d;
 }
-function itemWhat(it) {
-  if (it.type === "question") return esc(it.question || "");
-  const inp = it.input || {};
-  return `<b>${esc(it.tool)}</b> <code>${esc(inp.command || inp.file_path || JSON.stringify(inp))}</code>`;
-}
 function sessName(it) {
   const s = INV && [...(INV.sessions || []), ...(INV.otherSessions || [])].find((x) => x.cliSessionId === it.sessionId || x.id === it.sessionId);
   return s ? s.title : String(it.sessionId || "").slice(0, 8);
 }
+const VIEW_CHARS = 1500, OPENED = new Set();  // items whose full text the user opened, as id@rev
+const itemKey = (it) => `${it.id}@${Number(it.rev) || 0}`;
+function itemView(it) {  // all that an approval covers: [html, was all of it shown]
+  if (!it.view) return [`<p class="muted">This request can't be shown here: use <code>orchagent attach</code> or <code>orchagent pending</code>.</p>`, false];
+  if (it.view.length <= VIEW_CHARS || OPENED.has(itemKey(it))) return [`<pre class="pw">${esc(it.view)}</pre>`, true];
+  return [`<pre class="pw">${esc(it.view.slice(0, VIEW_CHARS))}…</pre>
+    <button class="ghost" data-open="${esc(itemKey(it))}">Show all (${it.view.length - VIEW_CHARS} more characters)</button>`, false];
+}
 function pendingCard(it) {
-  const floor = it.category === "floor";
+  const floor = ["floor", "auto"].includes(it.category);  // only the user approves it, and only once
   const unreviewed = it.rule === "judge:unreviewed-code";  // approves code as it is now: once only
   const q = it.type === "question";
+  const [html, shown] = itemView(it);
+  const off = shown ? "" : ` disabled title="Open the full text first"`;
   const opts = (it.options || []).map((o) => `<button class="ghost" data-qa="answer-opt" data-id="${esc(it.id)}" data-v="${esc(o)}">${esc(o)}${o === it.recommend ? " ★" : ""}</button>`).join(" ");
   const sev = floor ? "critical" : it.status === "escalated" ? "serious" : "info";
   return `<div class="pcard" data-id="${esc(it.id)}">
@@ -857,21 +864,17 @@ function pendingCard(it) {
       <span class="pill">${esc(it.rule || it.category || it.type)}</span>
       <span class="pill st-${esc(it.status)}">${esc(it.status)}</span>
       <span class="tert" title="${esc(it.createdAt)}">waiting ${ago(it.createdAt)}</span></div>
-    <div class="pw">${itemWhat(it)}</div>
-    ${unreviewed && it.reviewSummary ? `<div class="small">changed code: ${esc(it.reviewSummary)}</div>
-      <ul class="small tert">${(it.review || []).slice(0, 40).map((r) => `<li>${esc(r.file)}${r.line ? ":" + esc(String(r.line)) : ""} — ${esc(r.why)}${r.text ? ` <code>${esc(r.text)}</code>` : ""}</li>`).join("")}</ul>` : ""}
-    ${it.meanwhile ? `<div class="tert small">meanwhile: ${esc(it.meanwhile)}</div>` : ""}
-    ${it.escalation ? `<div class="small">why it's yours: ${esc(it.escalation.why)}</div>` : ""}
+    ${html}
     <div class="pa">${q ? `${opts} <button class="primary" data-qa="answer" data-id="${esc(it.id)}">Answer…</button>`
-      : `<button class="primary" data-qa="once" data-id="${esc(it.id)}">Approve once</button>
-         ${floor || unreviewed ? "" : `<button class="ghost" data-qa="session" data-id="${esc(it.id)}" title="Allow this exact call for the rest of the session">Approve for session</button>`}
+      : `<button class="primary" data-qa="once" data-id="${esc(it.id)}" data-rev="${Number(it.rev) || 0}"${off}>Approve once</button>
+         ${floor || unreviewed ? "" : `<button class="ghost" data-qa="session" data-id="${esc(it.id)}" data-rev="${Number(it.rev) || 0}"${off || ` title="Allow this exact call for the rest of the session"`}>Approve for session</button>`}
          <button class="ghost danger" data-qa="deny" data-id="${esc(it.id)}">Deny…</button>`}
       <span class="small qmsg"></span></div>
   </div>`;
 }
 function renderPending(force = false) {
   const open = QUEUE.filter((i) => OPEN_ST.includes(i.status));
-  const sig = JSON.stringify([open.map((i) => [i.id, i.status]), DELEGS.map((d) => d.id)]);
+  const sig = JSON.stringify([open.map((i) => [i.id, i.status, i.rev]), DELEGS.map((d) => d.id)]);
   const b = $("#pendingBadge");
   b.hidden = !open.length; b.textContent = open.length;
   if (sig === pendingSig && !force) return;
@@ -894,11 +897,13 @@ $("#tab-pending").addEventListener("click", async (e) => {
     try { await postJSON(`/api/delegations/${rv.dataset.revoke}/revoke`); } catch (err) { alert(err.message); }
     return pollPending(true);
   }
+  const all = e.target.closest("[data-open]");
+  if (all) { OPENED.add(all.dataset.open); return renderPending(true); }
   const btn = e.target.closest("[data-qa]");
   if (!btn) return;
   const id = btn.dataset.id, act = btn.dataset.qa, msg = btn.closest(".pcard").querySelector(".qmsg");
   try {
-    if (act === "once" || act === "session") await postJSON(`/api/queue/${id}/decide`, { behavior: "allow", scope: act });
+    if (act === "once" || act === "session") await postJSON(`/api/queue/${id}/decide`, { behavior: "allow", scope: act, rev: Number(btn.dataset.rev) });
     else if (act === "deny") {
       const reason = prompt(`Deny ${id}: reason and an alternative for the session`);
       if (reason === null) return;

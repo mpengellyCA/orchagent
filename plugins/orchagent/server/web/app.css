@@ -282,8 +282,7 @@ button.small { font-size: 12px; padding: 2px 8px; }
 .pendlist { display: grid; gap: 10px; }
 .pcard { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--surface-2); }
 .pcard .ph { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.pcard .pw { margin: 8px 0; word-break: break-word; }
-.pcard .pw code { font-size: 12px; }
+.pcard .pw { margin: 8px 0; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .pcard .pa { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .drow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); }
 

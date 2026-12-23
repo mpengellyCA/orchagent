@@ -3,8 +3,10 @@
 # The shipped rules (templates/policy.default.toml in the plugin) always apply and arrive with each upgrade.
 # Rules here are layered on top of them:
 #   - a rule with the same name and tool as a shipped rule replaces it
+#     (all rules with that name and tool; several of yours replace them together)
 #   - a rule with a new name is added
 #   - `disabled = true` removes the shipped rule(s) of that name (add `tool = "..."` for one tool only)
+# The shipped deny rules, floor:orch-control and floor:runs-later always stay: rules here only add to them.
 # The most severe match still wins: deny > floor > judge > allow. See the shipped file for the rule format.
 #
 # Examples:

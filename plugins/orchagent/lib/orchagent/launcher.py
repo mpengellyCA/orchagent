@@ -1,23 +1,26 @@
-"""Launch and steer managed background sessions (`claude --bg`), with Remote Control."""
+"""Launch and steer managed sessions: in tmux (see tmux_sessions), or `claude --bg` where tmux is missing."""
 import json
+import logging
 import os
 import re
+import shlex
 import subprocess
 import threading
 import time
 from pathlib import Path
 
-from . import mailbox, sessions, store
+from . import automode, config, mailbox, sessions, store, tmuxctl
 
+log = logging.getLogger(__name__)
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 RC_URL = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9_-]+")
 PERMS = ("auto", "acceptEdits", "plan", "default", "manual", "dontAsk")
-# Edits inside the project go through without a prompt; every command still reaches the gate (and the floor
-# still holds secrets and global config). Not auto: its classifier ignores approvals relayed by the master.
-DEFAULT_PERMISSION = "acceptEdits"
-NOT_TRUSTED = ("Folder not trusted yet: a background session can't answer Claude Code's trust prompt. Open it "
-               "once in Claude Code (or the desktop app) and accept the prompt, or let orchAgent trust folders "
-               "under a parent you choose: `orch setup --trust-root <folder>` (e.g. ~/Dev). Then retry.")
+# Claude Code's classifier judges ordinary calls, the gate holds the floor, and the user decides what is blocked. The
+# config can say otherwise ([sessions] permission).
+DEFAULT_PERMISSION = config.Config.session_permission
+NOT_TRUSTED = ("Nothing was started: Claude Code doesn't trust {folder} yet, and a session orchAgent starts can't answer "
+               "its trust question.{git} In a terminal, run `cd {quoted} && claude` once and accept it. Or let orchAgent trust "
+               "folders under a parent you choose: `orchagent setup --trust-root <folder>` (e.g. ~/Dev). Then retry.")
 _agents_cache = {"t": 0, "v": []}
 
 PREAMBLE = """[orchAgent] {user} launched this session from orchAgent Mission Control. You are a MANAGED session.
@@ -27,6 +30,7 @@ PREAMBLE = """[orchAgent] {user} launched this session from orchAgent Mission Co
   - `orch blocked "<need>"` only when fully stopped; `orch done "<outcome>"` when the task is finished
 - Later messages that start with "[orchAgent]" come from {user} or the master. "PAUSE & REPORT" means stop safely, report, and wait.
 - Don't push, deploy, or delete unmerged work without {user}'s OK; the gate routes those requests. Commit to a feature branch, not main, unless told otherwise.
+- You run in Claude Code's auto mode unless you were started in another. A call that its classifier blocks is sent to {user}: don't work around it, carry on with other work. When an "[orchAgent]" message says it was approved, retry the same call, even if Claude Code said that approval can't lift the block.
 - Load the orchagent:managed-session skill for the full protocol.
 
 Task from {user}:
@@ -46,7 +50,7 @@ def _claude(cfg):
 
 
 def env():
-    return {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"))}
+    return sessions.without_claude(os.environ)
 
 
 def run(cfg, args, cwd=None, timeout=60):
@@ -75,17 +79,58 @@ def _claude_json() -> Path:
     return Path.home() / ".claude.json"
 
 
+def _git_root(folder):
+    """The nearest folder with a `.git`, from this one up, or None. Read here, not asked of git, which would read the
+    configuration of a repository that nobody has trusted."""
+    return next((p for p in (folder, *folder.parents) if os.path.lexists(p / ".git")), None)
+
+
+def _main_checkout(root):
+    """The main checkout of a git worktree, `root` itself for any other repository. What the folder says of itself proves
+    nothing: the main repository has to hold the worktree's entry, and the entry has to name this folder. A bare
+    repository's worktree has no main checkout."""
+    dot_git = root / ".git"
+    try:
+        if dot_git.is_symlink() or not dot_git.is_file():
+            return root
+        prefix, _, path = dot_git.read_text().partition(":")
+        if prefix != "gitdir" or not path.strip():
+            return root
+        entry = Path(os.path.realpath(root / path.strip()))
+        # a submodule has no `commondir`
+        common = Path(os.path.realpath(entry / (entry / "commondir").read_text().strip()))
+        names = os.path.realpath(entry / (entry / "gitdir").read_text().strip())
+    except (OSError, ValueError):
+        return root
+    vouched = common.name == ".git" and entry.parent == common / "worktrees" and names == str(dot_git)
+    return common.parent if vouched else root
+
+
+def trust_folder(directory) -> Path:
+    """The folder whose trust decides for this one, which Claude Code's question is about."""
+    folder = Path(os.path.realpath(os.path.expanduser(str(directory))))  # it runs in, and records, the real path
+    root = _git_root(folder)
+    return _main_checkout(root) if root else folder
+
+
 def is_trusted(directory) -> bool:
+    """Won't Claude Code ask? Trust covers the folders below, but not a git repository in them, which has to be trusted
+    itself. A worktree goes by its main checkout. (Claude Code's documentation, "Project allow rules and workspace
+    trust"; the nested repository also seen in 2.1.356.)"""
     try:
         data = json.loads(_claude_json().read_text())
     except Exception:
         return False
     projects = data.get("projects") or {}
-    d = Path(os.path.realpath(os.path.expanduser(str(directory))))  # Claude Code runs in, and records, the real path
-    for p in (d, *d.parents):
-        if (projects.get(str(p)) or {}).get("hasTrustDialogAccepted"):
-            return True
-    return False
+    folder = Path(os.path.realpath(os.path.expanduser(str(directory))))
+    root, decides = _git_root(folder), trust_folder(folder)
+    if root is None:
+        covers = (folder, *folder.parents)
+    elif decides != root:
+        covers = (decides,)
+    else:
+        covers = [p for p in (folder, *folder.parents) if p == root or root in p.parents]
+    return any((projects.get(str(p)) or {}).get("hasTrustDialogAccepted") for p in covers)
 
 
 def may_trust(cfg, directory) -> bool:
@@ -103,10 +148,12 @@ def may_trust(cfg, directory) -> bool:
 
 def ensure_trusted(cfg, directory) -> bool:
     """Trusted in Claude Code, or made so: a folder under one of the user's trust_roots is marked trusted
-    (that folder only) in Claude Code's config, as accepting its trust prompt would. The user opted in by
-    listing the root; a managed session can't (writing orchAgent's config is a floor)."""
+    (that folder only, or the repository it belongs to if that is under one too) in Claude Code's config, as accepting
+    its trust prompt would. The user opted in by listing the root; a managed session can't (writing orchAgent's config
+    is a floor)."""
     if is_trusted(directory):
         return True
+    directory = trust_folder(directory)
     if not may_trust(cfg, directory):
         return False
     path = _claude_json()
@@ -155,25 +202,68 @@ def agents(cfg, max_age=4):
     return _agents_cache["v"]
 
 
-def _capture_rc_url(cfg, bg_id, entry_key):
-    """Remote Control's link shows up in the session's output shortly after it starts."""
-    for _ in range(30):
-        time.sleep(3)
-        try:
-            _, out = run(cfg, ["logs", bg_id], timeout=20)
-        except Exception:
-            continue
-        m = RC_URL.findall(out)
-        if m:
-            with sessions.registry(cfg) as reg:
-                for e in reg:
-                    if e.get("key") == entry_key:
-                        e["rcUrl"] = m[-1]
+RC_WINDOW = 180        # how long after a start a Remote Control link is still expected
+RC_EVERY = 10          # seconds between two looks at one session's logs
+RC_LOGS_TIMEOUT = 8
+
+
+def rc_pending(e, now) -> bool:
+    """Is a Remote Control link still to be expected for this entry: its process was started a moment ago (a
+    tmux reopen, a background wake, else the launch), and no link has been read yet."""
+    if e.get("kind") not in ("background", "tmux") or not e.get("rc") or e.get("rcUrl") or e.get("status") != "active":
+        return False
+    # not a tmux entry's wokenAt: a line typed into it sets that too, and starts no new process
+    at = e.get("openedAt") if e.get("kind") == "tmux" else e.get("wokenAt")
+    return now - (at or store.parse_ts(e.get("createdAt")) or 0) < RC_WINDOW
+
+
+class RcLinks:
+    """The watcher's reading of background sessions' links, which show up in their output shortly after a start.
+    Not left to whoever started them: a short `orch` command exits first. (A tmux session's is read off its pane.)"""
+
+    def __init__(self, cfg, clock=time.time):
+        self.cfg, self.clock = cfg, clock
+        self.tried = {}     # entry key -> when its logs were last asked for
+        self.looked = {}    # (entry key, wokenAt) -> the link its logs ended with then
+        self.thread = None  # `claude logs` may be slow: the watcher doesn't wait for it
+
+    def step(self):
+        if self.thread and self.thread.is_alive():
             return
+        now = self.clock()
+        due = [e for e in sessions.active_entries(self.cfg)
+               if e.get("kind") == "background" and e.get("id") and rc_pending(e, now)
+               and not 0 <= now - self.tried.get(e["key"], 0) < RC_EVERY]  # (the clock may step back)
+        if due:
+            self.tried.update({e["key"]: now for e in due})
+            self.thread = threading.Thread(target=self._read, args=(due,), daemon=True)
+            self.thread.start()
+
+    def _read(self, due):
+        for e in due:
+            try:
+                _, out = run(self.cfg, ["logs", e["id"]], timeout=RC_LOGS_TIMEOUT)
+                found = RC_URL.findall(out)  # the last one: the logs can still hold an earlier start's
+                # after a wake they may still end with the earlier start's: only once two looks agree
+                look = (e["key"], e.get("wokenAt"))
+                if found and (not e.get("wokenAt") or self.looked.get(look) == found[-1]):
+                    self._store(e, found[-1])
+                self.looked[look] = found[-1] if found else None
+            except Exception as ex:
+                log.warning("Remote Control link of %s: %r", e.get("key"), ex)
+
+    def _store(self, seen, url):
+        with sessions.registry(self.cfg) as reg:
+            for x in reg:
+                # not if it was woken or stopped while its logs were read
+                if x.get("key") == seen["key"] and x.get("status") == "active" and not x.get("rcUrl") \
+                        and (x.get("id"), x.get("wokenAt")) == (seen["id"], seen.get("wokenAt")):
+                    x["rcUrl"] = url
 
 
 def _start_bg(cfg, cwd, name, prompt, permission, model, rc, resume=None):
     args = ["--bg", "-n", name, "--permission-mode", permission]
+    args += automode.args(permission)
     if rc:
         args += ["--remote-control", name]
     if model:
@@ -196,23 +286,41 @@ def _start_bg(cfg, cwd, name, prompt, permission, model, rc, resume=None):
     return bg, sid
 
 
-def launch_bg(cfg, project, prompt, name=None, permission=DEFAULT_PERMISSION, model=None, rc=True):
+def launch(cfg, project, prompt, name=None, permission=None, model=None, rc=None) -> dict:
+    """Start a managed session, in tmux when it is installed. permission and rc None: as the config says."""
+    rc = cfg.remote_control if rc is None else bool(rc)
+    if tmuxctl.available():
+        from . import tmux_sessions
+        return tmux_sessions.launch(cfg, project, prompt, name, permission, model, rc)
+    return launch_bg(cfg, project, prompt, name, permission, model, rc)
+
+
+def new_entry(cfg, project, prompt, name, permission, model, rc, kind) -> dict:
+    """A registry entry for a session about to start (not registered yet). NotTrusted if it can't run there."""
     cwd = project_dir(cfg, project)
     if not ensure_trusted(cfg, cwd):
-        raise NotTrusted(NOT_TRUSTED)
-    permission = permission if permission in PERMS else DEFAULT_PERMISSION
+        folder = trust_folder(cwd)
+        raise NotTrusted(NOT_TRUSTED.format(
+            folder=folder, quoted=shlex.quote(str(folder)),
+            git=" Trust in a parent folder doesn't cover a git repository inside it." if (folder / ".git").exists() else ""))
+    permission = permission if permission in PERMS else cfg.session_permission
     name = re.sub(r"[^\w .:-]", "", (name or f"{Path(project).name} task"))[:60] or "orchAgent task"
-    key = os.urandom(5).hex()
+    return {"key": os.urandom(5).hex(), "id": None, "sessionId": None, "name": name, "project": project,
+            "cwd": str(cwd), "kind": kind, "permission": permission, "model": model, "rc": rc,
+            "prompt": prompt[:4000], "createdAt": store.now(), "status": "active", "rcUrl": None, "history": []}
+
+
+def launch_bg(cfg, project, prompt, name=None, permission=None, model=None, rc=True):
     # registered before it starts: its first hook call claims the entry (launchingAt), so it is gated from
     # the start rather than from whenever `claude agents` reports its id
-    entry = {"key": key, "id": None, "sessionId": None, "name": name, "project": project, "cwd": str(cwd),
-             "kind": "background", "permission": permission, "model": model, "rc": rc, "prompt": prompt[:4000],
-             "createdAt": store.now(), "status": "active", "rcUrl": None, "launchingAt": time.time(),
-             "history": []}
+    entry = new_entry(cfg, project, prompt, name, permission, model, rc, "background")
+    entry["launchingAt"] = time.time()
+    key = entry["key"]
     with sessions.registry(cfg) as reg:
         reg.append(entry)
     try:
-        bg, sid = _start_bg(cfg, cwd, name, preamble(cfg) + prompt.strip(), permission, model, rc)
+        bg, sid = _start_bg(cfg, Path(entry["cwd"]), entry["name"], preamble(cfg) + prompt.strip(),
+                            entry["permission"], model, rc)
     except Exception:
         forget(cfg, key)
         raise
@@ -224,8 +332,6 @@ def launch_bg(cfg, project, prompt, name=None, permission=DEFAULT_PERMISSION, mo
                     _settle_id(x, sid)
                 x["history"].append({"ts": store.now(), "event": "launched", "bg": bg})
                 entry = dict(x)
-    if rc:
-        threading.Thread(target=_capture_rc_url, args=(cfg, bg, key), daemon=True).start()
     return entry
 
 
@@ -321,13 +427,17 @@ def agent_state(cfg, entry):
 def message(cfg, key, text, kind="message", sender="user", interrupt=False):
     """Mailbox delivery. A busy session gets it at the end of its turn. An idle background session is resumed
     with the message, so it starts on it right away. With interrupt=True a busy background session is stopped
-    and resumed with the message too (the master redirecting work in progress)."""
+    and resumed with the message too (the master redirecting work in progress). A tmux session keeps running
+    either way: see tmux_sessions.deliver."""
     e = find(cfg, key)
     if not e or not e.get("sessionId"):
         raise ValueError("unknown or not-yet-started session")
     if kind == "notice":
         sender = "master"
     mailbox.post(cfg, e["sessionId"], text, sender=sender, kind=kind)
+    if e.get("kind") == "tmux":
+        from . import tmux_sessions
+        return tmux_sessions.deliver(cfg, key, interrupt=interrupt)
     if e.get("kind") != "background":
         return {"delivery": "mailbox (next turn boundary)"}
     lock = _wake_lock(cfg, key)
@@ -363,6 +473,16 @@ def _starting(cfg, e, a):
     return bool(a and a.get("pid")) or time.time() - t < START_GRACE
 
 
+def resume_cwd(cfg, e):
+    """The folder to resume a managed session in, or None (see resume_dir)."""
+    try:
+        roots = [project_dir(cfg, e.get("project"))]
+    except ValueError:
+        roots = []
+    roots += _worktrees(roots[0] if roots else e.get("cwd"))  # a session may have moved into a sibling worktree
+    return resume_dir(e["sessionId"], e["cwd"], roots, trusted=lambda p: ensure_trusted(cfg, p))
+
+
 def _deliver(cfg, key, interrupt):
     e = find(cfg, key)  # again, under the wake lock: a wake that just finished may have changed its id
     a = agent_state(cfg, e)
@@ -374,12 +494,7 @@ def _deliver(cfg, key, interrupt):
     state = sessions.live_get(cfg, e["sessionId"]).get("state") or (a or {}).get("status")
     if state == "busy" and not interrupt:
         return {"delivery": "queued; delivered when its current turn ends"}
-    try:
-        roots = [project_dir(cfg, e.get("project"))]
-    except ValueError:
-        roots = []
-    roots += _worktrees(roots[0] if roots else e.get("cwd"))  # a session may have moved into a sibling worktree
-    cwd = resume_dir(e["sessionId"], e["cwd"], roots, trusted=lambda p: ensure_trusted(cfg, p))
+    cwd = resume_cwd(cfg, e)
     if not cwd:
         # resuming from the wrong folder starts a blank session and the message is lost: leave it queued
         return {"delivery": "left in its mailbox: can't find this session's conversation to resume it "
@@ -425,6 +540,7 @@ def _wake(cfg, key, e, cwd, a, state):
                 if x.get("key") == key:
                     for f in ("launchingAt", "launchingCwd", "wokenAt", "wakeMail"):
                         x.pop(f, None)
+                    x["rcUrl"] = None  # its process was stopped
         raise
     old_ids = set()
     with sessions.registry(cfg) as reg:
@@ -445,8 +561,6 @@ def _wake(cfg, key, e, cwd, a, state):
     for old in old_ids:  # mail that reached an old id (a notice addressed by a queue item's sessionId)
         if sid:
             mailbox.move(cfg, old, sid)
-    if e.get("rc", True):
-        threading.Thread(target=_capture_rc_url, args=(cfg, bg, key), daemon=True).start()
     return {"delivery": ("interrupted and " if state == "busy" else "") + "session resumed with your message"}
 
 
@@ -454,6 +568,10 @@ def stop(cfg, key):
     e = find(cfg, key)
     if not e:
         raise ValueError("unknown session")
+    if e.get("kind") == "tmux":
+        from . import tmux_sessions
+        tmux_sessions.stop(cfg, key)
+        return {"ok": True}
     a = agent_state(cfg, e)
     if e.get("kind") == "background" and a:
         run(cfg, ["stop", a["id"]], timeout=30)
@@ -461,6 +579,7 @@ def stop(cfg, key):
         for x in reg:
             if x.get("key") == key:
                 x["status"] = "stopped"
+                sessions.release(cfg, x)
                 x.setdefault("history", []).append({"ts": store.now(), "event": "stopped"})
     return {"ok": True}
 
@@ -470,13 +589,18 @@ def forget(cfg, key):
         for x in reg:
             if x.get("key") == key:
                 x["status"] = "removed"
+                x["closing"] = x.get("kind") == "tmux"
+                sessions.release(cfg, x)
+    from . import tmux_sessions
+    tmux_sessions.close_released(cfg, key)
     return {"ok": True}
 
 
 def overview(cfg):
-    """Registry entries enriched with live hook data and `claude agents` state (for the dashboard)."""
+    """Registry entries enriched with live hook data and `claude agents` state (for the dashboard). Retired ones
+    are left out: they are no longer overseen, and show again if they join again."""
     with sessions.registry(cfg, write=False) as reg:
-        entries = [dict(e) for e in reg if e.get("status") != "removed"]
+        entries = [dict(e) for e in reg if e.get("status") not in ("removed", "retired")]
     missing = {e["desktopId"]: e for e in entries if e.get("desktopId") and not e.get("sessionId")}
     if missing:
         for cli_id, desk in sessions.desktop_cli_ids(set(missing)).items():
@@ -484,6 +608,10 @@ def overview(cfg):
     for e in entries:
         a = agent_state(cfg, e) if (e.get("sessionId") or e.get("id")) and e.get("kind") == "background" else None
         e["agent"] = {k: a.get(k) for k in ("id", "status", "state", "pid")} if a else None
+        if e.get("kind") == "tmux":
+            e["running"] = tmuxctl.exists(e["tmux"])
+        e["rcPending"] = rc_pending(e, time.time()) and e.get("running", True)
         e["live"] = sessions.live_get(cfg, e.get("sessionId")) or None
+        e["autoOff"] = automode.missing(e, e["live"] or {})
         e["pendingMail"] = len(mailbox.pending(cfg, e["sessionId"])) if e.get("sessionId") else 0
     return entries
