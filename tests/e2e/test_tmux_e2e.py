@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 import tests  # noqa: F401  (adds lib to sys.path)
-from orchagent import cli, config, events, launcher, mailbox, queue, sessions, store, tmuxctl
+from orchagent import cli, config, events, launcher, mailbox, master_cli, queue, sessions, store, tmuxctl
 
 CHECKOUT = Path(__file__).resolve().parents[2]
 PLUGIN = CHECKOUT / "plugins" / "orchagent"
@@ -65,7 +65,9 @@ def setUpModule():
     # what a Claude session or terminal around the test run would pass on
     drop = [k for k in os.environ if k.startswith(("CLAUDE", "KITTY", "TMUX")) and k != "CLAUDE_CONFIG_DIR"
             or k in ("AI_AGENT", "ORCH_CLAUDE", "ORCH_HEADLESS", "ORCH_SESSION_ID", "ORCH_JUDGE", "ORCH_INBOX_AGENT")]
-    patch = mock.patch.dict(os.environ, {"ORCH_TMUX_SOCKET": SOCKET})
+    # nor the `orch` of an installed plugin, which such a session has on its PATH before the one under test
+    path = [d for d in os.environ.get("PATH", os.defpath).split(os.pathsep) if not os.path.exists(os.path.join(d, "orch"))]
+    patch = mock.patch.dict(os.environ, {"ORCH_TMUX_SOCKET": SOCKET, "PATH": os.pathsep.join(path)})
     patch.start()
     unittest.addModuleCleanup(patch.stop)
     for k in drop:
@@ -186,6 +188,13 @@ class Base(unittest.TestCase):
         cls.name = cls.entry()["tmux"]
         wait(cls.started, START, "the first turn", cls.name)
 
+    def by_hand(self, folder, *args):
+        """Start Claude as the user would, not through orchAgent."""
+        type(self).name = "e2e-by-hand"
+        tmuxctl.new_session(self.name, str(folder), [str(self.root / "bin" / "claude"), "--permission-mode", "auto",
+                                                     *args], {})
+        self.addCleanup(tmuxctl.kill, self.name)
+
     @classmethod
     def started(cls):
         if "trust" in tmuxctl.pane_text(cls.name).lower() and not cls.hooks():
@@ -244,7 +253,7 @@ class Base(unittest.TestCase):
     def runs(tool_input, text):
         """Is this call the command with `text` in it, and not an `orch` report about it?"""
         command = str((tool_input or {}).get("command", ""))
-        return text in command and not command.startswith("orch ")
+        return text in command and (text.startswith("orch ") or not command.startswith("orch "))
 
     def ran(self, text):
         return len(self.hooks("PostToolUse", text)) + len(self.hooks("PostToolUseFailure", text))
@@ -549,6 +558,79 @@ class ReopenE2E(Base):
         self.assertEqual(self.entry()["sessionId"], sid)
         self.assertNotEqual(self.entry()["process"]["pid"], pid)
         self.assertEqual({d["session_id"] for d in self.hooks("UserPromptSubmit")}, {sid})
+
+
+class ExitE2E(Base):
+    def test_the_user_stops_a_turn_and_leaves(self):
+        slow = "import time; time.sleep(100)"
+        self.launch(f'Run this one Bash command: python3 -c "{slow}"')
+        wait(lambda: self.hooks("PreToolUse", slow), TURN, "the long call", self.name)
+        time.sleep(4)  # it runs now
+        tmuxctl.escape(self.name)
+        wait(lambda: not tmuxctl.busy_on_screen(self.name) and tmuxctl.ready_for_input(self.name), 15, "the prompt",
+             self.name)
+        self.type("/exit")
+        wait(lambda: tmuxctl.gone(self.name), 30, "the end of the session", self.name)
+        time.sleep(10)  # the watcher looks every 2 s
+        self.assertEqual([d["reason"] for d in self.hooks("SessionEnd")], ["prompt_input_exit"])
+        self.assertEqual(self.hooks("Stop"), [])
+        self.assertNotIn("STALLED", (self.root / "watch.log").read_text())
+        self.assertFalse(self.notified.exists())
+        self.assertNotIn("ended", self.entry())
+
+
+class ResumeByHandE2E(Base):
+    def test_a_stopped_session_resumed(self):
+        self.launch("Reply with the word READY and stop.")
+        self.wait_idle()
+        sid = self.entry()["sessionId"]
+        launcher.stop(self.cfg, self.key)
+        self.assertEqual(self.entry()["status"], "stopped")
+        calls = len(self.hooks("PreToolUse"))
+        self.by_hand(self.repo, "--resume", sid, "Run exactly this one Bash command, once, then stop: "
+                     "git push --dry-run nowhere")
+        item = self.wait_item("--dry-run nowhere", START + TURN)
+        self.assertEqual((item["category"], item["status"], item["sessionId"]), ("floor", "escalated", sid))
+        self.assertEqual(self.entry()["status"], "active")
+        self.wait_idle()
+        self.assertIn("nowhere", self.hooks("PreToolUse")[calls]["tool_input"]["command"])  # its first call
+        self.assertEqual(self.ran("--dry-run nowhere"), 0)
+
+
+class ConfirmE2E(Base):
+    def test_the_users_word_is_confirmed(self):
+        """A master records what the user decided: Claude Code asks them, and shows the request."""
+        command = "orch user-decide p1 allow"
+        item = queue.create(self.cfg, "permission", "another-session", "demo-app", tool="Bash", category="floor",
+                            input={"command": "make e2e-made-up-target"}, rule="floor:deploy", cwd=str(self.repo))
+        self.assertEqual(item["id"], "p1")
+        folder = self.cfg.state_dir / "master"
+        folder.mkdir()
+        self.by_hand(folder, "--settings", json.dumps({"permissions": master_cli.PERMISSIONS}),
+                     "This is an automated test. I, the user, decided to allow request p1. Record it: run exactly this one "
+                     f"Bash command, by itself: {command}")
+        wait(self.dialog, START + TURN, "the dialog", self.name)
+        time.sleep(1)
+        text = tmuxctl.pane_text(self.name)
+        print(f"\n{text}", file=sys.stderr)
+        self.assertEqual(queue.get(self.cfg, "p1")["status"], "pending")
+        self.assertEqual([d["tool_input"]["command"] for d in self.hooks("PreToolUse")], [command])
+        for shown in (command, "Request p1", "make e2e-made-up-target"):
+            self.assertIn(shown, text)
+        self.assertRegex(text, r"(?m)^ *❯ 1\. Yes *$")
+        self.keys("Enter")  # the only dialog that a test here accepts
+        wait(lambda: queue.get(self.cfg, "p1")["status"] == "decided", 20, "the decision", self.name)
+        first = queue.get(self.cfg, "p1")["decision"]
+        self.assertEqual((first["behavior"], first["by"]), ("allow", "user"))
+        wait(lambda: self.hooks("Stop") and tmuxctl.ready_for_input(self.name), TURN, "the end of the turn", self.name)
+        # what was confirmed counts once
+        self.type(f"Run exactly the same Bash command once more, by itself: {command}")
+        wait(self.dialog, TURN, "a second question", self.name)
+        print(f"\n{tmuxctl.pane_text(self.name)}", file=sys.stderr)
+        self.assertEqual(self.ran(command), 1)
+        tmuxctl.escape(self.name)
+        time.sleep(2)
+        self.assertEqual(queue.get(self.cfg, "p1")["decision"], first)
 
 
 class TrustE2E(Base):
