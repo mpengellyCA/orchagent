@@ -177,8 +177,8 @@ sessions in other modes. Don't switch a session's mode. More: `references/permis
 between messages. `orch send <key> -` reaches an idle one at once, a busy one when its turn ends, and one the user is
 looking at with their next prompt or once they leave it.
 
-- **The user wants to see or talk to a session:** give them `orchagent attach <name>` for their terminal. It is theirs;
-  don't run it.
+- **Tabs:** with Kitty, `orch launch` opens the session's tab itself: never open one. Without one, give them
+  `orchagent attach <name>`.
 - **Remote Control is off** unless the config turns it on. Launch with `--rc` when the user wants to follow that
   session from their phone or claude.ai.
 
@@ -201,8 +201,8 @@ stops with work left. Make the timing yours:
   `orch expect <key> 240 "waiting for the user to test on the TV"`.
 - `orch expect <key> --clear` drops it; the default check-ins carry on.
 - A session whose work is finished, or that another session took over, gets retired so it stops raising
-  lines: `orch retire <key> "superseded by strand-build-2"`. One in tmux ends too, once idle with
-  nobody attached.
+  lines: `orch retire <key> "superseded by strand-build-2"`. One in tmux ends too, once idle and
+  its tab unused.
 
 ## Delegations
 

@@ -424,7 +424,7 @@ def cmd_expect(cfg, a):
 
 def cmd_retire(cfg, a):
     """Master: stop overseeing a session whose work is finished or was taken over by another session. One in orchAgent's
-    tmux is ended, once it is idle and nobody is attached; others go on, and can join again."""
+    tmux is ended, once it is idle and nobody uses its tab; others go on, and can join again."""
     e = _managed(cfg, a.key)
     reason = " ".join(a.reason).strip()
     if not reason:
@@ -441,7 +441,7 @@ def cmd_retire(cfg, a):
     if e.get("kind") == "tmux":
         from . import tmux_sessions
         print("its session has ended" if tmux_sessions.close_released(cfg, e["key"]) else
-              "it is busy, or somebody is attached: it ends as soon as it is idle and nobody is")
+              "it is busy, or somebody uses its tab: it ends once it is idle and its tab wasn't used for ten minutes")
 
 
 def cmd_send(cfg, a):
@@ -474,7 +474,7 @@ def cmd_launch(cfg, a):
     except launcher.NotTrusted as ex:
         print(str(ex), file=sys.stderr)
         return 3
-    print(json.dumps({k: e.get(k) for k in ("key", "id", "tmux", "sessionId", "name", "project", "cwd")}, indent=1))
+    print(json.dumps({k: e.get(k) for k in ("key", "id", "tmux", "sessionId", "name", "project", "cwd", "tab")}, indent=1))
 
 
 def cmd_attach(cfg, a):

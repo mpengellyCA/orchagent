@@ -23,6 +23,7 @@ STOP_SECONDS = 10       # how long Claude may take to shut down
 INTERRUPT_SECONDS = 5   # how long Escape may take to bring the prompt back
 LOCK_SECONDS = 10
 CLOSE_SECONDS = 7200
+READ_SECONDS = 600      # how long a retired session stays open after the user last used its tab
 AWAY_SECONDS = 30       # without input this long, a tab that isn't focused is one the user left open
 STUCK_SECONDS = 300     # how long mail may wait for an idle session whose prompt isn't free
 TRUST = "Claude Code asks whether to trust the folder it was started in, and only the user can answer that"
@@ -85,9 +86,22 @@ def launch(cfg, project, prompt, name, permission, model, rc) -> dict:
         except Exception:
             launcher.forget(cfg, e["key"])
             raise
-        return _update(cfg, e["key"], "launched")
+        e = _update(cfg, e["key"], "launched")
     finally:
         lock.close()
+    return {**e, "tab": _open_tab(cfg, e)}
+
+
+def _open_tab(cfg, e) -> bool:
+    """A session that starts to work opens in a tab, which leaves the focus where it is. Nothing depends on it."""
+    if cfg.open_tabs != "auto":
+        return False
+    from . import kitty  # it needs this module
+    try:
+        return kitty.open_tab(cfg, e)
+    except Exception as ex:
+        log.warning("tab for %s: %r", e.get("key"), ex)
+        return False
 
 
 def reopen(cfg, key, with_line: bool) -> bool:
@@ -194,7 +208,10 @@ def _deliver(cfg, key, interrupt, answered, flushing):
         if flushing and (pending_turn or not active):
             return "left in its mailbox: its tmux session is gone"
         why = _reopen(cfg, e, True)
-        return f"left in its mailbox: {why}" if why else "session reopened to read it"
+        if why:
+            return f"left in its mailbox: {why}"
+        _open_tab(cfg, e)
+        return "session reopened to read it"
     if e.get("trustAsked"):
         return "queued; Claude Code asks first whether to trust its folder"  # Escape would answer that with "no"
     if pending_turn:
@@ -228,6 +245,12 @@ def _user_there(p, now):
     """Is the user looking at the session, or using it until a moment ago? A tab left open in the background isn't
     in the way. When tmux doesn't say, they may be."""
     return not p.known or p.focused or p.attached and now - p.input_at < AWAY_SECONDS
+
+
+def _tab_in_use(p, now, quiet):
+    """Would closing the session take it from the user? They look at it, or used it less than `quiet` seconds ago. Each
+    session has a tab, so one that is merely open doesn't keep it."""
+    return not p.known or p.popup or p.focused or p.attached and now - p.input_at < quiet
 
 
 def _in_turn(live, now):
@@ -368,7 +391,7 @@ def _read_rc_url(cfg, e):
 
 
 def close_idle(cfg, now: float) -> list[str]:
-    """Close sessions that reported done and have been idle for two hours with nobody attached. They stay active:
+    """Close sessions that reported done and have been idle for two hours, in which nobody used them. They stay active:
     the next message reopens the conversation. Returns the keys closed. Also ends retired and removed ones (close_released)."""
     closed = []
     for e in sessions.entries(cfg):
@@ -384,7 +407,8 @@ def close_idle(cfg, now: float) -> list[str]:
             continue
         try:
             e = launcher.find(cfg, e["key"])  # it may have been stopped, reopened or switched meanwhile
-            if e.get("status") == "active" and _finished(cfg, e, now) and tmuxctl.exists(e["tmux"]) and not tmuxctl.presence(e["tmux"]).attached:
+            if e.get("status") == "active" and _finished(cfg, e, now) and tmuxctl.exists(e["tmux"]) and \
+                    not _tab_in_use(tmuxctl.presence(e["tmux"]), now, CLOSE_SECONDS):
                 tmuxctl.kill(e["tmux"])
                 _update(cfg, e["key"], "closed (done and idle)")
                 closed.append(e["key"])
@@ -465,7 +489,7 @@ def reopens(e) -> bool:
 
 
 def close_released(cfg, key) -> bool:
-    """End a session that was retired or removed, if it is idle and nobody is attached: has it ended? If not, close_idle
+    """End a session that was retired or removed, if it is idle and nobody uses its tab: has it ended? If not, close_idle
     tries again."""
     lock = _lock(cfg, key, wait=False)
     if lock is None:
@@ -476,8 +500,8 @@ def close_released(cfg, key) -> bool:
             return False
         if not tmuxctl.gone(e["tmux"]):
             p = tmuxctl.presence(e["tmux"])
-            if _turn_pending(cfg, e) or _in_turn(sessions.live_get(cfg, e["sessionId"]), now) or p.attached or p.popup or \
-                    not p.known or tmuxctl.busy_on_screen(e["tmux"]) or not tmuxctl.ready_for_input(e["tmux"]):
+            if _turn_pending(cfg, e) or _in_turn(sessions.live_get(cfg, e["sessionId"]), now) or \
+                    _tab_in_use(p, now, READ_SECONDS) or tmuxctl.busy_on_screen(e["tmux"]) or not tmuxctl.ready_for_input(e["tmux"]):
                 return False
             tmuxctl.kill(e["tmux"])
         _update(cfg, key, "closed", lambda x: x.pop("closing", None))

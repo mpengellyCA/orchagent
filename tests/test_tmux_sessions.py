@@ -16,7 +16,7 @@ from unittest import mock
 
 from tests.helpers import TempConfig
 from tests.test_cli import ORCH, run_cli
-from orchagent import attention, cli, events, gate, launcher, mailbox, queue, relay, sessions, store, tmux_sessions, tmuxctl
+from orchagent import attention, cli, events, gate, kitty, launcher, mailbox, queue, relay, sessions, store, tmux_sessions, tmuxctl
 
 LINE = tmuxctl.LINE
 KEY = "k123456789"
@@ -107,6 +107,10 @@ class FakeTmux:
 
     def set_status(self, name, text):
         self.status = text
+
+    def show_popup(self, name, argv):
+        self.actions.append(("popup", name, argv))
+        return True
 
 
 class FakeTime:
@@ -892,18 +896,57 @@ class LifeCycleTest(SessionBase):
     def test_close_idle_keeps_sessions_in_use(self):
         def mail(): self.post()
         def item(): queue.create(self.cfg, "question", SID, "demo-app", question="?")
-        def attached(): self.tmux.client = True
+        def looked_at(): self.tmux.client, self.tmux.focus = True, True
+        def used(): self.tmux.client, self.tmux.focus, self.tmux.input_at = True, False, self.clock.now - 7190
         def unknown(): self.tmux.known = False
         def recent(): self.finished(age=7190)
         def not_done(): self.finished(kind="status")
         def busy(): self.live(age=7201, state="busy")
         def no_report(): self.live(age=7201, reports=[])
-        for unmet in (recent, not_done, busy, no_report, attached, unknown, mail, item):  # the last two stay
+        for unmet in (recent, not_done, busy, no_report, looked_at, used, unknown, mail, item):  # the last two stay
             with self.subTest(unmet.__name__):
                 self.tmux.client, self.tmux.known = False, True
                 self.finished()
                 unmet()
                 self.assertEqual((self.close(), self.tmux.did("kill")), ([], []))
+
+    def test_a_tab_left_open_keeps_no_finished_session(self):
+        self.finished()
+        self.tmux.client, self.tmux.focus, self.tmux.input_at = True, False, self.clock.now - 7210
+        self.assertEqual(self.close(), [KEY])
+
+    def test_a_tab_left_open_keeps_no_retired_session(self):
+        self.live(state="idle", turnStartedAt=store.now(), turnEndedAt=store.now())
+        with sessions.registry(self.cfg) as reg:
+            reg[0].update(status="retired", closing=True)
+        self.tmux.client, self.tmux.focus = True, False
+        for age, focus, ends in ((590, False, False), (610, True, False), (610, False, True)):
+            self.tmux.input_at, self.tmux.focus = self.clock.now - age, focus
+            with mock.patch.object(tmux_sessions, "_turn_pending", return_value=False), \
+                    mock.patch.object(tmux_sessions, "_in_turn", return_value=False):
+                self.assertEqual(tmux_sessions.close_released(self.cfg, KEY), ends, (age, focus))
+
+    def test_a_session_that_starts_to_work_opens_in_a_tab(self):
+        with mock.patch.object(kitty, "open_tab", return_value=True) as tab, \
+                mock.patch.object(launcher, "ensure_trusted", return_value=True):
+            (self.t.root / "Projects" / "demo-app").mkdir(parents=True, exist_ok=True)
+            e = tmux_sessions.launch(self.cfg, "demo-app", "go", None, None, None, False)
+            self.assertTrue(e["tab"])
+            self.assertEqual(tab.call_args.args[1]["key"], e["key"])
+            tab.side_effect = OSError("boom")  # Kitty is no reason for a launch to fail
+            self.assertFalse(tmux_sessions.launch(self.cfg, "demo-app", "go", None, None, None, False)["tab"])
+            tab.reset_mock(side_effect=True)
+            self.tmux.alive = False
+            tmux_sessions.reopen(self.cfg, KEY, with_line=False)  # `orch attach`: that is a terminal already
+            tab.assert_not_called()
+            self.tmux.alive = False
+            launcher.message(self.cfg, KEY, "one more thing")
+            tab.assert_called_once()
+            tab.reset_mock()
+            for mode in ("needed", "off"):
+                cfg = type(self.cfg)(**{**vars(self.cfg), "open_tabs": mode})
+                self.assertFalse(tmux_sessions.launch(cfg, "demo-app", "go", None, None, None, False)["tab"])
+            tab.assert_not_called()
 
     def test_close_idle_leaves_a_session_just_reopened(self):
         self.finished()  # its hooks haven't run yet, and the user is about to attach
@@ -953,7 +996,7 @@ class LifeCycleTest(SessionBase):
                     out = end()
                     self.assertEqual(self.tmux.alive, bool(use))
                     if out:
-                        self.assertIn("it ends as soon as" if use else "has ended", out)
+                        self.assertIn("it ends once" if use else "has ended", out)
                     self.close()
                     self.assertEqual(self.tmux.alive, bool(use))
                     self.tmux.client, self.tmux.known, self.tmux.ready, self.tmux.busy = False, True, True, False

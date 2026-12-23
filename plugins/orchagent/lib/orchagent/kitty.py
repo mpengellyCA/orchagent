@@ -1,4 +1,4 @@
-"""Open tabs in the user's Kitty, from the watcher: a service, without a terminal's environment."""
+"""Open tabs in the user's Kitty, also from the watcher: a service, without a terminal's environment."""
 import json
 import logging
 import os

@@ -302,6 +302,31 @@ class BringTest(Base):
         self.assertEqual(self.statuses, [("orch-k1", f"{p} needs you: F8")])
         self.assertEqual((self.tabs, self.sent), ([], []))
 
+    def test_a_request_opens_on_top_of_a_tab_in_the_background(self):
+        self.tmux.clients.add("orch-k1")
+        self.escalate(self.ask("red or blue?"))
+        self.step()
+        self.step(5)
+        self.assertEqual([(a[1], a[2][-1]) for a in self.tmux.did("popup")], [("orch-k1", "request")])  # once
+        self.assertEqual((self.tabs, len(self.sent)), ([], 1))
+        self.report("blocked", "need a key")  # nothing to answer in a request screen
+        self.step(100)
+        self.assertEqual((len(self.tmux.did("popup")), len(self.sent)), (1, 2))
+
+    def test_no_popup_where_one_is_open_or_the_user_looks(self):
+        self.tmux.clients.add("orch-k1")
+        self.tmux.popup = True
+        self.escalate(self.ask("red or blue?"))
+        self.step()
+        self.tmux.popup = False
+        self.look("orch-k1")
+        self.escalate(self.ask("one or two?"))
+        self.step(10)
+        self.tmux.focused = set()
+        for later in (20, 200):  # they saw it in the status bar and left: a notification, nothing on top
+            self.step(later)
+        self.assertEqual((self.tmux.did("popup"), len(self.sent)), ([], 2))
+
     def test_status_after_the_tab_is_attached_and_for_several(self):
         p = self.item()
         self.escalate(p)

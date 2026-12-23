@@ -48,6 +48,10 @@ class ConfigTest(unittest.TestCase):
         cfg = config.load(self.write('user_name = "alice"\n[notify]\npush = true\n'))
         self.assertIs(cfg.push, True)
 
+    def test_open_tabs_needed(self):
+        cfg = config.load(self.write('user_name = "alice"\n[terminal]\nopen_tabs = "needed"\n'))
+        self.assertEqual(cfg.open_tabs, "needed")
+
     def test_bad_open_tabs(self):
         with self.assertRaises(config.NotConfigured):
             config.load(self.write('user_name = "alice"\n[terminal]\nopen_tabs = "maybe"\n'))

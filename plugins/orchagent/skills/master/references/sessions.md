@@ -44,7 +44,7 @@ session reaches the prompt all the same, you get `NEEDS_INPUT` about it: it hasn
 
 ## Sessions in tmux
 
-- A session that reported `done` and then sat idle for two hours with nobody attached is closed. It stays managed: the
+- A session that reported `done` and then sat idle for two hours, its tab unused, is closed, and its tab with it. It stays managed: the
   next message reopens the conversation, and so does `orch attach`.
 - Nothing is typed while the user is looking at the session or used it in the last 30 seconds, nor over a draft or an open dialog. Mail that waits five minutes for an
   idle session because of a dialog or draft is brought to the user.
