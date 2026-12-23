@@ -38,7 +38,8 @@ The master runs in <state_dir>/master. Claude Code asks once whether you trust t
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] and argv[0] in (*SESSION_COMMANDS, *confirm.VERBS):  # (those check it themselves)
+    # (the user's verbs check it themselves; setup is what a session tells the user to run, perhaps with `!`)
+    if argv[:1] and argv[0] in (*SESSION_COMMANDS, *confirm.VERBS, "setup"):
         return _passthrough(argv)
     if sessions.in_claude():
         print("orchagent: this shell belongs to a Claude session; run it in your own terminal.", file=sys.stderr)
@@ -94,6 +95,7 @@ def start(cfg, resume, force, extra):
         print(f"orchagent: can't find `{launcher._claude(cfg)}`. Install Claude Code, or set claude_bin in "
               f"{cfg.path}.", file=sys.stderr)
         return 2
+    cfg = cli.offer_trust(cfg)  # an older setup didn't ask, and the master couldn't start sessions
     if policy.kept(cfg):
         print(f"orchagent: note: {policy.kept_text(cfg)}", file=sys.stderr)
     folder = Path(cfg.state_dir) / "master"

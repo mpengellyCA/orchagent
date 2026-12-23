@@ -1,4 +1,6 @@
 """trust_roots: orchAgent may mark a folder trusted in Claude Code, only under parents the user listed."""
+import contextlib
+import io
 import json
 import os
 import stat
@@ -8,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests.helpers import TempConfig
-from orchagent import config, launcher, sessions
+from orchagent import cli, config, launcher, sessions
 
 
 class TrustRootsTest(unittest.TestCase):
@@ -74,6 +76,90 @@ class TrustRootsTest(unittest.TestCase):
         with TempConfig() as t:
             cfg = config.load(config.write_default(t.root / "c3.toml", trust_roots=["~/Dev"]))
             self.assertEqual(cfg.trust_roots, [Path(os.path.expanduser("~/Dev"))])
+
+
+class OfferTrustTest(unittest.TestCase):
+    """Setup, and the start of the master after an older setup, ask once whether orchAgent may trust the projects."""
+
+    def setUp(self):
+        t = TempConfig()
+        self.t = t.__enter__()
+        self.addCleanup(t.__exit__)
+        self.home = Path(os.path.realpath(self.t.root)) / "home"
+        self.dev = self.home / "Dev"
+        (self.dev / "app" / ".git").mkdir(parents=True)
+        (self.home / ".claude.json").write_text('{"projects": {}}')
+        self.path = config.write_default(self.home / "c.toml", state_dir=str(self.home / "state"), port=7777,
+                                         workspace_roots=[str(self.dev)], push=True)
+        for p in (mock.patch.object(Path, "home", return_value=self.home),
+                  mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "", "ORCH_CONFIG": str(self.path)}),
+                  mock.patch.object(sessions, "in_claude", side_effect=lambda: self.claude)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.claude = False
+
+    def offer(self, answer, tty=True):
+        """(the config after it, was it asked)"""
+        with mock.patch("sys.stdin") as i, mock.patch("sys.stdout") as o, mock.patch("builtins.input") as ask:
+            i.isatty.return_value = o.isatty.return_value = tty
+            ask.side_effect = answer if isinstance(answer, type) else [answer]
+            return cli.offer_trust(config.load(self.path)), ask.called
+
+    def test_yes_lets_a_new_repository_start(self):
+        with self.assertRaises(launcher.NotTrusted) as e:
+            launcher.new_entry(config.load(self.path), "app", "go", None, None, None, False, "tmux")
+        self.assertIn(f"--trust-root {self.dev}`", str(e.exception))
+        for answer in ("", "Y", "yes"):
+            config.write_default(self.path, state_dir=str(self.home / "state"), port=7777,
+                                 workspace_roots=[str(self.dev)], push=True)
+            cfg, asked = self.offer(answer)
+            self.assertTrue(asked)
+            self.assertEqual(cfg.trust_roots, [self.dev])
+            self.assertEqual((cfg.port, cfg.push), (7777, True))  # the rest is kept
+        self.assertEqual(launcher.new_entry(cfg, "app", "go", None, None, None, False, "tmux")["cwd"], str(self.dev / "app"))
+        self.assertFalse(self.offer("n")[1])  # answered
+
+    def test_no_is_kept_and_no_answer_is_asked_again(self):
+        for silent in (EOFError, KeyboardInterrupt, "what?"):
+            cfg, asked = self.offer(silent)
+            self.assertTrue(asked)
+            self.assertEqual(cfg.trust_roots, [])
+        self.assertEqual(self.offer("n")[0].trust_roots, [])
+        self.assertFalse(self.offer("y")[1])
+
+    def test_nobody_is_asked_without_a_terminal_or_under_claude(self):
+        self.assertFalse(self.offer("y", tty=False)[1])
+        self.claude = True
+        self.assertFalse(self.offer("y")[1])
+
+    def test_home_itself_is_never_offered(self):
+        config.write_default(self.path, state_dir=str(self.home / "state"), workspace_roots=[str(self.home), "/"])
+        self.assertFalse(self.offer("y")[1])
+
+    def setup_says(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main(["setup", "--no-command", *args])
+        return out.getvalue(), config.load(self.path)
+
+    def test_setup_says_when_nothing_is_trusted(self):
+        out, _ = self.setup_says()
+        self.assertIn(f"orchagent setup --trust-root {self.dev}", out)
+        self.assertEqual(self.setup_says("--no-trust-roots")[1].trust_roots, [])
+        self.assertFalse(self.offer("y")[1])
+        out, cfg = self.setup_says("--trust-root", str(self.dev))
+        self.assertEqual(cfg.trust_roots, [self.dev])
+        self.assertNotIn("trust roots: none", out)
+
+    def test_a_project_given_as_a_path(self):
+        cfg, _ = self.offer("y")
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            for given in ("app", "~/Dev/app", str(self.dev / "app"), str(self.dev / "app") + "/"):
+                e = launcher.new_entry(cfg, given, "go", None, None, None, False, "tmux")
+                self.assertEqual((e["project"], e["cwd"], e["name"]), ("app", str(self.dev / "app"), "app task"))
+            for given in ("~", "/etc", str(self.dev), str(self.dev / ".." / "state"), str(self.dev / "missing")):
+                with self.assertRaises(ValueError):
+                    launcher.new_entry(cfg, given, "go", None, None, None, False, "tmux")
 
 
 def git(*args):

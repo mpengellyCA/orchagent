@@ -5,13 +5,17 @@ description: Use when orchAgent isn't set up on this machine (`orch` says "run `
 
 # First-run setup on a machine
 
-1. Ask the user two things (offer the defaults):
+1. Ask the user three things (offer the defaults):
    - the name sessions should use for them (e.g. "alice");
    - their workspace roots: the folders that hold their projects (e.g. `~/Projects`). Sessions under these
-     report live state to orchAgent.
+     report live state to orchAgent;
+   - whether orchAgent may trust those folders in Claude Code (`--trust-root <root>`; recommended if the projects
+     are their own). Without it, orchAgent can only start sessions where they accepted Claude Code's trust question
+     themselves, and each new repository needs that again. Trust lets a project's own settings and hooks run.
+     If they say no, pass `--no-trust-roots`.
 2. Run:
    ```
-   orch setup --user-name "<name>" --workspace <root> [--workspace <root2>] [--state-dir <dir>] [--policy-dir <dir>]
+   orch setup --user-name "<name>" --workspace <root> --trust-root <root> [--workspace <root2>] [--state-dir <dir>] [--policy-dir <dir>]
    ```
    It writes `~/.config/orchagent/config.toml` (or `$ORCH_CONFIG`) and a `<policy_dir>/policy.toml` for the
    user's own rules, and installs the `orchagent` command in `~/.local/bin` (`--no-command` skips that).

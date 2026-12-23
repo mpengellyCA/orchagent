@@ -110,7 +110,7 @@ decides what would go to the classifier.
 |---|---|---|
 | `user_name` | your login name | how sessions refer to you |
 | `workspace_roots` | `["~/Projects"]` | sessions under these report live state |
-| `trust_roots` | `[]` | folders under these may be marked trusted in Claude Code |
+| `trust_roots` | `[]` | folders under these are marked trusted in Claude Code when a session is started there; `orchagent setup` asks |
 | `state_dir` | `~/.local/share/orchagent` | orchAgent's state |
 | `policy_dir` | `state_dir` | holds `policy.toml` and `delegations.json` |
 | `port` | `7420` | dashboard port |

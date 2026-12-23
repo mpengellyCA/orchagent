@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.1 (2026-12-23)
+
+### Fixed
+
+- Setup never asked whether orchAgent may trust your projects, so since 0.3.0 the master couldn't start sessions in
+  repositories whose trust question you hadn't accepted yourself. `orchagent setup` now asks, and so does `orchagent`
+  if an earlier setup didn't. Your answer is kept. `--trust-root <folder>` and `--no-trust-roots` answer it directly.
+- `! orchagent setup …` works inside a Claude session. It was refused there, although the message about an untrusted
+  folder told you to run it.
+- That message names the folder to allow.
+- `orch launch` also takes a project as a path (`~/Dev/my-app`), not only by its name under the workspace root.
+
 ## 0.3.0 (2026-12-22)
 
 ### Added

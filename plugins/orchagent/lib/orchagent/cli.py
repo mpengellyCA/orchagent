@@ -3,6 +3,7 @@ import argparse
 import functools
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -565,8 +566,15 @@ def cmd_service(cfg, a):
 
 # ---------------------------------------------------------------- setup
 
-def cmd_setup(a):
-    path = config.default_path()
+TRUST_QUESTION = """
+Claude Code asks for each new folder whether you trust it. A session that orchAgent starts can't answer that, so
+without your OK it only starts where you accepted the question yourself. Trusting a folder lets its own Claude
+settings, hooks and tools run: say yes if you trust what is in {roots}.
+Let orchAgent start sessions in every folder there, new ones too? [Y/n] """
+
+
+def _config_values(path):
+    """The values of an existing config, for config.write_default."""
     vals = {}
     if path.exists():
         try:
@@ -581,6 +589,33 @@ def cmd_setup(a):
                 print(f"orch: {warning}", file=sys.stderr)
         except Exception:
             pass
+    return vals
+
+
+def offer_trust(cfg):
+    """Ask the user, at a terminal and until they answer, whether orchAgent may trust their workspace roots. The
+    config to go on with."""
+    from . import launcher
+    roots, declined = launcher.untrusted_roots(cfg), cfg.state_dir / "trust-declined"
+    if not roots or cfg.trust_roots or declined.exists() or sessions.in_claude() or \
+            not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return cfg
+    try:
+        answer = input(TRUST_QUESTION.format(roots=" and ".join(roots))).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return cfg
+    if answer in ("", "y", "yes"):
+        config.write_default(cfg.path, **{**_config_values(Path(cfg.path)), "trust_roots": roots})
+        return config.load(cfg.path)
+    if answer in ("n", "no"):
+        store.write(declined, {"at": store.now(), "roots": roots})
+    return cfg
+
+
+def cmd_setup(a):
+    path = config.default_path()
+    vals = _config_values(path)
     old_state = config._p(vals["state_dir"]) if vals.get("state_dir") else None
     if a.user_name:
         vals["user_name"] = a.user_name
@@ -603,6 +638,13 @@ def cmd_setup(a):
     for d in ("live", "mailbox", "queue"):
         (cfg.state_dir / d).mkdir(parents=True, exist_ok=True)
     cfg.policy_dir.mkdir(parents=True, exist_ok=True)
+    declined = cfg.state_dir / "trust-declined"
+    if a.no_trust_roots:
+        store.write(declined, {"at": store.now()})
+    elif a.trust_root:
+        declined.unlink(missing_ok=True)
+    else:
+        cfg = offer_trust(cfg)
     pol = cfg.policy_dir / "policy.toml"
     if not pol.exists() or policy.is_untouched_copy(pol):
         # your changes only: the shipped rules are layered underneath and arrive with each upgrade
@@ -610,8 +652,15 @@ def cmd_setup(a):
     print(f"orchAgent config written to {path}\n  user: {cfg.user_name}\n  workspaces: "
           f"{', '.join(map(str, cfg.workspace_roots))}\n  state: {cfg.state_dir}\n  policy: {pol}")
     if cfg.trust_roots:
-        print(f"  trust roots: {', '.join(map(str, cfg.trust_roots))} (background sessions launched in a folder "
-              "under these are marked trusted in Claude Code)")
+        print(f"  trust roots: {', '.join(map(str, cfg.trust_roots))} (folders under these are marked trusted in "
+              "Claude Code when a session is started there)")
+    else:
+        from . import launcher
+        roots = launcher.untrusted_roots(cfg)
+        if roots:
+            print("  trust roots: none. orchAgent can only start sessions in folders whose trust question you accepted "
+                  "in Claude Code.\n    To allow it in all your projects: orchagent setup "
+                  + " ".join(f"--trust-root {shlex.quote(r)}" for r in roots))
     if not a.no_command:
         from . import master_cli
         print(master_cli.install_command(cfg, old_state))
