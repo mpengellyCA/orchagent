@@ -10,6 +10,10 @@
 - An open tab no longer keeps a finished session running. One that is done closes after two hours in which you didn't
   use it, a retired one after ten minutes, and never while you look at it.
 
+- Feedback on what a session proposed is no longer recorded as your answer: the master passes it on and leaves the
+  question open until you clearly say yes or no.
+- The prompt that confirms what the master records in your name starts with what Yes does. The request follows.
+
 ### Fixed
 
 - Setup never asked whether orchAgent may trust your projects, so since 0.3.0 the master couldn't start sessions in

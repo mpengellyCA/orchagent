@@ -79,7 +79,8 @@ session, `q` leaves it for later. A question takes an option number, or `t` to t
 for its first second. You can also use the dashboard.
 
 Or tell the master. It records what you said with `orch user-decide` or `orch user-answer`. orchAgent then asks
-you to confirm it, in a prompt that shows the request and the words to be recorded. This guards against the
+you to confirm it, in a prompt that says what Yes does and shows the request. Feedback isn't recorded as a decision:
+the master passes it on, and the request stays open until you say yes or no. The prompt guards against the
 master's mistakes. It is not a barrier against a process that works around it on purpose.
 
 ## What gets checked
