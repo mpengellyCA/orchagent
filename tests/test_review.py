@@ -428,8 +428,9 @@ class ReviewTest(unittest.TestCase):
         rv, checked = self.slow_check(*lines)
         self.assertNotIn("incomplete", rv)
         self.assertEqual(sorted(checked), sorted(lines))  # each once, though the file has them three times
-        self.assertEqual([(r["line"], r["why"]) for r in rv["report"]],
-                         [(n + i, why) for n in (1, 6, 11) for i, why in ((0, "runs a process"), (4, "floor:push"))])
+        found = [(n + i, why) for n in (1, 6, 11) for i, why in ((0, "runs a process"), (4, "floor:push"))]
+        self.assertEqual(rv["flagged"], len(found))  # every occurrence counts
+        self.assertEqual([(r["line"], r["why"]) for r in rv["report"]], found[:review.FILE_ENTRIES])
 
     def test_a_check_too_long_for_both_tries_is_still_refused(self):
         rv, _ = self.slow_check(*(f"x{i} = {i}" for i in range(10)))
