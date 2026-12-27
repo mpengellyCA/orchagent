@@ -409,6 +409,32 @@ class ReviewTest(unittest.TestCase):
             review.check_run(self.cfg, None, "/x", "pytest")
         self.assertEqual(run.call_count, 1)
 
+    def slow_check(self, *lines):
+        """check_run() of a file with these lines, three times over, when one line takes a second to check: what it
+        returned and the lines it checked."""
+        self.write("tests/test_a.py", "\n".join(lines * 3) + "\n")
+        now, checked, real = [0.0], [], review._floor_hits
+
+        def slow(rules, text):
+            now[0] += 1
+            checked.append(text)
+            return real(rules, text)
+        with mock.patch.object(review.time, "monotonic", lambda: now[0]), mock.patch.object(review, "_floor_hits", slow):
+            rv = review.check_run(self.cfg, sessions.entries(self.cfg)[0], str(self.repo), "pytest")
+        return rv, checked
+
+    def test_a_second_try_goes_on_where_the_first_ran_out_of_time(self):
+        lines = ("import subprocess", "a = 1", "b = 2", "c = 3", 'd = "git push"')  # more seconds than one try has
+        rv, checked = self.slow_check(*lines)
+        self.assertNotIn("incomplete", rv)
+        self.assertEqual(sorted(checked), sorted(lines))  # each once, though the file has them three times
+        self.assertEqual([(r["line"], r["why"]) for r in rv["report"]],
+                         [(n + i, why) for n in (1, 6, 11) for i, why in ((0, "runs a process"), (4, "floor:push"))])
+
+    def test_a_check_too_long_for_both_tries_is_still_refused(self):
+        rv, _ = self.slow_check(*(f"x{i} = {i}" for i in range(10)))
+        self.assertEqual(rv, {"incomplete": "it took too long"})
+
     @contextlib.contextmanager
     def unfinished(self):
         """The check of the changed code doesn't finish."""
