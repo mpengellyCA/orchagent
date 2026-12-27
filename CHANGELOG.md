@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The check of changed code no longer gives up on a repository with large lock files or generated schemas, or on one
+  whose first commit came after the session started. It checks a line that occurs many times once, and its second try
+  goes on where the first ran out of time. No line is skipped, and a check that doesn't finish still refuses the run.
+
 ## 0.3.1 (2026-12-23)
 
 ### Changed

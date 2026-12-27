@@ -291,6 +291,14 @@ def _floor_hits(rules, text):
     return hits
 
 
+def _line_reasons(rules, text, known):
+    """(the first floor or deny rule, the first of CAPS) that a line matches, or None for each. `known` remembers them
+    by the line's whole text: lock files and generated schemas repeat most of their lines."""
+    if text not in known:
+        known[text] = (next(iter(_floor_hits(rules, text)), None), next((w for w, rx in CAPS if rx.search(text)), None))
+    return known[text]
+
+
 def _scripts(text):
     try:
         s = json.loads(text).get("scripts") or {}
@@ -351,10 +359,12 @@ def _reasons(report):
     return sorted({w if w.startswith(("floor:", "deny:")) else w.split(":")[0] for w in whys})
 
 
-def check(cfg, entry, cwd, project=None, branch=None):
+def check(cfg, entry, cwd, project=None, branch=None, reasons=None):
     """None when the code this run would execute passes the guards; else a dict with what was flagged
     (report), the content hashes an approval would cover (hashes), the repo (common), and the commit that an approval
-    makes the starting point there, if that was lost (baselines). Only "incomplete", why, if the check didn't finish."""
+    makes the starting point there, if that was lost (baselines). Only "incomplete", why, if the check didn't finish.
+    `reasons`: what an earlier try found for each line (_line_reasons), so that this one gets further."""
+    reasons = {} if reasons is None else reasons
     deadline = time.monotonic() + BUDGET
     left = lambda: deadline - time.monotonic()  # noqa: E731
     r = _repo(cwd) if cwd and os.path.isdir(cwd) else None
@@ -516,13 +526,9 @@ def check(cfg, entry, cwd, project=None, branch=None):
                             if v.category != "allow":
                                 flag(n, f"command not allowed ({v.rule})", ln, t)
                                 continue
-                for name in _floor_hits(rules, t):
-                    flag(n, name, ln, t)
-                    break
-                for why, rx in CAPS:
-                    if rx.search(t):
+                for why in _line_reasons(rules, t, reasons):
+                    if why:
                         flag(n, why, ln, t)
-                        break
             if len(report) == before:
                 clean[n] = hashes.pop(n)
         incomplete = None
@@ -651,24 +657,24 @@ def run_targets(cfg, cwd, command, project=None, branch=None):
 def check_run(cfg, entry, cwd, command, project=None, branch=None):
     """check() for every place this command's runs execute code (see run_targets), merged. One that doesn't finish is
     tried once more, if the hook has the time (its watchdog waits 8 s)."""
-    began = time.monotonic()
-    rv = _check_run(cfg, entry, cwd, command, project, branch)
+    began, reasons = time.monotonic(), {}
+    rv = _check_run(cfg, entry, cwd, command, project, branch, reasons)
     if rv and "incomplete" in rv and time.monotonic() - began <= BUDGET + 1:
-        rv = _check_run(cfg, entry, cwd, command, project, branch)
+        rv = _check_run(cfg, entry, cwd, command, project, branch, reasons)
     return rv
 
 
-def _check_run(cfg, entry, cwd, command, project, branch):
+def _check_run(cfg, entry, cwd, command, project, branch, reasons):
     try:
         others, outside, unknown = run_targets(cfg, cwd, command, project, branch)
     except Exception as e:
         return {"incomplete": type(e).__name__}
-    rv = check(cfg, entry, cwd, project, branch)
+    rv = check(cfg, entry, cwd, project, branch, reasons)
     if rv and "incomplete" in rv:
         return rv
     extra = []
     for d in others:
-        sub = check(cfg, entry, d, project, branch)
+        sub = check(cfg, entry, d, project, branch, reasons)
         if sub and "incomplete" in sub:
             return sub
         if sub:
